@@ -8,8 +8,11 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from .remote import RemoteRegistry
 
 from .common import (
     BridgeError,
@@ -40,6 +43,7 @@ class HubConfig:
     default_timeout_ms: int = DEFAULT_TIMEOUT_MS
     max_timeout_ms: int = MAX_TIMEOUT_MS
     log_file: str | None = None
+    registry_file: str | None = None
     agent_port: int = 17800
     use_tunnels: bool = True
 
@@ -48,10 +52,12 @@ class HubConfig:
         token = str(data.get("token") or "")
         if not token:
             raise BridgeError("config_error", "hub config requires token")
-        devices = data.get("devices") or {}
+        devices = data.get("devices")
+        if devices is None:
+            devices = {}
         allow = data.get("allow") or {}
-        if not isinstance(devices, dict) or not devices:
-            raise BridgeError("config_error", "hub config requires non-empty devices object")
+        if not isinstance(devices, dict):
+            raise BridgeError("config_error", "hub devices must be an object")
         if not isinstance(allow, dict):
             raise BridgeError("config_error", "allow must be an object mapping caller -> [targets]")
         cleaned_devices: dict[str, dict[str, Any]] = {}
@@ -83,6 +89,7 @@ class HubConfig:
             default_timeout_ms=int(data.get("default_timeout_ms", DEFAULT_TIMEOUT_MS)),
             max_timeout_ms=int(data.get("max_timeout_ms", MAX_TIMEOUT_MS)),
             log_file=data.get("log_file"),
+            registry_file=data.get("registry_file"),
             agent_port=int(data.get("agent_port", 17800)),
             use_tunnels=bool(data.get("use_tunnels", True)),
         )
@@ -100,6 +107,10 @@ class Hub:
                 self.device_urls[dev_id] = str(raw["url"]).rstrip("/")
         self.replay = ReplayCache()
         self.logger = JsonlLogger(config.log_file)
+        registry_path = config.registry_file
+        if not registry_path and config.log_file:
+            registry_path = str(Path(config.log_file).with_name("devices.json"))
+        self.registry = RemoteRegistry(registry_path)
         self.started_mono = time.monotonic()
         self.lock = threading.Lock()
         self.stats: dict[str, Any] = {"calls": 0, "ok": 0, "errors": {}, "by_target": {}}
@@ -139,7 +150,41 @@ class Hub:
                 for dev_id, raw in self.config.devices.items()
             },
             "port": self.port,
+            "remote_count": self.registry.count,
         }
+
+    def register_remote(self, body: dict[str, Any]) -> dict[str, Any]:
+        """设备注册/心跳（免鉴权）：由 RemoteRegistry 强制 device_id 与名称唯一。"""
+        if not isinstance(body, dict):
+            raise BridgeError("invalid_request", "request body must be a JSON object", http_status=400)
+        device_id = body.get("device_id")
+        name = body.get("name")
+        if name is None:
+            name = body.get("device_name")
+        try:
+            result = self.registry.register(device_id, name)
+        except BridgeError as exc:
+            self.logger.log(
+                {
+                    "event": "remote_register",
+                    "ok": False,
+                    "device_id": device_id if isinstance(device_id, str) else None,
+                    "name": name if isinstance(name, str) else None,
+                    "code": exc.code,
+                    "message": exc.message,
+                }
+            )
+            raise
+        self.logger.log(
+            {
+                "event": "remote_register",
+                "ok": True,
+                "device_id": result["device"]["device_id"],
+                "name": result["device"]["name"],
+                "created": bool(result.get("created")),
+            }
+        )
+        return result
 
     def _known_callers(self) -> set[str]:
         return set(self.config.allow) | {"pc"}
@@ -417,6 +462,22 @@ def _make_handler(hub: Hub) -> type[BaseHTTPRequestHandler]:
             if path == "/health":
                 self._send_json(200, hub.health())
                 return
+            if path == "/remote/devices":
+                devices = hub.registry.list_devices()
+                self._send_json(200, ok_envelope({"devices": devices, "count": len(devices)}))
+                return
+            if path.startswith("/remote/devices/"):
+                raw_id = unquote(path[len("/remote/devices/") :]).strip("/")
+                try:
+                    device = hub.registry.get(raw_id)
+                except BridgeError as exc:
+                    self._send_error(exc.code, exc.message, status=exc.http_status, details=exc.details)
+                    return
+                if device is None:
+                    self._send_error("not_found", f"未注册的设备：{raw_id}", status=404)
+                    return
+                self._send_json(200, ok_envelope(device))
+                return
             device = self._authenticate("GET", self.path, b"")
             if device is None:
                 return
@@ -467,6 +528,22 @@ def _make_handler(hub: Hub) -> type[BaseHTTPRequestHandler]:
                 body = self._read_body()
             except BridgeError as exc:
                 self._send_error(exc.code, exc.message, status=exc.http_status)
+                return
+            if path == "/remote/register":
+                try:
+                    data = json.loads(body.decode("utf-8")) if body else {}
+                except (ValueError, UnicodeDecodeError):
+                    self._send_error("invalid_request", "request body must be valid JSON", status=400)
+                    return
+                if not isinstance(data, dict):
+                    self._send_error("invalid_request", "request body must be a JSON object", status=400)
+                    return
+                try:
+                    result = hub.register_remote(data)
+                except BridgeError as exc:
+                    self._send_error(exc.code, exc.message, status=exc.http_status, details=exc.details)
+                    return
+                self._send_json(200, ok_envelope(result))
                 return
             device = self._authenticate("POST", self.path, body)
             if device is None:

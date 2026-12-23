@@ -306,6 +306,35 @@ def build_states(out_dir: Path):
     ui22.sheet = {"kind": "ai"}
     cases.append(("22_sheet_ai_connected", ui22))
 
+    # 23~24. 3.3 远端配置抽屉：待扫码（真实二维码） / 已注册在线
+    ui23 = pet_main.PetApp()
+    ui23.pet = dict(base_pet)
+    ui23.bridge = dict(base_bridge)
+    ui23.connected = True
+    ui23.remote_info = {"configured": False, "server": "", "device_id": "a", "device_name": "果仔-a",
+                        "registered": False, "online": False}
+    ui23.sheet = {"kind": "remote"}
+    remote_url = "http://10.145.24.1:45679/remote-setup?code=654321"
+    rqr = make_qr(remote_url)
+    ui23._remote_setup = {
+        "active": True, "code": "654321", "url": remote_url, "port": 45679,
+        "qr_size": rqr["size"], "qr_rows": rqr["rows"], "expires_in": 300,
+        "deadline": time.monotonic() + 245,
+    }
+    cases.append(("23_sheet_remote_pair", ui23))
+
+    ui24 = pet_main.PetApp()
+    ui24.pet = dict(base_pet)
+    ui24.bridge = dict(base_bridge)
+    ui24.connected = True
+    ui24.remote_info = {
+        "configured": True, "server": "https://bridge.example.com:17900", "device_id": "a",
+        "device_name": "果仔-a", "registered": True, "online": True,
+        "last_error": "", "last_error_code": "",
+    }
+    ui24.sheet = {"kind": "remote"}
+    cases.append(("24_sheet_remote_connected", ui24))
+
     imgs = []
     for name, u in cases:
         canvas = preview_mock.MockImageObj(640, 480)

@@ -8,6 +8,7 @@ import io
 import json
 import os
 import secrets
+import shlex
 import signal
 import subprocess
 import sys
@@ -30,6 +31,13 @@ if __package__ in {None, ""}:  # 允许 python dbridge/cli.py 直接运行
         load_json_file,
     )
     from dbridge.hub import Hub, HubConfig
+    from dbridge.remote import (
+        normalize_remote_url,
+        persist_remote_config,
+        probe_remote_registration,
+        validate_device_id,
+        validate_device_name,
+    )
     from dbridge.tools import build_tools
     from dbridge.tunnels import TunnelManager
 else:
@@ -45,6 +53,13 @@ else:
         load_json_file,
     )
     from .hub import Hub, HubConfig
+    from .remote import (
+        normalize_remote_url,
+        persist_remote_config,
+        probe_remote_registration,
+        validate_device_id,
+        validate_device_name,
+    )
     from .tools import build_tools
     from .tunnels import TunnelManager
 
@@ -481,6 +496,159 @@ def _hub_url(config: HubConfig) -> str:
     return f"http://{host}:{config.port}"
 
 
+def _read_board_remote_fields(host: str, user: str) -> dict[str, str]:
+    """读取板端已有 agent.json 中的远端配置字段（只在内存中解析，不打印 token）。"""
+    try:
+        result = _ssh_run(host, user, "cat /root/devicebridge/agent.json 2>/dev/null || true", timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if result.returncode != 0 or not result.stdout.strip():
+        return {}
+    try:
+        data = json.loads(result.stdout.decode("utf-8", "replace"))
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, str] = {}
+    remote_url = str(data.get("remote_url") or "").strip()
+    if remote_url:
+        try:
+            out["remote_url"] = normalize_remote_url(remote_url)
+        except BridgeError:
+            pass
+    device_name = str(data.get("device_name") or "").strip()
+    if device_name:
+        try:
+            out["device_name"] = validate_device_name(device_name)
+        except BridgeError:
+            pass
+    return out
+
+
+def cmd_remote_config(args: argparse.Namespace) -> int:
+    """配置设备的远端服务器域名/IP、设备 ID 与名称；可经 SSH 指定板端，也可直接改本地 agent.json。"""
+    if args.device and args.agent_config:
+        raise BridgeError("invalid_request", "--device 与 --agent-config 只能二选一")
+    if args.device:
+        if not args.server and not args.clear:
+            raise BridgeError("invalid_request", "通过 --device 配置时请提供 --server 与 --name，或使用 --clear")
+        raw, _ = _load_raw_config(args.config)
+        ssh = _device_ssh(raw, args.device)
+        host = str(ssh["host"])
+        user = str(ssh.get("user") or "root")
+        parts = [
+            "cd /root/devicebridge && python3 -m dbridge.cli remote-config",
+            "--agent-config /root/devicebridge/agent.json",
+        ]
+        if args.clear:
+            parts.append("--clear")
+        if args.server:
+            parts.extend(["--server", shlex.quote(str(args.server))])
+        if args.name:
+            parts.extend(["--name", shlex.quote(str(args.name))])
+        if args.id:
+            parts.extend(["--id", shlex.quote(str(args.id))])
+        if args.skip_test:
+            parts.append("--skip-test")
+        result = _ssh_run(host, user, " ".join(parts), timeout=40)
+        out = result.stdout.decode("utf-8", "replace")
+        err = result.stderr.decode("utf-8", "replace")
+        if out:
+            print(out, end="" if out.endswith("\n") else "\n")
+        if err:
+            print(err, end="" if err.endswith("\n") else "\n", file=sys.stderr)
+        return result.returncode
+    if not args.agent_config:
+        raise BridgeError("invalid_request", "请指定 --device a/b（通过 SSH 配置板端）或 --agent-config（本地 agent.json 路径）")
+    agent_path = Path(args.agent_config).expanduser().resolve()
+    raw = load_json_file(agent_path)
+    port = int(raw.get("port", DEFAULT_AGENT_PORT))
+    local_url = f"http://127.0.0.1:{port}/remote/config"
+
+    def _summary() -> dict[str, Any]:
+        fresh = load_json_file(agent_path)
+        out: dict[str, Any] = {
+            "ok": True,
+            "config_path": str(agent_path),
+            "device_id": str(fresh.get("device_id") or ""),
+            "device_name": str(fresh.get("device_name") or fresh.get("device_id") or ""),
+            "remote_url": str(fresh.get("remote_url") or ""),
+            "hub_url": str(fresh.get("hub_url") or ""),
+            "mode": str(fresh.get("mode") or "hub"),
+            "applied": "file",
+            "note": "Agent 未运行或未热更新，将在下次启动时生效",
+        }
+        try:
+            status, data = http_request("GET", f"http://127.0.0.1:{port}/health", None, timeout=1.2)
+        except BridgeError:
+            return out
+        if status == 200 and isinstance(data, dict) and data.get("ok"):
+            out["applied"] = "hot"
+            out.pop("note", None)
+            out["remote"] = data.get("remote") or {}
+        return out
+
+    if not args.server and not args.clear:
+        print_json(_summary())
+        return 0
+
+    def _hot(payload: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            status, data = http_request("POST", local_url, payload, timeout=8.0)
+        except BridgeError as exc:
+            if exc.code in ("unavailable", "timeout"):
+                return None
+            raise
+        if not isinstance(data, dict):
+            return None
+        if not data.get("ok"):
+            err = data.get("error") if isinstance(data.get("error"), dict) else {}
+            raise BridgeError(
+                str(err.get("code") or "remote_config_error"),
+                str(err.get("message") or f"板端 Agent 返回错误（HTTP {status}）"),
+                details=err.get("details"),
+            )
+        result = data.get("result") if isinstance(data.get("result"), dict) else {}
+        return result
+
+    if args.clear:
+        hot = _hot({"clear": True})
+        if hot is None:
+            persist_remote_config(agent_path, clear=True)
+        summary = _summary()
+        if hot is not None:
+            summary["remote"] = hot
+            summary["applied"] = "hot"
+            summary.pop("note", None)
+        print_json(summary)
+        return 0
+
+    if not args.name:
+        raise BridgeError("invalid_device_name", "设置远端服务器时必须同时指定 --name（服务器端唯一的设备名称）")
+    normalized = normalize_remote_url(args.server)
+    current_id = str(raw.get("device_id") or "").strip()
+    did = validate_device_id(args.id or current_id)
+    dname = validate_device_name(args.name)
+    if not args.skip_test:
+        probe = probe_remote_registration(normalized, did, dname)
+        created = bool(probe.get("created"))
+        probe_note = "服务器已接受注册（新建）" if created else "服务器已接受注册（心跳更新）"
+    else:
+        probe_note = "已跳过服务器连通性/唯一性预检"
+    hot = _hot({"server": normalized, "device_id": did, "device_name": dname})
+    if hot is None:
+        persist_remote_config(agent_path, server=normalized, device_id=did, device_name=dname)
+    summary = _summary()
+    if hot is not None:
+        summary["remote"] = hot
+        summary["applied"] = "hot"
+        summary.pop("note", None)
+    summary["probe"] = probe_note
+    print_json(summary)
+    return 0
+
+
 def cmd_deploy(args: argparse.Namespace) -> int:
     raw, _ = _load_raw_config(args.config)
     if not raw.get("token"):
@@ -512,6 +680,12 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             continue
 
         agent_config = build_agent_config(raw, dev_id)
+        existing_remote = _read_board_remote_fields(host, user)
+        if existing_remote.get("remote_url"):
+            agent_config["remote_url"] = existing_remote["remote_url"]
+            agent_config["hub_url"] = existing_remote["remote_url"]
+        if existing_remote.get("device_name"):
+            agent_config["device_name"] = existing_remote["device_name"]
         config_bytes = (json.dumps(agent_config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
         prep = _ssh_run(host, user, "mkdir -p /root/devicebridge/logs /root/devicebridge/captures && chmod 700 /root/devicebridge", timeout=20)
@@ -1157,6 +1331,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config")
     p.add_argument("--device", choices=["a", "b"], default="a")
     p.set_defaults(func=cmd_pet_harness_config)
+
+    p = sub.add_parser("remote-config", help="配置设备远端服务器域名/IP、设备ID与名称（服务器端强制 ID 与名称唯一）")
+    p.add_argument("--config", help="项目配置（配合 --device 定位 SSH 地址）")
+    p.add_argument("--device", choices=["a", "b"], help="经 SSH 配置指定板端的 /root/devicebridge/agent.json")
+    p.add_argument("--agent-config", help="直接操作本机 agent.json 路径（在板端运行时使用）")
+    p.add_argument("--server", help="远端服务器域名或 IP（可带端口，省略协议默认 http://）")
+    p.add_argument("--name", help="设备名称（服务器端唯一）")
+    p.add_argument("--id", help="设备 ID（服务器端唯一，默认保留现有值）")
+    p.add_argument("--clear", action="store_true", help="清除远端配置并停止向远端注册")
+    p.add_argument("--skip-test", action="store_true", help="跳过保存前对远端服务器的连通性与唯一性预检")
+    p.set_defaults(func=cmd_remote_config)
 
     p = sub.add_parser("logs", help="查看板端 Agent 日志尾部")
     p.add_argument("--config")

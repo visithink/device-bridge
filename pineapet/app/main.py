@@ -172,10 +172,10 @@ SHEET_X, SHEET_W, SHEET_BOTTOM = 10, 620, 474
 SHEET_HEADER_H, SHEET_PAD_BOTTOM = 72, 14
 SHEET_ROW_H, SHEET_ROW_GAP = 56, 8
 SHEET_TILE_H, SHEET_TILE_GAP = 58, 8
-SHEET_KINDS = ("feed", "play", "train", "sleep", "more", "social", "delegate", "inbox", "dossier", "ai")
+SHEET_KINDS = ("feed", "play", "train", "sleep", "more", "social", "delegate", "inbox", "dossier", "ai", "remote")
 SHEET_ACCENTS = {
     "feed": "amber", "play": "green", "train": "purple", "sleep": "sky",
-    "more": "mint", "social": "orange", "delegate": "sky", "inbox": "amber", "dossier": "mint", "ai": "mint",
+    "more": "mint", "social": "orange", "delegate": "sky", "inbox": "amber", "dossier": "mint", "ai": "mint", "remote": "sky",
 }
 
 
@@ -207,7 +207,7 @@ MAX_SCHEDULES = 20
 MAX_CUSTOM_TOOLS = 16
 CAPTURE_DIR = "/root/devicebridge/pet/captures"
 BRIDGE_PREVIEW_PATH = "/tmp/pineapet_peer_preview.jpg"
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.3.0"
 TOOL_FALLBACK_CHIPS = ("终端命令", "文件读写", "进程管理", "系统信息", "本机拍照", "云端识图", "语音朗读", "补光灯")
 
 PET_HIT_RECT = (142, 58, 356, 204)
@@ -326,6 +326,10 @@ def parse_pet_command(raw_text):
         r"^(?:打开|配置|设置|扫码)?(?:ai设置|ai配置|ai配对|apikey|api key|配ai|配对ai|扫码配对)$", compact, re.I
     ):
         return {"kind": "open_sheet", "sheet": "ai"}
+    if compact in ("远端配置", "远端设置", "远程配置", "配置远端", "连接远端", "配置远端服务器", "远端服务器") or re.search(
+        r"^(?:打开|配置|设置)?(?:远端配置|远端设置|远程配置|远端服务器)$", compact
+    ):
+        return {"kind": "open_sheet", "sheet": "remote"}
 
     # 4. 拍照 / 朗读 / 改名
     if re.search(r"(拍照|拍一张|拍张照|拍张照片|咔嚓|看看周围|看看镜头)", compact):
@@ -1202,6 +1206,12 @@ def draw_icon(dst, kind, cx, cy, col, bg_cut=None):
         dst.draw_line(int(cx + 5), int(cy - 4), int(cx + 8), int(cy), col, 2)
         dst.draw_line(int(cx + 8), int(cy), int(cx + 5), int(cy + 4), col, 2)
         dst.draw_circle(int(cx + 3), int(cy), 7, col, 1)
+    elif kind == "remote":
+        # 地球仪：外圈 + 经线 + 纬线
+        dst.draw_circle(int(cx), int(cy), 9, col, 2)
+        dst.draw_line(int(cx - 9), int(cy), int(cx + 9), int(cy), col, 2)
+        dst.draw_line(int(cx), int(cy - 9), int(cx), int(cy + 9), col, 2)
+        dst.draw_circle(int(cx), int(cy), 4, col, 1)
     elif kind == "ai":
         # 小芯片 + 天线 + 星点
         round_rect(dst, cx - 8, cy - 6, 16, 13, 4, col)
@@ -1425,12 +1435,15 @@ class PetApp:
         self.pet = {}
         self.bridge = {}
         self.ai_info = {}
+        self.remote_info = {}
+        self._remote_auto_pending = False
         self.connected = False
         self.status_error = ""
         self.pending = []
         self.seen_event_ids = set()
         self.seen_msg_ids = set()
         self.last_seq = 0
+        self._events_inited = False
         self._boot_id = ""
 
         self.title = "松果灵宠"
@@ -1489,6 +1502,8 @@ class PetApp:
         self.sheet = None
         # 3.2 AI 扫码配对会话：{"active", "code", "url", "port", "qr_size", "qr_rows", "deadline", "expires_in"}
         self._ai_setup = None
+        # 3.3 远端配置扫码会话：{"active", "code", "url", "port", "qr_size", "qr_rows", "deadline", "expires_in"}
+        self._remote_setup = None
 
         self._lock = threading.Lock()
         self._inbox = queue.Queue(maxsize=80)
@@ -1624,10 +1639,11 @@ class PetApp:
                     self._inbox.put(("pet_unsupported", str(st.get("error") or "pet_disabled")))
                 else:
                     self._inbox.put(("status", st))
-                    if self.last_seq == 0 and st and st.get("ok"):
+                    if not self._events_inited and st and st.get("ok"):
                         ev = self.client.pet_get(f"/pet/events?after=999999999&pid={os.getpid()}", timeout=2.0)
                         if isinstance(ev, dict) and "last_seq" in ev:
                             self.last_seq = int(ev["last_seq"] or 0)
+                            self._events_inited = True
                             if ev.get("boot_id"):
                                 self._boot_id = str(ev["boot_id"])
                     ev = self.client.pet_get(f"/pet/events?after={self.last_seq}&pid={os.getpid()}", timeout=3.0)
@@ -1676,6 +1692,7 @@ class PetApp:
                 self.pet = st["pet"]
                 self.bridge = st.get("bridge") or {}
                 self.ai_info = st.get("ai") or {}
+                self.remote_info = st.get("remote") or {}
                 self.connected = True
                 self.status_error = ""
                 if isinstance(st.get("pending"), list):
@@ -1706,6 +1723,14 @@ class PetApp:
                 self.busy_label = ""
                 self.busy_kind = None
             self._handle_result(label, result, err)
+            # 打开远端配置抽屉时若上一操作仍在忙，等它结束后自动补发一次二维码生成请求
+            if (self._remote_auto_pending and self.busy_op is None
+                    and isinstance(self.sheet, dict) and self.sheet.get("kind") == "remote"):
+                remote = self.remote_info or {}
+                if not (remote.get("configured") or remote.get("server")):
+                    self._remote_begin_setup()
+                else:
+                    self._remote_auto_pending = False
 
     def _handle_reply_message(self, text, mode="agent", message_id="", title=None):
         text = str(text or "").strip()
@@ -1824,6 +1849,20 @@ class PetApp:
                 model_name = ai.get("model") or "AI 模型"
                 self.set_dialog("AI 助手已连接", f"已切换到「{model_name}」，现在可以自然对话、看图识物和调用工具啦。", "我变聪明啦！")
                 self._push_chat("pet", f"AI 助手已连接：{model_name}，保存后已立刻生效。", title="AI 设置")
+        elif et == "remote_changed":
+            snap = evt.get("remote") if isinstance(evt.get("remote"), dict) else None
+            if snap:
+                self.remote_info = dict(snap)
+            if snap and snap.get("configured") and snap.get("registered"):
+                # 仅已注册成功的事件才收掉二维码；旧清除事件不能误杀之后新生成的会话
+                self._remote_setup = None
+            if snap and snap.get("registered"):
+                server_short = re.sub(r"^https?://", "", str(snap.get("server") or ""), flags=re.I)
+                self._push_chat(
+                    "pet",
+                    f"已连接到远端服务器：{server_short}（{snap.get('device_name') or snap.get('device_id')}）。",
+                    title="远端配置",
+                )
 
     def _handle_result(self, label, result, err):
         if label.startswith("桥·"):
@@ -1831,6 +1870,9 @@ class PetApp:
             return
         if label in ("AI配对", "清除AI Key", "取消AI配对"):
             self._handle_ai_result(label, result, err)
+            return
+        if label in ("远端配置码", "清除远端配置", "取消远端配置码"):
+            self._handle_remote_result(label, result, err)
             return
         if label in ("刷新工具", "刷新定时"):
             if err is None and isinstance(result, dict):
@@ -2156,9 +2198,19 @@ class PetApp:
             ai_setup = self._ai_setup if isinstance(self._ai_setup, dict) else None
             ai_active = bool(ai_setup and ai_setup.get("active") and float(ai_setup.get("deadline") or 0) > time.monotonic())
             ai_tag = "待扫码" if ai_active else ("已连接" if ai_ok else "待配置")
+            remote = self.remote_info or {}
+            remote_cfg = bool(remote.get("configured") or remote.get("server"))
+            remote_online = bool(remote.get("online"))
+            remote_setup = self._remote_setup if isinstance(self._remote_setup, dict) else None
+            remote_active = bool(
+                remote_setup and remote_setup.get("active") and float(remote_setup.get("deadline") or 0) > time.monotonic()
+            )
+            remote_tag = "待扫码" if remote_active else ("已注册" if remote_online else ("重试中" if remote_cfg else "未配置"))
             rows = [
                 row("t_ai", "AI 设置", "扫码配 API Key 与模型 · 即扫即用", "ai", "mint",
                     ai_tag, "ok" if ai_ok or ai_active else "warn", primary=not ai_ok),
+                row("t_remote", "远端配置", "远端域名/IP · 设备 ID 与名称服务器端唯一", "remote", "sky",
+                    remote_tag, "ok" if remote_online or remote_active else "warn", primary=False),
             ]
             tiles = [
                 {"id": "t_photo", "title": "拍照", "desc": "本机拍一张 · 舞台预览", "icon": "photo", "accent": "sky"},
@@ -2168,7 +2220,7 @@ class PetApp:
                 {"id": "t_delegate", "title": "委派对端", "desc": "让对端灵宠帮个小忙", "icon": "delegate", "accent": "purple"},
                 {"id": "t_speak", "title": "朗读", "desc": "把最近一句话念出来", "icon": "speak", "accent": "mint"},
             ]
-            rows_h = SHEET_ROW_H + SHEET_ROW_GAP
+            rows_h = len(rows) * SHEET_ROW_H + max(0, len(rows) - 1) * SHEET_ROW_GAP
             tile_rows = (len(tiles) + 1) // 2
             h = SHEET_HEADER_H + rows_h + tile_rows * SHEET_TILE_H + max(0, tile_rows - 1) * SHEET_TILE_GAP + SHEET_PAD_BOTTOM
             panel = sheet_panel_rect(h)
@@ -2177,7 +2229,7 @@ class PetApp:
             tile_start_y = panel[1] + SHEET_HEADER_H + rows_h
             for tile, rect in zip(tiles, sheet_tile_rects(tile_start_y - SHEET_HEADER_H, len(tiles))):
                 tile["rect"] = rect
-            return self._sheet_base_model(kind, "更多操作", "拍照、识图、串门、委派、来信、朗读和 AI 设置都收在这里", panel, rows=rows, tiles=tiles)
+            return self._sheet_base_model(kind, "更多操作", "远端配置、拍照、识图、社交、委派、来信和 AI 设置都在这里", panel, rows=rows, tiles=tiles)
 
         if kind == "ai":
             panel = (SHEET_X, 60, SHEET_W, 414)
@@ -2209,6 +2261,44 @@ class PetApp:
             for item, rect in zip(specs, (r1, r2)):
                 item["rect"] = rect
             return self._sheet_base_model(kind, "AI 设置", sub, panel, rows=specs)
+
+        if kind == "remote":
+            panel = (SHEET_X, 60, SHEET_W, 414)
+            remote = self.remote_info or {}
+            configured = bool(remote.get("configured") or remote.get("server"))
+            registered = bool(remote.get("registered"))
+            online = bool(remote.get("online"))
+            setup = self._remote_setup if isinstance(self._remote_setup, dict) else None
+            active = bool(setup and setup.get("active") and float(setup.get("deadline") or 0) > time.monotonic())
+            expired = bool(setup and not active)
+            server = re.sub(r"^https?://", "", str(remote.get("server") or "").strip(), flags=re.I).rstrip("/")
+            err_code = str(remote.get("last_error_code") or "")
+            if active:
+                sub = "一次性二维码 · 5 分钟内有效 · 关闭抽屉即取消"
+            elif online:
+                sub = f"已注册在线 · {server or '远端服务器'} · 每 30 秒自动心跳"
+            elif configured and registered:
+                sub = "已注册 · 等待下一次心跳确认在线"
+            elif configured:
+                sub = "尚未注册成功 · 板端会自动重试 · 可扫描二维码修改"
+            elif expired:
+                sub = "二维码已过期 · 请重新生成"
+            else:
+                sub = "手机扫码配置远端域名/IP、设备 ID 与唯一名称"
+            specs = [
+                row("remote_begin", "重新生成二维码" if (configured or active) else "生成配置二维码",
+                    "修改远端服务器地址 / 设备 ID / 名称 · 5 分钟内有效" if configured else "手机扫码填写 · 保存后立即注册",
+                    "qr", "sky",
+                    "待扫码" if active else ("已注册" if registered else ("重试中" if configured else ("已过期" if expired else "未配置"))),
+                    "ok" if registered or active else "warn", primary=not registered and not active),
+                row("remote_clear", "清除远端配置", "停止向远端注册 · 恢复本地默认 Hub 地址" if configured else "当前未配置远端服务器",
+                    "power", "red", "已配置" if configured else "无", "dim", primary=False),
+            ]
+            r1 = (SHEET_X + 16, panel[1] + 268, SHEET_W - 32, SHEET_ROW_H)
+            r2 = (SHEET_X + 16, panel[1] + 332, SHEET_W - 32, SHEET_ROW_H)
+            for item, rect in zip(specs, (r1, r2)):
+                item["rect"] = rect
+            return self._sheet_base_model(kind, "远端配置", sub, panel, rows=specs)
 
         if kind == "dossier":
             panel = (SHEET_X, 88, SHEET_W, 386)
@@ -2244,6 +2334,7 @@ class PetApp:
         self.sheet = None
 
     def _open_ai_sheet(self):
+        self._leave_remote_sheet()
         self.sheet = {"kind": "ai"}
         ai = self.ai_info or {}
         if bool(ai.get("configured")):
@@ -2312,6 +2403,106 @@ class PetApp:
             self._ai_setup = None
             self.set_dialog("AI 设置", str(result.get("reply") or "已清除本机 AI Key。")[:140], "已回到本地模式")
 
+    def _quiet_cancel_remote_setup(self, expected_code=""):
+        try:
+            payload = {"op": "remote_setup_cancel"}
+            if expected_code:
+                payload["expected_code"] = str(expected_code)
+            self.client.pet_action(payload, timeout=4.0)
+        except Exception:
+            pass
+
+    def _leave_remote_sheet(self):
+        """离开远端配置抽屉时取消后台一次性配置会话，避免临时端口继续暴露。"""
+        setup = self._remote_setup
+        self._remote_setup = None
+        self._remote_auto_pending = False
+        was_remote = isinstance(self.sheet, dict) and self.sheet.get("kind") == "remote"
+        code = str(setup.get("code") or "") if isinstance(setup, dict) else ""
+        if code or (isinstance(setup, dict) and setup.get("active")):
+            threading.Thread(target=self._quiet_cancel_remote_setup, args=(code,), daemon=True).start()
+        elif was_remote:
+            # 若后台结果还在路上，_handle_remote_result 会因抽屉已关而按该次结果的 code 精确取消
+            pass
+
+    def _close_sheet(self):
+        self._leave_ai_sheet()
+        self._leave_remote_sheet()
+        self.sheet = None
+
+    def _open_remote_sheet(self):
+        self._leave_ai_sheet()
+        self.sheet = {"kind": "remote"}
+        remote = self.remote_info or {}
+        if bool(remote.get("configured") or remote.get("server")):
+            return
+        setup = self._remote_setup if isinstance(self._remote_setup, dict) else None
+        if setup and setup.get("active") and float(setup.get("deadline") or 0) > time.monotonic() and setup.get("qr_rows"):
+            return
+        self._remote_auto_pending = True
+        self._remote_begin_setup()
+
+    def _remote_begin_setup(self):
+        if self.busy_op is not None:
+            return
+        started = self._worker_call(
+            "远端配置码",
+            lambda: self.client.pet_action({"op": "remote_setup_begin", "ui_pid": os.getpid()}, timeout=12.0),
+            kind="remote",
+        )
+        if started:
+            self._remote_auto_pending = False
+
+    def _remote_clear(self):
+        if self.busy_op is not None:
+            return
+        remote = self.remote_info or {}
+        if not (remote.get("configured") or remote.get("server")):
+            self.set_dialog("远端配置", "这台板子还没有配置远端服务器，不需要清除。", "还没配远端呢")
+            return
+        self._worker_call(
+            "清除远端配置",
+            lambda: self.client.pet_action({"op": "remote_clear", "ui_pid": os.getpid()}, timeout=8.0),
+            kind="remote",
+        )
+
+    def _handle_remote_result(self, label, result, err):
+        if label == "取消远端配置码":
+            return
+        if err is not None:
+            msg = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
+            self.set_dialog("远端配置没成功", (msg or f"执行失败：{type(err).__name__}")[:140])
+            return
+        if not isinstance(result, dict):
+            return
+        if label == "远端配置码":
+            if not result.get("ok"):
+                self.set_dialog("远端配置没成功", str(result.get("reply") or result.get("error") or "配置页没启动，请重试")[:140])
+                return
+            rows = result.get("qr_rows") if isinstance(result.get("qr_rows"), list) else []
+            if isinstance(result.get("remote"), dict):
+                self.remote_info = dict(result["remote"])
+            if isinstance(self.sheet, dict) and self.sheet.get("kind") == "remote" and rows:
+                expires_in = max(10, int(result.get("expires_in") or 300))
+                self._remote_setup = {
+                    "active": True,
+                    "code": str(result.get("code") or ""),
+                    "url": str(result.get("url") or ""),
+                    "port": int(result.get("port") or 0),
+                    "qr_size": int(result.get("qr_size") or len(rows)),
+                    "qr_rows": [str(r) for r in rows],
+                    "deadline": time.monotonic() + expires_in,
+                    "expires_in": expires_in,
+                }
+            else:
+                threading.Thread(target=self._quiet_cancel_remote_setup, args=(str(result.get("code") or ""),), daemon=True).start()
+            return
+        if label == "清除远端配置":
+            if isinstance(result.get("remote"), dict):
+                self.remote_info = dict(result["remote"])
+            self._remote_setup = None
+            self.set_dialog("远端配置", str(result.get("reply") or "已清除远端配置。")[:140], "已停止远端注册")
+
     def _sheet_touch(self, x, y):
         """抽屉打开时独占触摸：点面板外/× 关闭，点行/瓦片/底部按钮执行对应操作。"""
         sheet = self.sheet
@@ -2357,22 +2548,34 @@ class PetApp:
         if rid == "t_ai":
             self._open_ai_sheet()
             return
+        if rid == "t_remote":
+            self._open_remote_sheet()
+            return
         if rid == "ai_begin":
             self._ai_begin_setup()
             return
         if rid == "ai_clear":
             self._ai_clear_key()
             return
+        if rid == "remote_begin":
+            self._remote_begin_setup()
+            return
+        if rid == "remote_clear":
+            self._remote_clear()
+            return
         if rid == "t_social":
             self._leave_ai_sheet()
+            self._leave_remote_sheet()
             self.sheet = {"kind": "social"}
             return
         if rid == "t_delegate":
             self._leave_ai_sheet()
+            self._leave_remote_sheet()
             self.sheet = {"kind": "delegate"}
             return
         if rid == "t_inbox":
             self._leave_ai_sheet()
+            self._leave_remote_sheet()
             self.sheet = {"kind": "inbox"}
             return
         if rid == "inbox_read_all":
@@ -2745,6 +2948,8 @@ class PetApp:
                     self.switch_view("home")
                 if sheet_kind == "ai":
                     self._open_ai_sheet()
+                elif sheet_kind == "remote":
+                    self._open_remote_sheet()
                 else:
                     self.sheet = {"kind": sheet_kind}
             return
@@ -3079,6 +3284,7 @@ class PetApp:
                 self.pet = st["pet"]
                 self.bridge = st.get("bridge") or {}
                 self.ai_info = st.get("ai") or {}
+                self.remote_info = st.get("remote") or {}
                 self.connected = True
                 self.status_error = ""
                 peers = self.bridge.get("peers") or []
@@ -3541,6 +3747,8 @@ class PetApp:
             self._render_sheet_inbox(dst, p, model)
         elif kind == "ai":
             self._render_sheet_ai(dst, p, model)
+        elif kind == "remote":
+            self._render_sheet_remote(dst, p, model)
         else:
             for row in model.get("rows") or []:
                 self._render_sheet_row(dst, p, row)
@@ -3848,6 +4056,170 @@ class PetApp:
         for row_item in model.get("rows") or []:
             self._render_sheet_row(dst, p, row_item)
         draw_center(dst, px + pw // 2, py + ph - 22, "一次性配对 · 关闭抽屉即取消 · 成功后自动关闭配对页", p["dim"], "pet12")
+
+    def _render_sheet_remote(self, dst, p, model):
+        """远端配置抽屉：左侧二维码/状态卡 + 右侧服务器与设备摘要 + 底部两行操作。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        remote = self.remote_info or {}
+        configured = bool(remote.get("configured") or remote.get("server"))
+        registered = bool(remote.get("registered"))
+        online = bool(remote.get("online"))
+        server = str(remote.get("server") or "").strip()
+        device_id = str(remote.get("device_id") or (self.bridge or {}).get("device_id") or "")
+        device_name = str(remote.get("device_name") or device_id)
+        err_code = str(remote.get("last_error_code") or "")
+        err_msg = str(remote.get("last_error") or "")
+        setup = self._remote_setup if isinstance(self._remote_setup, dict) else None
+        now = time.monotonic()
+        left = int(max(0, round(float(setup.get("deadline") or 0) - now))) if setup else 0
+        qr_rows = [str(r) for r in (setup.get("qr_rows") or [])] if setup else []
+        qr_size = len(qr_rows)
+        active = bool(setup and setup.get("active") and left > 0 and qr_size > 0)
+        expired = bool(setup and not active)
+
+        qx, qy, qs = px + 16, py + 68, 186
+        rx = qx + qs + 14
+        rw = px + pw - 16 - rx
+
+        if active:
+            white = pal_color((248, 252, 250))
+            draw_card(dst, qx, qy, qs, qs, 16, white, p["sky"], 2)
+            pad = 12
+            avail = qs - pad * 2
+            n = qr_size if all(len(r) == qr_size for r in qr_rows) else 0
+            if n > 0:
+                qr_col = p["deep"]
+                for r_i, row in enumerate(qr_rows):
+                    y0 = qy + pad + int(round(r_i * avail / float(n)))
+                    y1 = qy + pad + int(round((r_i + 1) * avail / float(n)))
+                    if y1 <= y0:
+                        continue
+                    c_i = 0
+                    while c_i < n:
+                        if row[c_i] == "1":
+                            start = c_i
+                            while c_i < n and row[c_i] == "1":
+                                c_i += 1
+                            x0 = qx + pad + int(round(start * avail / float(n)))
+                            x1 = qx + pad + int(round(c_i * avail / float(n)))
+                            if x1 > x0:
+                                dst.draw_rect(int(x0), int(y0), int(x1 - x0), int(y1 - y0), qr_col, -1)
+                        else:
+                            c_i += 1
+        else:
+            card_border = p["mint"] if registered else (p["amber"] if configured or expired else p["border"])
+            draw_card(dst, qx, qy, qs, qs, 16, p["panel2"], card_border, 2)
+            ccx, ccy = qx + qs // 2, qy + 72
+            if registered:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.22))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "check", ccx, ccy, p["mint"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "远端已注册", p["mint"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "每 30 秒自动心跳", p["muted"], "pet12")
+            elif configured:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.18))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "remote", ccx, ccy, p["amber"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "等待注册", p["amber"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "板端会自动重试", p["muted"], "pet12")
+            elif expired:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.18))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "qr", ccx, ccy, p["amber"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "二维码已过期", p["amber"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "点下方按钮重新生成", p["muted"], "pet12")
+            else:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["sky"], 0.12))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "remote", ccx, ccy, p["muted"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "尚未配置远端", p["text"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "点下方生成配置二维码", p["muted"], "pet12")
+
+        if active:
+            status_text, status_col, status_rgb = "待扫码", p["sky"], PALETTE_RGB["sky"]
+        elif registered and online:
+            status_text, status_col, status_rgb = "已注册在线", p["mint"], PALETTE_RGB["mint"]
+        elif registered:
+            status_text, status_col, status_rgb = "已注册", p["mint"], PALETTE_RGB["mint"]
+        elif configured:
+            status_text, status_col, status_rgb = "重试中", p["amber"], PALETTE_RGB["amber"]
+        elif expired:
+            status_text, status_col, status_rgb = "二维码已过期", p["amber"], PALETTE_RGB["amber"]
+        else:
+            status_text, status_col, status_rgb = "未配置", p["amber"], PALETTE_RGB["amber"]
+        sw = max(72, int(text_width(status_text, "pet12")) + 34)
+        draw_pill(dst, rx, qy + 2, sw, 28, status_text, status_col,
+                  pal_color(mix_rgb(PALETTE_RGB["panel_dark"], status_rgb, 0.14)), status_col,
+                  dot_col=status_col, font="pet12")
+
+        server_short = re.sub(r"^https?://", "", server, flags=re.I).rstrip("/") if server else "尚未配置远端服务器"
+        draw_text(dst, rx, qy + 36, wrap_lines(server_short, rw, font="pet18", max_lines=1)[0], p["text"], "pet18")
+        id_line = f"ID {device_id} · {device_name}" if device_id else device_name
+        draw_text(dst, rx, qy + 62, wrap_lines(id_line, rw, font="pet12", max_lines=1)[0], p["muted"], "pet12")
+        dst.draw_line(int(rx), int(qy + 84), int(rx + rw), int(qy + 84), p["border"], 1)
+
+        if active:
+            lines = [
+                ("1 手机扫码或打开配置页", p["text"], "pet14"),
+                ("2 填远端域名/IP、设备 ID、名称", p["muted"], "pet12"),
+                ("3 点「测试并保存」立即注册", p["muted"], "pet12"),
+            ]
+        elif registered:
+            lines = [
+                ("已连接远端服务器并自动心跳", p["mint"], "pet14"),
+                ("每 30 秒刷新在线状态", p["muted"], "pet12"),
+                ("换服务器点下方重新生成二维码", p["muted"], "pet12"),
+            ]
+        elif configured:
+            short_err = wrap_lines(err_msg or "板端会自动重试注册", rw, font="pet12", max_lines=1)[0]
+            lines = [
+                ("尚未注册成功，正在重试", p["amber"], "pet14"),
+                (short_err, p["muted"], "pet12"),
+                ("可重新扫码检查地址或重名", p["muted"], "pet12"),
+            ]
+        elif expired:
+            lines = [
+                ("二维码已过期（5 分钟有效）", p["amber"], "pet14"),
+                ("点下方「重新生成二维码」", p["text"], "pet12"),
+                ("关闭抽屉会让旧码自动作废", p["muted"], "pet12"),
+            ]
+        else:
+            lines = [
+                ("点下方「生成配置二维码」", p["text"], "pet14"),
+                ("手机填写远端域名/IP 与设备名", p["muted"], "pet12"),
+                ("服务器强制设备 ID 与名称唯一", p["muted"], "pet12"),
+            ]
+        for idx, (txt, col, font) in enumerate(lines):
+            draw_text(dst, rx, qy + 92 + idx * 22, wrap_lines(txt, rw, font=font, max_lines=1)[0], col, font)
+
+        if active:
+            code_txt = f"配置码 {str(setup.get('code') or '------')}"
+            cw_pill = max(120, int(text_width(code_txt, "pet14")) + 24)
+            draw_pill(dst, rx, qy + 158, cw_pill, 28, code_txt, p["amber"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["amber"], 0.13)), p["amber"], font="pet14")
+            cd_txt = f"剩余 {left // 60}:{left % 60:02d}"
+            cd_w = max(96, int(text_width(cd_txt, "pet14")) + 24)
+            draw_pill(dst, rx + cw_pill + 8, qy + 158, cd_w, 28, cd_txt, p["sky"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["sky"], 0.12)), p["sky"], font="pet14")
+        elif registered:
+            name_short = wrap_lines(device_name, 156, font="pet14", max_lines=1)[0]
+            nm_txt = f"设备 {name_short}"
+            nm_w = max(120, int(text_width(nm_txt, "pet14")) + 24)
+            draw_pill(dst, rx, qy + 158, nm_w, 28, nm_txt, p["mint"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["mint"], 0.13)), p["mint"], font="pet14")
+        elif configured:
+            tag_txt = f"错误码 {err_code or 'retry'}"
+            tag_w = max(120, int(text_width(tag_txt, "pet14")) + 24)
+            draw_pill(dst, rx, qy + 158, tag_w, 28, tag_txt, p["amber"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["amber"], 0.13)), p["amber"], font="pet14")
+        elif expired:
+            draw_text(dst, rx, qy + 158, "关闭抽屉再打开也会作废旧码", p["dim"], "pet12")
+        else:
+            draw_text(dst, rx, qy + 158, "远端地址与设备 ID 保存在本板 agent.json", p["dim"], "pet12")
+
+        for row_item in model.get("rows") or []:
+            self._render_sheet_row(dst, p, row_item)
+        draw_center(dst, px + pw // 2, py + ph - 22, "一次性配置页 · 关闭抽屉即取消 · 服务器端强制 ID 与名称唯一", p["dim"], "pet12")
 
     def _render_stage_live(self, dst, p, t):
         """舞台动态层：精灵插画 + 粒子（不依赖任何可交互按钮）。"""

@@ -30,6 +30,15 @@ from .common import (
 )
 from .ai_setup import AiSetupManager
 from .pet_bridge import handle_local_harness, handle_pet_action, handle_pet_get, is_loopback_ip
+from .remote import (
+    RemoteRegistrar,
+    effective_device_name,
+    normalize_remote_url,
+    persist_remote_config,
+    validate_device_id,
+    validate_device_name,
+)
+from .remote_setup import RemoteSetupManager
 from .tools import CallContext, ToolSpec, build_tools, context_scope, preload_maix, validate_tool_args
 
 
@@ -51,6 +60,8 @@ class AgentConfig:
     max_depth: int = DEFAULT_MAX_DEPTH
     ai: dict[str, Any] = field(default_factory=dict)
     pet: dict[str, Any] = field(default_factory=dict)
+    device_name: str = ""
+    remote_url: str = ""
     config_path: str | None = None
 
     @classmethod
@@ -97,12 +108,36 @@ class AgentConfig:
             raw_pet = {}
         if not isinstance(raw_pet, dict):
             raise BridgeError("config_error", "pet must be an object")
+        raw_remote = data.get("remote_url")
+        if raw_remote is None:
+            raw_remote = ""
+        if not isinstance(raw_remote, str):
+            raise BridgeError("config_error", "remote_url must be a string")
+        remote_url = ""
+        if raw_remote.strip():
+            try:
+                remote_url = normalize_remote_url(raw_remote)
+            except BridgeError as exc:
+                raise BridgeError("config_error", f"remote_url: {exc.message}") from None
+        raw_name = data.get("device_name")
+        if raw_name is None:
+            raw_name = ""
+        if not isinstance(raw_name, str):
+            raise BridgeError("config_error", "device_name must be a string")
+        device_name = ""
+        if raw_name.strip():
+            try:
+                device_name = validate_device_name(raw_name)
+            except BridgeError as exc:
+                raise BridgeError("config_error", f"device_name: {exc.message}") from None
+        raw_hub = str(data.get("hub_url") or "").strip().rstrip("/")
+        hub_url = raw_hub or remote_url or f"http://127.0.0.1:{DEFAULT_HUB_PORT}"
         return cls(
             device_id=device_id,
             token=token,
             bind=str(data.get("bind") or "127.0.0.1"),
             port=int(data.get("port", DEFAULT_AGENT_PORT)),
-            hub_url=str(data.get("hub_url") or f"http://127.0.0.1:{DEFAULT_HUB_PORT}"),
+            hub_url=hub_url,
             allowed_callers=[str(item) for item in allowed],
             log_file=data.get("log_file"),
             harness_tools=harness,
@@ -114,6 +149,8 @@ class AgentConfig:
             max_depth=max_depth,
             ai=dict(raw_ai),
             pet=dict(raw_pet),
+            device_name=device_name,
+            remote_url=remote_url,
         )
 
 
@@ -145,6 +182,8 @@ class Agent:
         self._ui_probe_lock = threading.Lock()
         self._ui_probe_cache: tuple[float, bool] = (0.0, False)
         self.ai_setup = AiSetupManager(self)
+        self.remote = RemoteRegistrar(self)
+        self.remote_setup = RemoteSetupManager(self)
 
     # ---------------------------------------------------------------- helpers
     def _count(self, ok: bool, code: str | None = None) -> None:
@@ -175,6 +214,9 @@ class Agent:
             "service": "devicebridge-agent",
             "protocol": PROTOCOL_VERSION,
             "device_id": self.config.device_id,
+            "device_name": effective_device_name(self.config),
+            "remote_url": self.config.remote_url,
+            "remote": self.remote.snapshot(),
             "pid": os.getpid(),
             "port": self.port,
             "uptime_s": round(time.monotonic() - self.started_mono, 1),
@@ -221,10 +263,12 @@ class Agent:
             return {
                 "ok": True,
                 "device_id": self.config.device_id,
+                "device_name": effective_device_name(self.config),
                 "mode": "direct",
                 "hub_online": False,
                 "link_online": link_online,
                 "peers": peers,
+                "remote": self.remote.snapshot(),
                 "tools": sorted(self.tools),
                 "harness_tools": sorted(self.harness_map),
                 "test_tools": self.config.test_tools,
@@ -239,16 +283,80 @@ class Agent:
         return {
             "ok": True,
             "device_id": self.config.device_id,
+            "device_name": effective_device_name(self.config),
             "mode": "hub",
             "hub_online": hub_online,
             "link_online": hub_online,
             "hub_url": self.config.hub_url,
             "peers": peers,
+            "remote": self.remote.snapshot(),
             "tools": sorted(self.tools),
             "harness_tools": sorted(self.harness_map),
             "test_tools": self.config.test_tools,
             "simulated": self.config.simulate,
         }
+
+    # ------------------------------------------------------------ remote config
+    def apply_remote_config(
+        self,
+        *,
+        server: Any = None,
+        device_id: Any = None,
+        device_name: Any = None,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        """热更新远端配置并写回 agent.json；不打印、不修改 token。"""
+        if clear:
+            return self.clear_remote_config()
+        if server is None:
+            raise BridgeError("invalid_remote_url", "缺少远端服务器地址", http_status=400)
+        normalized = normalize_remote_url(server)
+        did_raw = device_id if isinstance(device_id, str) and device_id.strip() else self.config.device_id
+        did = validate_device_id(did_raw)
+        old_id = self.config.device_id
+        name_raw = (
+            device_name
+            if isinstance(device_name, str) and device_name.strip()
+            else effective_device_name(self.config)
+        )
+        dname = validate_device_name(name_raw)
+        if self.config.config_path:
+            persist_remote_config(
+                self.config.config_path,
+                server=normalized,
+                device_id=did,
+                device_name=dname,
+            )
+        self.config.device_id = did
+        self.config.device_name = dname
+        self.config.remote_url = normalized
+        self.config.hub_url = normalized
+        if did != old_id and self._pet_engine is not None:
+            try:
+                self._pet_engine.device_id = did
+            except Exception:  # noqa: BLE001
+                pass
+        self.remote.config_changed()
+        self.logger.log(
+            {
+                "event": "remote_config_changed",
+                "device": did,
+                "device_name": dname,
+                "server": normalized,
+            }
+        )
+        return self.remote.snapshot()
+
+    def clear_remote_config(self) -> dict[str, Any]:
+        if self.config.config_path:
+            persist_remote_config(self.config.config_path, clear=True)
+        old_remote = self.config.remote_url
+        self.config.remote_url = ""
+        if old_remote and self.config.hub_url.rstrip("/") == old_remote.rstrip("/"):
+            self.config.hub_url = f"http://127.0.0.1:{DEFAULT_HUB_PORT}"
+        self.remote.config_changed()
+        self.logger.log({"event": "remote_config_cleared", "device": self.config.device_id})
+        return self.remote.snapshot()
 
     def local_ai_chat(self, arguments: dict[str, Any]) -> Any:
         """板端 App 调用本机 AI 助手；不走网络鉴权，只接受 127.0.0.1 请求。"""
@@ -602,10 +710,12 @@ class Agent:
         server = self.make_server()
         self._thread = threading.Thread(target=server.serve_forever, name=f"agent-{self.config.device_id}", daemon=True)
         self._thread.start()
+        self.remote.start()
         return self.port
 
     def serve_forever(self) -> None:
         server = self.make_server()
+        self.remote.start()
         print(json_text({"event": "agent_started", "device_id": self.config.device_id, "bind": self.config.bind, "port": self.port, "tools": sorted(self.tools)}), flush=True)
         try:
             server.serve_forever()
@@ -615,6 +725,11 @@ class Agent:
             server.server_close()
 
     def shutdown(self) -> None:
+        try:
+            self.remote.stop()
+            self.remote_setup.close()
+        except Exception:
+            pass
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -729,6 +844,9 @@ def _make_handler(agent: Agent) -> type[BaseHTTPRequestHandler]:
             if path == "/pet/action" or path.startswith("/harness/local/"):
                 self._handle_pet_local(path, body)
                 return
+            if path == "/remote/config":
+                self._handle_remote_config(body)
+                return
             if path.startswith("/harness/"):
                 self._handle_harness(path, body)
                 return
@@ -752,6 +870,36 @@ def _make_handler(agent: Agent) -> type[BaseHTTPRequestHandler]:
                 self._send_json(status, result)
             else:
                 self._send_error("not_found", f"unknown path: {path}", status=404)
+
+        def _handle_remote_config(self, body: bytes) -> None:
+            remote = self.client_address[0] if self.client_address else ""
+            if not is_loopback_ip(remote):
+                self._send_error("forbidden", "remote config endpoint is localhost only", status=403)
+                return
+            try:
+                data = self._parse_json(body)
+            except BridgeError as exc:
+                self._send_error(exc.code, exc.message, status=exc.http_status)
+                return
+            if not isinstance(data, dict):
+                self._send_error("invalid_request", "request body must be a JSON object", status=400)
+                return
+            try:
+                clear = bool(data.get("clear", False))
+                snapshot = agent.apply_remote_config(
+                    server=data.get("server"),
+                    device_id=data.get("device_id"),
+                    device_name=data.get("device_name"),
+                    clear=clear,
+                )
+                if not clear and snapshot.get("configured"):
+                    agent.remote.register_once()
+                    snapshot = agent.remote.snapshot()
+            except BridgeError as exc:
+                status = exc.http_status if 400 <= exc.http_status < 500 else 200
+                self._send_json(status, error_envelope(exc.code, exc.message, details=exc.details))
+                return
+            self._send_json(200, ok_envelope(snapshot))
 
         def _handle_local_ai(self, body: bytes) -> None:
             remote = self.client_address[0] if self.client_address else ""

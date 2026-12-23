@@ -1734,10 +1734,11 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in self.ui._sheet_model("play")["rows"]], ["play_pat", "play_local", "play_peer"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("train")["rows"]], ["train_start", "train_delegate"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("sleep")["rows"]], ["sleep_go", "wake_up"])
-        self.assertEqual([r["id"] for r in self.ui._sheet_model("more")["rows"]], ["t_ai"])
+        self.assertEqual([r["id"] for r in self.ui._sheet_model("more")["rows"]], ["t_ai", "t_remote"])
         self.assertEqual([t["id"] for t in self.ui._sheet_model("more")["tiles"]],
                          ["t_photo", "t_vision", "t_social", "t_inbox", "t_delegate", "t_speak"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("ai")["rows"]], ["ai_begin", "ai_clear"])
+        self.assertEqual([r["id"] for r in self.ui._sheet_model("remote")["rows"]], ["remote_begin", "remote_clear"])
         # 训练抽屉附带本领熟练度横条；睡觉抽屉按状态切换 primary 高亮
         tr = self.ui._sheet_model("train")
         self.assertIn("extra", tr)
@@ -1903,6 +1904,9 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertEqual(pet_main.parse_pet_command("打开AI设置"), {"kind": "open_sheet", "sheet": "ai"})
         self.assertEqual(pet_main.parse_pet_command("配置API Key"), {"kind": "open_sheet", "sheet": "ai"})
         self.assertEqual(pet_main.parse_pet_command("扫码配对"), {"kind": "open_sheet", "sheet": "ai"})
+        self.assertEqual(pet_main.parse_pet_command("远端配置"), {"kind": "open_sheet", "sheet": "remote"})
+        self.assertEqual(pet_main.parse_pet_command("打开远端设置"), {"kind": "open_sheet", "sheet": "remote"})
+        self.assertEqual(pet_main.parse_pet_command("配置远端服务器"), {"kind": "open_sheet", "sheet": "remote"})
         self.assertEqual(pet_main.parse_pet_command("喂食")["kind"], "care")
         self.assertEqual(pet_main.parse_pet_command("拍照")["kind"], "photo")
         self.assertEqual(pet_main.parse_pet_command("今天天气怎么样")["kind"], "chat")
@@ -1929,12 +1933,13 @@ class HomeDrawerSheetTests(unittest.TestCase):
             "play": ["玩耍", "贴贴 · 摸摸头", "捉光点", "找对端小伙伴玩"],
             "train": ["训练", "开始特训", "本领熟练度", "命令 Lv.3"],
             "sleep": ["睡觉", "盖被子睡觉", "叫醒果仔"],
-            "more": ["更多操作", "AI 设置", "拍照", "识图", "串门社交", "好友来信", "委派对端", "朗读"],
+            "more": ["更多操作", "AI 设置", "远端配置", "拍照", "识图", "串门社交", "好友来信", "委派对端", "朗读"],
             "social": ["串门社交", "去串门", "一起玩", "送松果礼", "夸夸对端"],
             "delegate": ["委派对端", "问问对端在干嘛", "让对端讲个笑话", "求一句鼓励"],
             "dossier": ["灵宠档案", "本领熟练度", "距进化", "换个名字", "初次贴贴"],
             "inbox": ["好友来信", "全部已读", "栗栗 · 传话"],
             "ai": ["AI 设置", "等待生成二维码", "生成配对二维码", "清除 API Key"],
+            "remote": ["远端配置", "尚未配置远端", "生成配置二维码", "清除远端配置"],
         }
         for kind in pet_main.SHEET_KINDS:
             texts.clear()
@@ -1980,6 +1985,16 @@ class HomeDrawerSheetTests(unittest.TestCase):
             "ai": {"configured": configured, "enabled": True, "model": "MiniCPM5-1B",
                    "endpoint": "https://api.modelbest.cn/v1", "note": ""},
             "reply": "配对页已开启",
+        }
+
+    def _remote_begin_response(self):
+        return {
+            "ok": True, "active": True, "code": "654321", "host": "10.0.0.5", "port": 45679,
+            "url": "http://10.0.0.5:45679/remote-setup?code=654321", "expires_in": 300,
+            "qr_size": 33, "qr_rows": self._qr_rows_33(),
+            "remote": {"configured": False, "server": "", "device_id": "a", "device_name": "果仔-a",
+                       "registered": False, "online": False, "last_error": "", "last_error_code": ""},
+            "reply": "远端配置页已开启",
         }
 
     def _render_texts(self):
@@ -2112,6 +2127,178 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.ui._handle_ai_result("AI配对", None, RuntimeError("连接后台超时"))
         self.assertEqual(self.ui.title, "AI 设置没成功")
         self.assertIn("连接后台超时", self.ui.reply)
+
+    def test_70_remote_sheet_auto_begin_qr_render_and_close_cancels(self):
+        self.ui.remote_info = {"configured": False, "server": "", "device_id": "a", "device_name": "果仔-a",
+                               "registered": False, "online": False}
+        self.stub_response = self._remote_begin_response()
+        # 更多 → 远端配置：未配置时自动请求生成二维码
+        self._tap(center(pet_main.RECTS["more"]))
+        self.assertEqual(self.ui.sheet, {"kind": "more"})
+        self._tap(self._row_center("more", "t_remote"))
+        self.assertEqual(self.ui.sheet, {"kind": "remote"})
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "remote_setup_begin")
+        setup = self.ui._remote_setup
+        self.assertIsInstance(setup, dict)
+        self.assertTrue(setup["active"])
+        self.assertEqual(setup["code"], "654321")
+        self.assertEqual(len(setup["qr_rows"]), 33)
+        self.assertGreater(setup["deadline"], time.monotonic())
+
+        remote_model = self.ui._sheet_model("remote")
+        self.assertEqual(remote_model["rows"][0]["tag"], "待扫码")
+        self.assertEqual(remote_model["rows"][0]["title"], "重新生成二维码")
+        more_model = self.ui._sheet_model("more")
+        self.assertEqual(next(r for r in more_model["rows"] if r["id"] == "t_remote")["tag"], "待扫码")
+        joined = self._render_texts()
+        for want in ("远端配置", "待扫码", "配置码 654321", "重新生成二维码", "清除远端配置", "尚未配置远端服务器"):
+            self.assertIn(want, joined)
+
+        # 关闭抽屉：清本地会话并通知后台取消临时配置服务
+        cx, cy, cw, ch = remote_model["close"]
+        self._tap((cx + cw // 2, cy + ch // 2))
+        self.assertIsNone(self.ui.sheet)
+        self.assertIsNone(self.ui._remote_setup)
+        self.assertTrue(self._wait_call("remote_setup_cancel"), "关闭远端配置抽屉应调用 remote_setup_cancel")
+
+        # 生成请求晚到但抽屉已关闭：不保留本地会话，并取消后台会话
+        self.calls.clear()
+        self.ui.sheet = None
+        self.ui._remote_setup = None
+        self.ui._handle_remote_result("远端配置码", self._remote_begin_response(), None)
+        self.assertIsNone(self.ui._remote_setup)
+        self.assertTrue(self._wait_call("remote_setup_cancel"))
+        # 错误结果提示
+        self.ui._handle_remote_result("远端配置码", None, RuntimeError("连接后台超时"))
+        self.assertEqual(self.ui.title, "远端配置没成功")
+        self.assertIn("连接后台超时", self.ui.reply)
+
+    def test_71_remote_sheet_connected_error_event_and_clear(self):
+        registered_remote = {
+            "configured": True, "server": "https://bridge.example.com:17900", "device_id": "a",
+            "device_name": "果仔-a", "registered": True, "online": True, "last_error": "", "last_error_code": "",
+        }
+        self.ui.remote_info = dict(registered_remote)
+        # 已配置时打开抽屉不自动生成二维码
+        self.ui.execute_intent({"kind": "open_sheet", "sheet": "remote"})
+        self.assertEqual(self.ui.sheet, {"kind": "remote"})
+        self._flush()
+        self.assertEqual(self.calls, [])
+        joined = self._render_texts()
+        for want in ("远端配置", "已注册在线", "bridge.example.com:17900", "ID a · 果仔-a",
+                     "设备 果仔-a", "重新生成二维码", "清除远端配置"):
+            self.assertIn(want, joined)
+        more_model = self.ui._sheet_model("more")
+        self.assertEqual(next(r for r in more_model["rows"] if r["id"] == "t_remote")["tag"], "已注册")
+
+        # 清除远端配置
+        self.ui.remote_info = {
+            "configured": True, "server": "https://bridge.example.com:17900", "device_id": "a",
+            "device_name": "果仔-a", "registered": True, "online": True,
+        }
+        self.stub_response = {
+            "ok": True,
+            "remote": {"configured": False, "server": "", "device_id": "a", "device_name": "果仔-a",
+                       "registered": False, "online": False},
+            "reply": "已清除远端配置，板子不再向远端服务器注册。",
+        }
+        self._tap(self._row_center("remote", "remote_clear"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "remote_clear")
+        self.assertEqual(self.ui.title, "远端配置")
+        self.assertFalse(self.ui.remote_info.get("configured"))
+        self.ui.sheet = {"kind": "remote"}
+        joined = self._render_texts()
+        for want in ("尚未配置远端", "生成配置二维码"):
+            self.assertIn(want, joined)
+
+        # 手机页保存成功后后台推送 remote_changed 事件：更新状态并清掉二维码会话
+        self.ui._remote_setup = {"active": True, "code": "654321", "qr_rows": self._qr_rows_33(),
+                                 "deadline": time.monotonic() + 200}
+        self.ui._handle_event({"type": "remote_changed", "remote": registered_remote})
+        self.assertIsNone(self.ui._remote_setup)
+        self.assertEqual(self.ui.remote_info.get("server"), "https://bridge.example.com:17900")
+        self.assertTrue(self.ui.chat_messages and "已连接到远端服务器" in self.ui.chat_messages[-1]["text"])
+
+        # 名称冲突重试态：展示错误码与错误文案
+        self.ui.remote_info = {
+            "configured": True, "server": "http://10.0.0.2:17900", "device_id": "a", "device_name": "果仔-a",
+            "registered": False, "online": False, "last_error": "设备名称已被占用",
+            "last_error_code": "name_conflict",
+        }
+        joined = self._render_texts()
+        for want in ("重试中", "尚未注册成功", "设备名称已被占用", "错误码 name_conflict"):
+            self.assertIn(want, joined)
+
+        # 二维码过期状态（未配置远端时展示过期卡片）
+        self.ui.remote_info = {"configured": False, "server": "", "device_id": "a", "device_name": "果仔-a",
+                               "registered": False, "online": False}
+        self.ui._remote_setup = {"active": True, "code": "654321", "qr_rows": self._qr_rows_33(),
+                                 "deadline": time.monotonic() - 2}
+        joined = self._render_texts()
+        for want in ("二维码已过期", "重新生成二维码", "已过期"):
+            self.assertIn(want, joined)
+
+    def test_72_poller_seq_zero_does_not_skip_first_event(self):
+        ui = pet_main.PetApp()
+        ui.client.ensure_agent = lambda timeout=10.0: True
+        ui.client.pet_get = lambda path, timeout=3.0: {"ok": True}
+        polls = {"events": 0}
+        remote_snap = {
+            "configured": True, "server": "https://bridge.example.com:17900", "device_id": "a",
+            "device_name": "果仔-a", "registered": True, "online": True,
+        }
+
+        def fake_get(path, timeout=3.0):
+            if path.startswith("/pet/status"):
+                return {"ok": True, "pet": {"name": "果仔"}, "bridge": {}, "ai": {}, "remote": {}, "history": []}
+            if "after=999999999" in path:
+                # 首次同步时后台还没有任何事件，last_seq 合法地等于 0
+                return {"events": [], "last_seq": 0, "boot_id": "B1"}
+            if path.startswith("/pet/events"):
+                polls["events"] += 1
+                if polls["events"] == 1:
+                    return {"events": [], "last_seq": 0, "boot_id": "B1"}
+                return {"events": [{"seq": 1, "type": "remote_changed", "remote": remote_snap}],
+                        "last_seq": 1, "boot_id": "B1"}
+            return {}
+
+        ui.client.pet_get = fake_get
+        ui._remote_setup = {"active": True, "code": "654321", "qr_rows": self._qr_rows_33(),
+                            "deadline": time.monotonic() + 100}
+        ui._start_poller()
+        try:
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 3.0 and not ui.remote_info.get("registered"):
+                ui.advance()
+                time.sleep(0.05)
+            ui.advance()
+        finally:
+            ui._poller_stop.set()
+        self.assertEqual(ui.remote_info.get("server"), "https://bridge.example.com:17900")
+        self.assertIsNone(ui._remote_setup, "remote_changed 事件应取消本地二维码会话")
+        self.assertTrue(any("已连接到远端服务器" in str(m.get("text")) for m in ui.chat_messages))
+        self.assertGreaterEqual(polls["events"], 2, "last_seq=0 初始化后应继续拉取新事件")
+
+    def test_73_clear_event_does_not_kill_new_qr_session(self):
+        ui = pet_main.PetApp()
+        ui.sheet = {"kind": "remote"}
+        ui._remote_setup = {"active": True, "code": "512340", "qr_rows": self._qr_rows_33(),
+                            "deadline": time.monotonic() + 100}
+        # 上一轮清除留下的 remote_changed（未配置/未注册）晚到，不能清掉刚自动生成的新二维码
+        ui._handle_event({"type": "remote_changed", "remote": {
+            "configured": False, "server": "", "device_id": "a", "device_name": "果仔-a",
+            "registered": False, "online": False,
+        }})
+        self.assertTrue((ui._remote_setup or {}).get("active"), "未注册的旧事件不应取消新二维码")
+        self.assertEqual((ui._remote_setup or {}).get("code"), "512340")
+        # 真正注册成功的 remote_changed 仍应收掉二维码
+        ui._handle_event({"type": "remote_changed", "remote": {
+            "configured": True, "server": "https://bridge.example.com:17900", "device_id": "a",
+            "device_name": "果仔-a", "registered": True, "online": True,
+        }})
+        self.assertIsNone(ui._remote_setup)
 
 
 if __name__ == "__main__":

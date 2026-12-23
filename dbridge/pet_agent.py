@@ -211,12 +211,18 @@ class PetEngine:
             "pet": self.state.ui_snapshot(self.device_id),
             "bridge": bridge,
             "ai": ai,
+            "remote": self._remote_snapshot(),
             "pending": pending,
             "pending_count": len(pending),
             "last_reply": self._last_reply,
             "history": self.state.recent_history(16),
             "ts": round(time.time(), 3),
         }
+
+    def _remote_snapshot(self) -> dict[str, Any]:
+        remote = getattr(self.agent, "remote", None)
+        snapshot = getattr(remote, "snapshot", None)
+        return snapshot() if callable(snapshot) else {}
 
     def pending_for_ui(self) -> list[dict[str, Any]]:
         now = time.time()
@@ -329,6 +335,33 @@ class PetEngine:
             return self.agent.ai_setup.cancel()
         if op == "ai_clear_key":
             return self.agent.ai_setup.clear_key()
+        if op == "remote_status":
+            return {"ok": True, "remote": self._remote_snapshot()}
+        if op == "remote_setup_begin":
+            return self.agent.remote_setup.begin()
+        if op == "remote_setup_status":
+            return self.agent.remote_setup.status()
+        if op == "remote_setup_cancel":
+            return self.agent.remote_setup.cancel(expected_code=str(body.get("expected_code") or ""))
+        if op == "remote_set":
+            snapshot = self.agent.apply_remote_config(
+                server=body.get("server") if body.get("server") is not None else body.get("remote_url"),
+                device_id=body.get("device_id"),
+                device_name=body.get("device_name") if body.get("device_name") is not None else body.get("name"),
+            )
+            if snapshot.get("configured"):
+                self.agent.remote.register_once()
+                snapshot = self.agent.remote.snapshot()
+            self.emit("remote_changed", remote=snapshot)
+            reply = f"远端服务器已设为 {snapshot.get('server')}，我是「{snapshot.get('device_name')}」（ID {snapshot.get('device_id')}）。"
+            self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
+            return {"ok": True, "remote": snapshot, "reply": reply, "message_id": self._last_message_id}
+        if op == "remote_clear":
+            snapshot = self.agent.clear_remote_config()
+            self.emit("remote_changed", remote=snapshot)
+            reply = "远端配置已清除，现在不再向远端服务器注册。"
+            self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
+            return {"ok": True, "remote": snapshot, "reply": reply, "message_id": self._last_message_id}
 
         if op in CARE_OPS:
             food = str(body.get("food") or "nut")
