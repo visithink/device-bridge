@@ -88,7 +88,8 @@ PALETTE_RGB = {
     "white": (255, 255, 255),
 }
 
-# 2.0 小屏布局：底部 5 Tab 单层导航 + 触控目标 ≥46px；所有热区集中定义，单测按视图校验无重叠
+# 3.1 小屏布局：底部 6 Tab 单层导航 + 触控目标 ≥46px；所有热区集中定义，单测按视图校验无重叠
+# 陪伴页只保留舞台、状态条、4 个照顾抽屉键、「按住说话」与「更多」；拍照/识图/串门/来信/委派/朗读/档案都收进弹窗
 RECTS = {
     # 顶栏（全局）
     "bridge": (432, 8, 92, 38),
@@ -97,15 +98,14 @@ RECTS = {
     "stage": (14, 52, 612, 222),
     "inbox_btn": (24, 62, 116, 28),
     "close_preview": (500, 60, 40, 34),
+    "dossier_btn": (546, 62, 68, 28),
     "stats_card": (14, 278, 612, 32),
-    "feed": (14, 314, 148, 50),
-    "play": (168, 314, 148, 50),
-    "train": (322, 314, 148, 50),
-    "sleep": (476, 314, 148, 50),
-    "mic": (14, 370, 286, 54),
-    "photo": (306, 370, 100, 54),
-    "vision": (412, 370, 100, 54),
-    "social": (518, 370, 108, 54),
+    "feed": (14, 314, 148, 54),
+    "play": (168, 314, 148, 54),
+    "train": (322, 314, 148, 54),
+    "sleep": (476, 314, 148, 54),
+    "mic": (14, 372, 372, 54),
+    "more": (392, 372, 232, 54),
     # 对话（Chat）
     "chat_panel": (14, 52, 552, 264),
     "chat_page_up": (576, 56, 46, 46),
@@ -159,7 +159,7 @@ TAB_RECTS = {
 
 # 每个视图下真正可点的热区（容器底板 stage/chat_panel/viewfinder 不参与互斥校验）
 VIEW_RECTS = {
-    "home": ("bridge", "exit", "inbox_btn", "close_preview", "stats_card", "feed", "play", "train", "sleep", "mic", "photo", "vision", "social"),
+    "home": ("bridge", "exit", "inbox_btn", "close_preview", "dossier_btn", "stats_card", "feed", "play", "train", "sleep", "mic", "more"),
     "chat": ("bridge", "exit", "chat_page_up", "chat_page_down", "chat_speak", "chat_clear", "chip_status", "chip_photo", "chip_social", "chip_vision", "chat_mic", "chat_speak_bottom", "chat_latest"),
     "live": ("bridge", "exit", "live_snap", "live_ask", "live_close"),
     "tools": ("bridge", "exit", "tools_page_up", "tools_page_down", "tool_add1", "tool_add2", "tool_add3"),
@@ -167,13 +167,47 @@ VIEW_RECTS = {
     "bridge": ("bridge", "exit", "b_ping", "b_info", "b_capture", "b_led", "b_ai_auto", "b_ai_chat", "b_refresh"),
 }
 
+# 3.1 底部操作抽屉（弹窗）：点击 喂食/玩耍/训练/睡觉/更多/档案 后在屏幕底部弹出；独立于 RECTS 主热区表
+SHEET_X, SHEET_W, SHEET_BOTTOM = 10, 620, 474
+SHEET_HEADER_H, SHEET_PAD_BOTTOM = 72, 14
+SHEET_ROW_H, SHEET_ROW_GAP = 56, 8
+SHEET_TILE_H, SHEET_TILE_GAP = 58, 8
+SHEET_KINDS = ("feed", "play", "train", "sleep", "more", "social", "delegate", "inbox", "dossier")
+SHEET_ACCENTS = {
+    "feed": "amber", "play": "green", "train": "purple", "sleep": "sky",
+    "more": "mint", "social": "orange", "delegate": "sky", "inbox": "amber", "dossier": "mint",
+}
+
+
+def sheet_panel_rect(content_h):
+    """由内容高度推出底部抽屉面板矩形：底边贴齐 SHEET_BOTTOM，向上撑开。"""
+    h = int(content_h)
+    return (SHEET_X, SHEET_BOTTOM - h, SHEET_W, h)
+
+
+def sheet_row_rects(panel_y, count):
+    """抽屉里的列表行：等宽 588×56、间距 8，单列从上往下排。"""
+    out = []
+    for i in range(max(0, int(count))):
+        out.append((SHEET_X + 16, int(panel_y) + SHEET_HEADER_H + i * (SHEET_ROW_H + SHEET_ROW_GAP), SHEET_W - 32, SHEET_ROW_H))
+    return out
+
+
+def sheet_tile_rects(panel_y, count):
+    """抽屉里的双列瓦片：286×58，两列间距 16，按行排布。"""
+    out = []
+    for i in range(max(0, int(count))):
+        col, row = i % 2, i // 2
+        out.append((SHEET_X + 16 + col * 302, int(panel_y) + SHEET_HEADER_H + row * (SHEET_TILE_H + SHEET_TILE_GAP), 286, SHEET_TILE_H))
+    return out
+
 TOOLS_PAGE_SIZE = 2
 SCHED_PAGE_SIZE = 3
 MAX_SCHEDULES = 20
 MAX_CUSTOM_TOOLS = 16
 CAPTURE_DIR = "/root/devicebridge/pet/captures"
 BRIDGE_PREVIEW_PATH = "/tmp/pineapet_peer_preview.jpg"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 TOOL_FALLBACK_CHIPS = ("终端命令", "文件读写", "进程管理", "系统信息", "本机拍照", "云端识图", "语音朗读", "补光灯")
 
 PET_HIT_RECT = (142, 58, 356, 204)
@@ -282,6 +316,12 @@ def parse_pet_command(raw_text):
         return {"kind": "care", "op": "wake"}
     if re.search(r"(睡觉|晚安|去休息|哄睡)", compact):
         return {"kind": "care", "op": "sleep"}
+
+    # 3.5 打开底部操作抽屉（档案 / 更多）
+    if compact in ("打开档案", "灵宠档案", "看看档案", "宠物档案", "看看属性", "属性面板", "打开详情"):
+        return {"kind": "open_sheet", "sheet": "dossier"}
+    if compact in ("更多操作", "更多功能", "打开更多", "更多"):
+        return {"kind": "open_sheet", "sheet": "more"}
 
     # 4. 拍照 / 朗读 / 改名
     if re.search(r"(拍照|拍一张|拍张照|拍张照片|咔嚓|看看周围|看看镜头)", compact):
@@ -938,11 +978,12 @@ def draw_pill(dst, x, y, w, h, label, fg, bg_col, border_col=None, dot_col=None,
         draw_center(dst, int(x + w // 2), ty, label, fg, font)
 
 
-def draw_button(dst, rect, label, p, border=None, fill=None, font="pet16", sub=None, label_color=None, icon=None, icon_col=None):
+def draw_button(dst, rect, label, p, border=None, fill=None, font="pet16", sub=None, label_color=None, icon=None, icon_col=None, chevron=False):
     x, y, w, h = [int(v) for v in rect]
     border = border or p["border_soft"]
     fill = fill or p["panel2"]
     draw_card(dst, x, y, w, h, min(10, h // 3), fill, border, 1)
+    tx_shift = -6 if chevron else 0
     if icon is not None:
         # 左侧圆角图标章
         chip_s = min(26, h - 10)
@@ -952,19 +993,23 @@ def draw_button(dst, rect, label, p, border=None, fill=None, font="pet16", sub=N
         chip_bg = pal_color(mix_rgb(PALETTE_RGB["panel2"], _icon_accent_rgb(icon, ic, p), 0.20))
         round_rect(dst, cx0, cy0, chip_s, chip_s, 7, chip_bg)
         draw_icon(dst, icon, cx0 + chip_s // 2, cy0 + chip_s // 2, ic)
-        label_cx = int(x + 36 + (w - 36) // 2)
+        label_cx = int(x + 36 + (w - 36) // 2) + tx_shift
         if sub:
-            draw_center(dst, label_cx, y + 5, label, label_color or p["text"], font)
-            draw_center(dst, label_cx, y + 24, sub, p["muted"], "pet12")
+            ty0 = y + max(3, (h - 40) // 2)
+            draw_center(dst, label_cx, ty0, label, label_color or p["text"], font)
+            draw_center(dst, label_cx, ty0 + 19, sub, p["muted"], "pet12")
         else:
             fsize = next((sz for n, sz in FONT_SIZES if n == font), 14)
             draw_center(dst, label_cx, y + (h - fsize) // 2 - 2, label, label_color or p["text"], font)
     elif sub:
-        draw_center(dst, x + w // 2, y + 5, label, label_color or p["text"], font)
-        draw_center(dst, x + w // 2, y + 25, sub, p["muted"], "pet12")
+        ty0 = y + max(3, (h - 40) // 2)
+        draw_center(dst, x + w // 2, ty0, label, label_color or p["text"], font)
+        draw_center(dst, x + w // 2, ty0 + 19, sub, p["muted"], "pet12")
     else:
         fsize = next((sz for n, sz in FONT_SIZES if n == font), 14)
-        draw_center(dst, x + w // 2, y + (h - fsize) // 2 - 2, label, label_color or p["text"], font)
+        draw_center(dst, x + w // 2 + tx_shift, y + (h - fsize) // 2 - 2, label, label_color or p["text"], font)
+    if chevron:
+        draw_text(dst, x + w - 16, y + h // 2 - 13, "›", p["muted"], "pet20")
 
 
 def _icon_accent_rgb(icon, ic, p):
@@ -978,6 +1023,8 @@ def _icon_accent_rgb(icon, ic, p):
         "vision": PALETTE_RGB["mint"], "social": PALETTE_RGB["orange"], "gift": PALETTE_RGB["pink"],
         "mic": PALETTE_RGB["mint"], "bridge": PALETTE_RGB["mint"], "exit": PALETTE_RGB["red"],
         "speak": PALETTE_RGB["amber"], "power": PALETTE_RGB["red"],
+        "heart": PALETTE_RGB["pink"], "info": PALETTE_RGB["mint"], "more": PALETTE_RGB["mint"],
+        "mail": PALETTE_RGB["amber"], "cake": PALETTE_RGB["amber"], "delegate": PALETTE_RGB["sky"],
     }
     return mapping.get(icon, PALETTE_RGB["mint"])
 
@@ -1088,9 +1135,39 @@ def draw_icon(dst, kind, cx, cy, col, bg_cut=None):
         round_rect(dst, cx - 8, cy - 2, 16, 10, 2, col)
         round_rect(dst, cx - 9, cy - 6, 18, 5, 2, col)
         dark = pal_color(PALETTE_RGB["panel2"])
-        dst.draw_rect(int(cx - 1), int(cy - 6), 3, 14, dark, -1)
+        dst.draw_rect(int(cx - 1), int(cy -6), 3, 14, dark, -1)
         dst.draw_circle(int(cx - 3), int(cy - 8), 3, col, 2)
         dst.draw_circle(int(cx + 3), int(cy - 8), 3, col, 2)
+    elif kind == "heart":
+        draw_heart(dst, cx, cy, 17, col)
+    elif kind == "info":
+        dst.draw_circle(int(cx), int(cy), 9, col, 2)
+        dst.draw_circle(int(cx), int(cy - 4), 2, col, -1)
+        dst.draw_line(int(cx), int(cy - 1), int(cx), int(cy + 5), col, 2)
+    elif kind == "more":
+        for ox in (-8, 2):
+            for oy in (-8, 2):
+                round_rect(dst, cx + ox, cy + oy, 6, 6, 2, col)
+    elif kind == "mail":
+        # 信封：圆角矩形 + 折线封口
+        round_rect(dst, cx - 9, cy - 6, 18, 13, 3, col)
+        dst.draw_line(int(cx - 8), int(cy - 4), int(cx), int(cy + 2), bg_cut, 2)
+        dst.draw_line(int(cx), int(cy + 2), int(cx + 8), int(cy - 4), bg_cut, 2)
+    elif kind == "cake":
+        # 纸杯蛋糕：杯托 + 奶油 + 樱桃
+        round_rect(dst, cx - 7, cy + 1, 14, 8, 2, col)
+        dst.draw_line(int(cx - 7), int(cy), int(cx + 7), int(cy), bg_cut, 1)
+        dst.draw_circle(int(cx - 4), int(cy - 2), 4, col, -1)
+        dst.draw_circle(int(cx + 4), int(cy - 2), 4, col, -1)
+        dst.draw_circle(int(cx), int(cy - 5), 5, col, -1)
+        dst.draw_circle(int(cx), int(cy - 9), 2, col, -1)
+    elif kind == "delegate":
+        # 纸飞机：机头 + 折痕 + 尾翼
+        dst.draw_line(int(cx - 9), int(cy + 5), int(cx + 9), int(cy - 6), col, 2)
+        dst.draw_line(int(cx - 9), int(cy + 5), int(cx - 1), int(cy - 1), col, 2)
+        dst.draw_line(int(cx - 1), int(cy - 1), int(cx + 9), int(cy - 6), col, 2)
+        dst.draw_line(int(cx - 1), int(cy - 1), int(cx - 2), int(cy + 6), col, 2)
+        dst.draw_line(int(cx - 2), int(cy + 6), int(cx + 9), int(cy - 6), col, 2)
     elif kind == "mic":
         round_rect(dst, cx - 4, cy - 9, 8, 12, 4, col)
         dst.draw_line(int(cx - 7), int(cy - 2), int(cx - 7), int(cy + 1), col, 2)
@@ -1382,6 +1459,8 @@ class PetApp:
             "ok": True,
             "ts": 0.0,
         }
+        # 3.1 底部操作抽屉：None 或 {"kind": "feed"|"play"|"train"|"sleep"|"more"|"social"|"delegate"|"inbox"|"dossier"}
+        self.sheet = None
 
         self._lock = threading.Lock()
         self._inbox = queue.Queue(maxsize=80)
@@ -1466,6 +1545,21 @@ class PetApp:
         if reply_text:
             self.set_dialog("松果灵宠", reply_text, reply_text)
             self._push_chat("pet", reply_text, title="松果灵宠")
+
+    def _apply_care_snapshot(self, care):
+        """照顾动作成功后立刻把返回的四维/等级/睡觉态回填到 self.pet，避免等下一轮 2 秒状态轮询才刷新（抽屉高亮与活力条即时同步）。"""
+        if not isinstance(care, dict) or not care.get("ok"):
+            return
+        pet = self.pet if isinstance(self.pet, dict) else {}
+        self.pet = pet
+        for key in ("level", "satiety", "mood", "energy", "affection", "nuts"):
+            if isinstance(care.get(key), (int, float)):
+                pet[key] = care[key]
+        action = str(care.get("action") or "")
+        if action == "sleep":
+            pet["resting"] = True
+        elif action == "wake":
+            pet["resting"] = False
 
     def _worker_call(self, label, fn, kind=None):
         if self.busy_op is not None:
@@ -1712,9 +1806,16 @@ class PetApp:
 
         if result.get("pending"):
             self.pending = result["pending"]
+        if label == "已读好友消息":
+            if isinstance(result.get("pet"), dict):
+                self.pet = result["pet"]
+            return
+        if label == "改名字" and result.get("name") and isinstance(self.pet, dict):
+            self.pet["name"] = str(result["name"])
         reply = result.get("reply") or result.get("text")
-        if label in ("喂食", "玩耍", "训练", "抚摸", "睡觉", "起床") and "care" in result:
+        if isinstance(result.get("care"), dict):
             care = result["care"] or {}
+            self._apply_care_snapshot(care)
             self._apply_effect(care.get("effect"), reply or care.get("text") or "好耶～")
             if care.get("leveled_up"):
                 self._spawn_anim("star", 12)
@@ -1879,6 +1980,258 @@ class PetApp:
                 self._inbox.put(("result", label, None, exc))
         threading.Thread(target=_run, daemon=True).start()
 
+    # ------------------------------------------------- 3.1 底部操作抽屉（弹窗）
+    def _sheet_base_model(self, kind, title, subtitle, panel, rows=None, tiles=None):
+        px, py, pw, ph = panel
+        return {
+            "kind": kind, "title": title, "subtitle": subtitle, "panel": panel,
+            "close": (px + pw - 54, py + 14, 44, 36),
+            "rows": rows or [], "tiles": tiles or [],
+            "accent": SHEET_ACCENTS.get(kind, "mint"),
+        }
+
+    def _sheet_rows_model(self, kind, title, subtitle, specs, extra=None):
+        n = len(specs)
+        extra_h = int((extra or {}).get("height") or 0)
+        rows_h = n * SHEET_ROW_H + max(0, n - 1) * SHEET_ROW_GAP
+        h = SHEET_HEADER_H + rows_h + ((extra_h + 10) if extra_h else 0) + SHEET_PAD_BOTTOM
+        panel = sheet_panel_rect(h)
+        rects = sheet_row_rects(panel[1], n)
+        rows = []
+        for sp, r in zip(specs, rects):
+            item = dict(sp)
+            item["rect"] = r
+            rows.append(item)
+        model = self._sheet_base_model(kind, title, subtitle, panel, rows=rows)
+        if extra_h:
+            ex, ey = SHEET_X + 16, panel[1] + SHEET_HEADER_H + rows_h + 10
+            model["extra"] = dict(extra or {}, rect=(ex, ey, SHEET_W - 32, extra_h))
+        return model
+
+    def _sheet_skill_list(self):
+        """把 pet.skills 规整成 [(显示名, 等级), ...]，按固定顺序最多 6 项，供训练抽屉与档案抽屉展示。"""
+        skills = (self.pet or {}).get("skills") or {}
+        order = ("shell", "file", "vision", "voice", "social", "gpio")
+        out = []
+        if isinstance(skills, dict):
+            for key in order:
+                item = skills.get(key)
+                if isinstance(item, dict):
+                    out.append((str(item.get("label") or key)[:2], int(item.get("lv") or 1)))
+            for key, item in skills.items():
+                if key not in order and isinstance(item, dict):
+                    out.append((str(item.get("label") or key)[:2], int(item.get("lv") or 1)))
+        return out[:6]
+
+    def _sheet_model(self, kind):
+        """构建底部操作抽屉的布局与内容模型：渲染与触摸共用，全部基于当前 self.pet 快照动态生成。"""
+        kind = str(kind or "")
+        if kind not in SHEET_KINDS:
+            return None
+        pet = self.pet or {}
+        satiety = int(pet.get("satiety") or 0)
+        mood = int(pet.get("mood") or 0)
+        energy = int(pet.get("energy") or 0)
+        nuts = int(pet.get("nuts") or 0)
+        resting = bool(pet.get("resting"))
+        unread = int(pet.get("unread") or 0)
+        peer = self._peer_id()
+        link_ok = bool((self.bridge or {}).get("link_online"))
+
+        def row(rid, title, desc, icon, accent, tag="", tone="dim", primary=False):
+            return {"id": rid, "title": title, "desc": desc, "icon": icon, "accent": accent,
+                    "tag": tag, "tone": tone, "primary": bool(primary)}
+
+        if kind == "feed":
+            specs = [
+                row("feed_nut", "松子", "饱食 +22 · 心情 +5 · 免费，25 秒冷却", "feed", "amber", "免费", "ok", primary=satiety < 96),
+                row("feed_cake", "蜂蜜蛋糕", "饱食 +40 · 心情 +12 · 亲密 +3", "cake", "pink",
+                    "8 松果币" if nuts >= 8 else "松果币不足", "ok" if nuts >= 8 else "warn"),
+            ]
+            sub = f"饱食 {satiety}/100 · 松果币 {nuts} 枚" + (" · 肚子已经圆滚滚啦" if satiety >= 96 else "")
+            return self._sheet_rows_model(kind, "喂食", sub, specs)
+
+        if kind == "play":
+            specs = [
+                row("play_pat", "贴贴 · 摸摸头", "心情 +5 · 亲密 +3 · 不耗精力", "heart", "pink", "免费", "ok"),
+                row("play_local", "捉光点", "心情 +14 · 精力 -8 · 松果币 +1", "play", "green", "本机", "ok",
+                    primary=energy >= 12 and satiety >= 10),
+                row("play_peer", "找对端小伙伴玩", f"跨板玩耍 · 对端 {peer}", "social", "orange",
+                    "跨板" if link_ok else "对端离线", "ok" if link_ok else "warn"),
+            ]
+            sub = f"心情 {mood} · 精力 {energy} · 松果币 {nuts} 枚"
+            return self._sheet_rows_model(kind, "玩耍", sub, specs)
+
+        if kind == "train":
+            specs = [
+                row("train_start", "开始特训", "轮换一项本领 +12 熟练度 · 精力 -12 · 松果币 +2", "train", "purple",
+                    "精力 -12", "ok" if energy >= 15 else "warn", primary=energy >= 15),
+                row("train_delegate", "让对端陪练出题", f"委派对端 {peer} 出一道训练题并给我鼓励", "delegate", "sky",
+                    "跨板" if link_ok else "对端离线", "ok" if link_ok else "warn"),
+            ]
+            sub = f"精力 {energy} · 每次特训消耗 12 精力"
+            return self._sheet_rows_model(kind, "训练", sub, specs, extra={"height": 44})
+
+        if kind == "sleep":
+            specs = [
+                row("sleep_go", "盖被子睡觉", "进入睡眠 · 精力慢慢恢复，醒来更精神", "moon", "sky",
+                    "正在睡" if resting else "哄睡", "dim" if resting else "ok", primary=not resting),
+                row("wake_up", "叫醒果仔", "伸个懒腰起床 · 心情 +4", "sun", "amber",
+                    "醒着呢" if not resting else "叫醒", "dim" if not resting else "ok", primary=resting),
+            ]
+            sub = f"精力 {energy}/100 · " + ("正在呼呼大睡 Zzz" if resting else "精神还不错，也可以睡一会儿")
+            return self._sheet_rows_model(kind, "睡觉", sub, specs)
+
+        if kind == "social":
+            gift_ok = nuts >= 10
+            specs = [
+                row("social_visit", "去串门", f"带果仔去对端 {peer} 家看看小伙伴在干嘛", "social", "orange", "visit", "ok"),
+                row("social_play", "一起玩", "隔空邀请对端一起玩，两边都开心", "play", "green", "play", "ok"),
+                row("social_gift", "送松果礼", "送出 10 枚松果币表达心意", "gift", "pink",
+                    "10 松果币" if gift_ok else "松果币不足", "ok" if gift_ok else "warn"),
+                row("social_praise", "夸夸对端", "送上一句真诚的夸奖", "heart", "amber", "praise", "ok"),
+            ]
+            sub = f"对端 {peer} · 松果币 {nuts} 枚 · 传话请说「给对端传话：…」"
+            return self._sheet_rows_model(kind, "串门社交", sub, specs)
+
+        if kind == "delegate":
+            specs = [
+                row("del_status", "问问对端在干嘛", "让对端灵宠用一句话介绍它现在的状态和心情", "delegate", "sky", "轻任务", "ok"),
+                row("del_joke", "让对端讲个笑话", "对端灵宠讲一个简短的笑话", "play", "amber", "轻任务", "ok"),
+                row("del_cheer", "求一句鼓励", "让对端夸夸你，给今天加加油", "heart", "pink", "轻任务", "ok"),
+            ]
+            sub = f"委派给对端 {peer} · 对端只读执行并向你汇报"
+            return self._sheet_rows_model(kind, "委派对端", sub, specs)
+
+        if kind == "more":
+            tiles = [
+                {"id": "t_photo", "title": "拍照", "desc": "本机拍一张 · 舞台预览", "icon": "photo", "accent": "sky"},
+                {"id": "t_vision", "title": "识图", "desc": "云端看图 · 先确认再上传", "icon": "vision", "accent": "mint"},
+                {"id": "t_social", "title": "串门社交", "desc": "串门 / 送礼 / 夸夸 / 传话", "icon": "social", "accent": "orange"},
+                {"id": "t_inbox", "title": "好友来信", "desc": f"未读 {unread} 条" if unread > 0 else "暂无未读来信", "icon": "mail", "accent": "amber"},
+                {"id": "t_delegate", "title": "委派对端", "desc": "让对端灵宠帮个小忙", "icon": "delegate", "accent": "purple"},
+                {"id": "t_speak", "title": "朗读", "desc": "把最近一句话念出来", "icon": "speak", "accent": "mint"},
+            ]
+            rows = (len(tiles) + 1) // 2
+            h = SHEET_HEADER_H + rows * SHEET_TILE_H + max(0, rows - 1) * SHEET_TILE_GAP + SHEET_PAD_BOTTOM
+            panel = sheet_panel_rect(h)
+            for tile, rect in zip(tiles, sheet_tile_rects(panel[1], len(tiles))):
+                tile["rect"] = rect
+            return self._sheet_base_model(kind, "更多操作", "拍照、识图、串门、委派、来信和朗读都收在这里", panel, tiles=tiles)
+
+        if kind == "dossier":
+            panel = (SHEET_X, 88, SHEET_W, 386)
+            form = max(1, min(4, int(pet.get("form") or 1)))
+            sub = f"{str(pet.get('name') or '果仔')} · {str(pet.get('stage_name') or '松果崽')} · Lv.{int(pet.get('level') or 1)} · 形态 {form}/4"
+            model = self._sheet_base_model(kind, "灵宠档案", sub, panel)
+            model["rename_rect"] = (26, panel[1] + 326, 170, 44)
+            return model
+
+        if kind == "inbox":
+            panel = (SHEET_X, 144, SHEET_W, 330)
+            model = self._sheet_base_model(kind, "好友来信", f"未读 {unread} 条 · 最多显示最近 3 条", panel)
+            model["action_rect"] = (26, panel[1] + 268, 200, 44) if unread > 0 else None
+            return model
+        return None
+
+    def _sheet_touch(self, x, y):
+        """抽屉打开时独占触摸：点面板外/× 关闭，点行/瓦片/底部按钮执行对应操作。"""
+        sheet = self.sheet
+        if not isinstance(sheet, dict):
+            self.sheet = None
+            return
+        model = self._sheet_model(sheet.get("kind"))
+        if model is None:
+            self.sheet = None
+            return
+        if hit_rect(x, y, model["close"]) or not hit_rect(x, y, model["panel"]):
+            self.sheet = None
+            return
+        for row in model.get("rows") or []:
+            if hit_rect(x, y, row["rect"]):
+                self._sheet_choose(row["id"])
+                return
+        for tile in model.get("tiles") or []:
+            if hit_rect(x, y, tile["rect"]):
+                self._sheet_choose(tile["id"])
+                return
+        ar = model.get("action_rect")
+        if ar and hit_rect(x, y, ar):
+            self._sheet_choose("inbox_read_all")
+            return
+        rr = model.get("rename_rect")
+        if rr and hit_rect(x, y, rr):
+            self._sheet_choose("dossier_rename")
+            return
+
+    def _read_inbox(self):
+        """读完好友来信：回放最新一条，并让后台把未读清零。"""
+        inbox = (self.pet or {}).get("inbox") or []
+        latest = inbox[0] if inbox and isinstance(inbox[0], dict) else {}
+        kind_names = {"visit": "串门", "play": "玩耍", "gift": "送礼", "message": "传话", "praise": "夸夸"}
+        txt = f"{latest.get('from_pet') or '好友'}给你寄来了「{kind_names.get(latest.get('kind'), '互动')}」：{latest.get('text') or '祝你今天开心！'}"
+        self.set_dialog("好友消息", txt)
+        self._worker_call("已读好友消息", lambda: self.client.pet_action({"op": "read_inbox", "ui_pid": os.getpid()}, timeout=8.0))
+
+    def _sheet_choose(self, rid):
+        """处理抽屉里的选项：二级抽屉原地切换，动作类选项先收起抽屉再下发。"""
+        rid = str(rid or "")
+        if rid == "t_social":
+            self.sheet = {"kind": "social"}
+            return
+        if rid == "t_delegate":
+            self.sheet = {"kind": "delegate"}
+            return
+        if rid == "t_inbox":
+            self.sheet = {"kind": "inbox"}
+            return
+        if rid == "inbox_read_all":
+            self.sheet = None
+            self._read_inbox()
+            return
+        self.sheet = None
+        if rid == "feed_nut":
+            self._do_care("feed", "nut", "喂食 · 松子")
+        elif rid == "feed_cake":
+            self._do_care("feed", "cake", "喂食 · 蜂蜜蛋糕")
+        elif rid == "play_pat":
+            self._spawn_anim("heart", 5)
+            self._do_care("pat", "nut", "抚摸 · 贴贴")
+        elif rid == "play_local":
+            self._do_care("play", "nut", "玩耍 · 捉光点")
+        elif rid == "train_start":
+            self._do_care("train", "nut", "训练 · 特训")
+        elif rid == "sleep_go":
+            self._do_care("sleep", "nut", "睡觉")
+        elif rid == "wake_up":
+            self._do_care("wake", "nut", "起床")
+        elif rid == "play_peer":
+            self.execute_intent({"kind": "social", "social_kind": "play"})
+        elif rid == "train_delegate":
+            self.execute_intent({"kind": "delegate", "task": "请给我出一道适合训练的小题目，并用一句话鼓励我。"})
+        elif rid == "t_photo":
+            self.execute_intent({"kind": "photo"})
+        elif rid == "t_vision":
+            self.execute_intent({"kind": "vision_start"})
+        elif rid == "t_speak":
+            self.speak_text(self._last_pet_text())
+        elif rid == "social_visit":
+            self.execute_intent({"kind": "social", "social_kind": "visit"})
+        elif rid == "social_play":
+            self.execute_intent({"kind": "social", "social_kind": "play"})
+        elif rid == "social_gift":
+            self.execute_intent({"kind": "social", "social_kind": "gift", "nuts": 10})
+        elif rid == "social_praise":
+            self.execute_intent({"kind": "social", "social_kind": "praise"})
+        elif rid == "del_status":
+            self.execute_intent({"kind": "delegate", "task": "请用一句话介绍一下你现在正在做什么、心情怎么样。"})
+        elif rid == "del_joke":
+            self.execute_intent({"kind": "delegate", "task": "请讲一个简短好笑的笑话。"})
+        elif rid == "del_cheer":
+            self.execute_intent({"kind": "delegate", "task": "请用一句话夸夸我的主人，给点鼓励。"})
+        elif rid == "dossier_rename":
+            self.execute_intent({"kind": "cycle_name"})
+
     def switch_view(self, view):
         view = str(view or "home")
         if view not in TAB_RECTS:
@@ -1887,6 +2240,7 @@ class PetApp:
             if view == "chat":
                 self.chat_scroll = 0
             return
+        self.sheet = None
         if self.recording:
             self.finish_recording()
         if self.view == "live":
@@ -2176,6 +2530,7 @@ class PetApp:
 
     def execute_intent(self, intent, from_voice=False):
         kind = intent.get("kind")
+        self.sheet = None   # 任何语音/文本指令都先收起抽屉弹窗，避免遮挡与误触
         if kind == "exit":
             if from_voice:
                 now = time.monotonic()
@@ -2191,6 +2546,14 @@ class PetApp:
         if kind == "switch_bridge":
             self.switch_view("bridge")
             self.set_dialog("设备桥", "设备桥已经并进松果灵宠啦：底部「设备」页就能测试连通、对端拍照、补光灯和 AI 互聊。", "设备页在这儿～")
+            return
+
+        if kind == "open_sheet":
+            sheet_kind = str(intent.get("sheet") or "")
+            if sheet_kind in SHEET_KINDS:
+                if self.view != "home":
+                    self.switch_view("home")
+                self.sheet = {"kind": sheet_kind}
             return
 
         if kind == "bridge":
@@ -2604,6 +2967,12 @@ class PetApp:
                         self.pending = [p for p in self.pending if str(p.get("confirm_id") or "") != cid]
             return
 
+        # 3.1 抽屉弹窗模态：只响应抽屉内选项，点面板外或 × 关闭
+        if self.sheet:
+            if pressed:
+                self._sheet_touch(x, y)
+            return
+
         if released and self.recording:
             self.finish_recording()
             return
@@ -2619,7 +2988,7 @@ class PetApp:
             self.switch_view("bridge")
             return
 
-        # 底部 5 Tab 单层导航
+        # 底部 6 Tab 单层导航
         for key, rect in TAB_RECTS.items():
             if hit_rect(x, y, rect):
                 self.switch_view(key)
@@ -2655,27 +3024,20 @@ class PetApp:
             self.preview_until = 0.0
             return
         if hit_rect(x, y, RECTS["inbox_btn"]) and int(self.pet.get("unread") or 0) > 0:
-            inbox = self.pet.get("inbox") or []
-            latest = inbox[0] if inbox else {}
-            kind_names = {"visit": "串门", "play": "玩耍", "gift": "送礼", "message": "传话", "praise": "夸夸"}
-            txt = f"{latest.get('from_pet') or '好友'}给你寄来了「{kind_names.get(latest.get('kind'), '互动')}」：{latest.get('text') or '祝你今天开心！'}"
-            self.set_dialog("好友消息", txt)
-            self._worker_call("已读好友消息", lambda: self.client.pet_action({"op": "read_inbox"}, timeout=8.0))
+            self.sheet = {"kind": "inbox"}
+            return
+        if self.preview_img is None and hit_rect(x, y, RECTS["dossier_btn"]):
+            self.sheet = {"kind": "dossier"}
             return
 
-        btn_map = [
-            ("feed", lambda: self.execute_intent({"kind": "care", "op": "feed"})),
-            ("play", lambda: self.execute_intent({"kind": "care", "op": "play"})),
-            ("train", lambda: self.execute_intent({"kind": "care", "op": "train"})),
-            ("sleep", lambda: self.execute_intent({"kind": "care", "op": "wake" if self.pet.get("resting") else "sleep"})),
-            ("photo", lambda: self.execute_intent({"kind": "photo"})),
-            ("vision", lambda: self.execute_intent({"kind": "vision_start"})),
-            ("social", lambda: self.execute_intent({"kind": "social", "social_kind": "visit"})),
-        ]
-        for key, fn in btn_map:
+        # 4 个照顾键：点击只弹底部操作抽屉，具体动作在抽屉里选（喂食 / 玩耍 / 训练 / 睡觉）
+        for key in ("feed", "play", "train", "sleep"):
             if hit_rect(x, y, RECTS[key]):
-                fn()
+                self.sheet = {"kind": key}
                 return
+        if hit_rect(x, y, RECTS["more"]):
+            self.sheet = {"kind": "more"}
+            return
         if self.preview_img is None and pet_hit_test(x, y):
             self._do_care("pat", "nut", "抚摸")
             self._spawn_anim("heart", 5)
@@ -2851,6 +3213,8 @@ class PetApp:
                     self._render_stage_badges(dst, p, time.monotonic())
                     if self.pending:
                         self._render_modal(dst, p)
+                    elif self.sheet:
+                        self._render_sheet(dst, p)
                     return
                 except Exception:
                     self._base_cache_img = False
@@ -2858,6 +3222,8 @@ class PetApp:
         self._paint_screen(dst, p, t)
         if self.pending:
             self._render_modal(dst, p)
+        elif self.sheet:
+            self._render_sheet(dst, p)
 
     def _render_header(self, dst, p):
         x, y, w, h = 8, 6, 624, 42
@@ -2920,12 +3286,10 @@ class PetApp:
         draw_text(dst, ex + 34, ey + 11, "退出", p["text"], "pet16")
 
     def _render_home_body(self, dst, p, t):
-        """陪伴页主体：舞台底板 → 预览或静态信息 → 状态条 → 四个照顾键 + 说话/功能键。"""
+        """陪伴页主体：干净的舞台（细节收进「档案」抽屉）→ 照片预览 → 状态条 → 4 个照顾抽屉键 + 说话/更多。"""
         self._render_home_stage_base(dst, p)
         if self.preview_img is not None:
             self._render_preview(dst, p)
-        else:
-            self._render_stage_static_info(dst, p)
         self._render_stats(dst, p)
         self._render_home_controls(dst, p, t)
 
@@ -2956,37 +3320,204 @@ class PetApp:
         draw_center(dst, cx + cw // 2, cy + 6, "×", p["text"], "pet18")
         draw_center(dst, sx + sw // 2, sy + sh - 24, "点 × 关闭预览 · 云端识图须确认后才上传 · 照片仅保存在本机", p["muted"], "pet12")
 
-    def _render_stage_static_info(self, dst, p):
-        # 左侧：心情 / 形态 / 身份
-        mood_label = str(self.pet.get("mood_label") or "悠闲自在")[:4]
-        draw_text(dst, 24, 100, f"心情：{mood_label}", p["amber"], "pet12")
-        draw_text(dst, 24, 122, "形态", p["muted"], "pet12")
-        form = max(1, min(4, int(self.pet.get("form") or 1)))
-        form_cols = [p["amber"], p["mint"], p["purple"], p["gold"]]
-        for i in range(4):
-            cx = 62 + i * 16
-            if i + 1 <= form:
-                dst.draw_circle(int(cx), 129, 4, form_cols[i], -1)
-            else:
-                dst.draw_circle(int(cx), 129, 4, p["border"], 1)
-        draw_pill(dst, 24, 196, 104, 26, "全权限 Agent", p["mint"], p["panel_dark"], p["border_soft"], font="pet12")
-        draw_text(dst, 24, 232, "点我贴贴", p["dim"], "pet12")
-
-        # 右侧：擅长本领 + 进化预告
-        top_skill = str(self.pet.get("top_skill") or "命令 Lv.1")
-        draw_text(dst, 508, 68, "擅长", p["dim"], "pet12")
-        draw_text(dst, 508, 88, top_skill[:10], p["mint"], "pet14")
-        draw_text(dst, 508, 118, "距进化", p["dim"], "pet12")
-        next_st = self.pet.get("next_stage") or {}
-        if next_st:
-            nxt_lv = int(next_st.get("level") or 5)
-            gap = max(0, nxt_lv - int(self.pet.get("level") or 1))
-            draw_text(dst, 508, 138, f"Lv.{nxt_lv}", p["amber"], "pet14")
-            draw_text(dst, 508, 160, str(next_st.get("name") or "")[:5], p["muted"], "pet12")
-            draw_text(dst, 508, 180, f"还差 {gap} 级", p["dim"], "pet12")
+    # ------------------------------------------------- 3.1 底部操作抽屉渲染
+    def _render_sheet(self, dst, p):
+        """底部抽屉（弹窗）总入口：圆角浮层 + 拖拽把手 + 标题/副标题 + 关闭按钮 + 各类内容。"""
+        kind = str((self.sheet or {}).get("kind") or "")
+        model = self._sheet_model(kind)
+        if model is None:
+            return
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        acc_key = str(model.get("accent") or "mint")
+        acc_col = p.get(acc_key, p["mint"])
+        border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB.get(acc_key, PALETTE_RGB["mint"]), 0.62))
+        round_rect(dst, px, py + 5, pw, ph, 20, pal_color(PALETTE_RGB["shadow"]))
+        draw_card(dst, px, py, pw, ph, 20, p["panel"], border, 2)
+        round_rect(dst, px + pw // 2 - 24, py + 8, 48, 4, 2, p["border"])
+        draw_card(dst, px + 20, py + 21, 4, 18, 2, acc_col, acc_col, 0)
+        draw_text(dst, px + 32, py + 17, str(model.get("title") or ""), p["text"], "pet20")
+        sub = str(model.get("subtitle") or "")
+        if sub:
+            draw_text(dst, px + 32, py + 45, wrap_lines(sub, pw - 110, font="pet12", max_lines=1)[0], p["muted"], "pet12")
+        cx, cy, cw, ch = [int(v) for v in model["close"]]
+        draw_card(dst, cx, cy, cw, ch, 10, p["panel2"], p["border"], 1)
+        draw_center(dst, cx + cw // 2, cy + 7, "×", p["text"], "pet18")
+        if kind == "dossier":
+            self._render_sheet_dossier(dst, p, model)
+        elif kind == "inbox":
+            self._render_sheet_inbox(dst, p, model)
         else:
-            draw_text(dst, 508, 138, "已满级", p["amber"], "pet14")
-            draw_text(dst, 508, 160, "万象松灵", p["muted"], "pet12")
+            for row in model.get("rows") or []:
+                self._render_sheet_row(dst, p, row)
+            for tile in model.get("tiles") or []:
+                self._render_sheet_tile(dst, p, tile)
+            extra = model.get("extra")
+            if extra:
+                self._render_sheet_extra(dst, p, extra)
+
+    def _render_sheet_row(self, dst, p, row):
+        rx, ry, rw, rh = [int(v) for v in row["rect"]]
+        acc_key = str(row.get("accent") or "mint")
+        acc_rgb = PALETTE_RGB.get(acc_key, PALETTE_RGB["mint"])
+        acc_col = p.get(acc_key, p["mint"])
+        primary = bool(row.get("primary"))
+        fill = p["panel2"] if not primary else pal_color(mix_rgb(PALETTE_RGB["panel2"], acc_rgb, 0.16))
+        border = pal_color(mix_rgb(PALETTE_RGB["border"], acc_rgb, 0.62 if primary else 0.4))
+        draw_card(dst, rx, ry, rw, rh, 12, fill, border, 2 if primary else 1)
+        chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], acc_rgb, 0.22))
+        draw_card(dst, rx + 10, ry + 10, 36, 36, 10, chip, chip, 0)
+        draw_icon(dst, str(row.get("icon") or "info"), rx + 28, ry + 28, acc_col, chip)
+        tag = str(row.get("tag") or "")
+        text_right = rx + rw - 12
+        if tag:
+            tone = str(row.get("tone") or "dim")
+            if tone == "ok":
+                fg = p["mint"]
+                bg = pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["mint"], 0.16))
+                bd = p["mint"]
+            elif tone == "warn":
+                fg = p["amber"]
+                bg = pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["amber"], 0.14))
+                bd = p["amber"]
+            else:
+                fg, bg, bd = p["muted"], p["panel_dark"], p["border"]
+            tw = max(44, int(text_width(tag, "pet12")) + 20)
+            draw_pill(dst, rx + rw - 12 - tw, ry + 16, tw, 24, tag, fg, bg, bd, font="pet12")
+            text_right = rx + rw - 12 - tw - 8
+        max_w = max(80, text_right - (rx + 56))
+        title = wrap_lines(str(row.get("title") or ""), max_w, font="pet18", max_lines=1)[0]
+        desc = wrap_lines(str(row.get("desc") or ""), max_w, font="pet12", max_lines=1)[0]
+        draw_text(dst, rx + 56, ry + 7, title, p["text"], "pet18")
+        draw_text(dst, rx + 56, ry + 31, desc, p["muted"], "pet12")
+
+    def _render_sheet_tile(self, dst, p, tile):
+        tx, ty, tw, th = [int(v) for v in tile["rect"]]
+        acc_key = str(tile.get("accent") or "mint")
+        acc_rgb = PALETTE_RGB.get(acc_key, PALETTE_RGB["mint"])
+        acc_col = p.get(acc_key, p["mint"])
+        border = pal_color(mix_rgb(PALETTE_RGB["border"], acc_rgb, 0.42))
+        draw_card(dst, tx, ty, tw, th, 12, p["panel2"], border, 1)
+        chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], acc_rgb, 0.22))
+        draw_card(dst, tx + 10, ty + 13, 32, 32, 9, chip, chip, 0)
+        draw_icon(dst, str(tile.get("icon") or "info"), tx + 26, ty + 29, acc_col, chip)
+        max_w = tw - 58
+        title = wrap_lines(str(tile.get("title") or ""), max_w, font="pet16", max_lines=1)[0]
+        desc = wrap_lines(str(tile.get("desc") or ""), max_w, font="pet12", max_lines=1)[0]
+        draw_text(dst, tx + 50, ty + 8, title, p["text"], "pet16")
+        draw_text(dst, tx + 50, ty + 31, desc, p["muted"], "pet12")
+
+    def _render_sheet_extra(self, dst, p, extra):
+        """训练抽屉底部的本领熟练度横条（6 个小胶囊）。"""
+        ex, ey, ew, eh = [int(v) for v in extra["rect"]]
+        draw_card(dst, ex, ey, ew, eh, 10, p["panel_dark"], p["border_soft"], 1)
+        draw_text(dst, ex + 12, ey + 15, "本领熟练度", p["dim"], "pet12")
+        skills = self._sheet_skill_list()
+        if skills:
+            for i, (label, lv) in enumerate(skills[:6]):
+                sx = ex + 96 + i * 81
+                draw_pill(dst, sx, ey + 11, 78, 22, f"{label} Lv.{lv}", p["text"], p["panel2"], p["border"], font="pet12")
+        else:
+            draw_text(dst, ex + 104, ey + 15, str((self.pet or {}).get("top_skill") or "—")[:18], p["mint"], "pet12")
+
+    def _render_sheet_dossier(self, dst, p, model):
+        """灵宠档案抽屉：四维状态 / 成长进化 / 本领 / 社交与成就 + 换名字。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        pet = self.pet or {}
+        lv = int(pet.get("level") or 1)
+        # A. 四维状态
+        ax, ay, aw, ah = 26, py + 68, 588, 46
+        draw_card(dst, ax, ay, aw, ah, 10, p["panel2"], p["border_soft"], 1)
+        items = [
+            ("饱食", int(pet.get("satiety") or 0), p["mint"]),
+            ("心情", int(pet.get("mood") or 0), p["amber"]),
+            ("精力", int(pet.get("energy") or 0), p["sky"]),
+            ("亲密", int(pet.get("affection") or 0), p["pink"]),
+        ]
+        for i, (label, val, col) in enumerate(items):
+            cx = ax + 12 + i * 144
+            v = max(0, min(100, val))
+            draw_text(dst, cx, ay + 6, label, p["muted"], "pet12")
+            draw_text(dst, cx + 96, ay + 6, str(v), p["text"], "pet12")
+            draw_bar(dst, cx, ay + 26, 126, 8, v / 100.0, col, p["panel_dark"])
+        # B. 成长与进化
+        bx, by, bw, bh = 26, py + 120, 588, 48
+        draw_card(dst, bx, by, bw, bh, 10, p["panel2"], p["border_soft"], 1)
+        xp = int(pet.get("xp") or 0)
+        need = max(1, int(pet.get("xp_need") or 60))
+        ratio = float(pet.get("xp_ratio") or 0) if pet.get("xp_ratio") is not None else min(1.0, xp / float(need))
+        draw_text(dst, bx + 12, by + 6, "成长", p["mint"], "pet12")
+        draw_text(dst, bx + 48, by + 6, f"EXP {xp}/{need}", p["text"], "pet12")
+        draw_bar(dst, bx + 12, by + 28, 180, 8, ratio, p["mint"], p["panel_dark"])
+        next_st = pet.get("next_stage") or {}
+        if isinstance(next_st, dict) and next_st:
+            nxt_lv = int(next_st.get("level") or 5)
+            gap = max(0, nxt_lv - lv)
+            draw_text(dst, bx + 220, by + 6, f"距进化 Lv.{nxt_lv} {str(next_st.get('name') or '')[:5]}", p["amber"], "pet12")
+            draw_text(dst, bx + 220, by + 26, f"还差 {gap} 级" if gap > 0 else "即将进化！", p["muted"], "pet12")
+        else:
+            draw_text(dst, bx + 220, by + 6, "已满级 · 万象松灵", p["amber"], "pet12")
+            draw_text(dst, bx + 220, by + 26, "继续陪伴，收集更多记忆吧", p["muted"], "pet12")
+        # C. 本领熟练度
+        cx0, cy0, cw0, ch0 = 26, py + 174, 588, 84
+        draw_card(dst, cx0, cy0, cw0, ch0, 10, p["panel2"], p["border_soft"], 1)
+        draw_text(dst, cx0 + 12, cy0 + 8, "本领熟练度", p["dim"], "pet12")
+        draw_text(dst, cx0 + 92, cy0 + 8, f"擅长 {str(pet.get('top_skill') or '—')[:14]}", p["mint"], "pet12")
+        skills = self._sheet_skill_list()
+        if skills:
+            for i, (label, slv) in enumerate(skills[:6]):
+                col, row = i % 3, i // 3
+                draw_pill(dst, cx0 + 12 + col * 190, cy0 + 32 + row * 24, 180, 21, f"{label}  Lv.{slv}", p["text"], p["panel_dark"], p["border_soft"], font="pet12")
+        else:
+            draw_text(dst, cx0 + 12, cy0 + 40, "还没有本领记录，去训练试试吧", p["muted"], "pet12")
+        # D. 社交与成就
+        dx0, dy0, dw0, dh0 = 26, py + 264, 588, 54
+        draw_card(dst, dx0, dy0, dw0, dh0, 10, p["panel2"], p["border_soft"], 1)
+        line1 = (f"好友 {int(pet.get('friend_count') or 0)} 位 · 未读来信 {int(pet.get('unread') or 0)} 条 · "
+                 f"记忆 {int(pet.get('memory_count') or 0)} 条 · 松果币 {int(pet.get('nuts') or 0)} 枚")
+        badges = [str(b) for b in (pet.get("badges") or []) if str(b).strip()]
+        line2 = ("成就：" + " · ".join(badges[:4])) if badges else "成就：还没有，多陪我互动解锁徽章吧"
+        draw_text(dst, dx0 + 12, dy0 + 7, wrap_lines(line1, dw0 - 24, font="pet12", max_lines=1)[0], p["text"], "pet12")
+        draw_text(dst, dx0 + 12, dy0 + 29, wrap_lines(line2, dw0 - 24, font="pet12", max_lines=1)[0], p["amber"] if badges else p["muted"], "pet12")
+        # 底部：换名字按钮 + 提示
+        rx, ry, rw, rh = [int(v) for v in model["rename_rect"]]
+        draw_button(dst, (rx, ry, rw, rh), "换个名字", p, border=pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.5)), fill=p["panel2"], font="pet16", label_color=p["amber"])
+        draw_text(dst, rx + rw + 16, ry + 15, "全权限 Agent · 点空白处或 × 关闭", p["dim"], "pet12")
+
+    def _render_sheet_inbox(self, dst, p, model):
+        """好友来信抽屉：最近 3 条 + 全部已读。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        inbox = [m for m in ((self.pet or {}).get("inbox") or []) if isinstance(m, dict)][:3]
+        kind_names = {"visit": "串门", "play": "玩耍", "gift": "送礼", "message": "传话", "praise": "夸夸"}
+        if not inbox:
+            draw_text(dst, px + 32, py + 86, "还没有好友来信", p["text"], "pet18")
+            draw_text(dst, px + 32, py + 114, "去「更多 › 串门社交」和别的小灵宠打个招呼吧～", p["muted"], "pet12")
+        for i, msg in enumerate(inbox):
+            rx, ry, rw, rh = 26, py + 72 + i * 64, 588, 56
+            unread_msg = not bool(msg.get("read"))
+            border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.5 if unread_msg else 0.15))
+            draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], border, 1)
+            chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.2))
+            draw_card(dst, rx + 10, ry + 10, 36, 36, 10, chip, chip, 0)
+            draw_icon(dst, "mail", rx + 28, ry + 28, p["amber"], chip)
+            flag = "未读" if unread_msg else "已读"
+            tw = max(40, int(text_width(flag, "pet12")) + 20)
+            draw_pill(dst, rx + rw - 12 - tw, ry + 16, tw, 24, flag, p["amber"] if unread_msg else p["muted"],
+                      p["panel_dark"], p["amber"] if unread_msg else p["border"], font="pet12")
+            max_w = rw - 56 - 12 - tw - 10
+            src = str(msg.get("from_pet") or "好友")[:8]
+            kname = kind_names.get(str(msg.get("kind") or ""), "互动")
+            draw_text(dst, rx + 56, ry + 7, f"{src} · {kname}"[:16], p["text"], "pet18")
+            desc = wrap_lines(str(msg.get("text") or "祝你今天开心！"), max_w, font="pet12", max_lines=1)[0]
+            draw_text(dst, rx + 56, ry + 31, desc, p["muted"], "pet12")
+        ar = model.get("action_rect")
+        if ar:
+            ax, ay, aw, ah = [int(v) for v in ar]
+            draw_button(dst, (ax, ay, aw, ah), "全部已读", p,
+                        border=p["mint"], fill=pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.2)),
+                        font="pet16", icon="mail", icon_col=p["mint"])
+            draw_text(dst, ax + aw + 16, ay + 15, "回放最新一条来信，并清掉红点", p["dim"], "pet12")
+        else:
+            draw_text(dst, 26, py + 282, "读过的来信不会丢，新的来信会再亮起红点。", p["dim"], "pet12")
 
     def _render_stage_live(self, dst, p, t):
         """舞台动态层：精灵插画 + 粒子（不依赖任何可交互按钮）。"""
@@ -3044,6 +3575,10 @@ class PetApp:
             mood_label = str(self.pet.get("mood_label") or "悠闲自在")[:4]
             badge_col = p["sky"] if self.pet.get("resting") else p["mint"]
             draw_pill(dst, ix, iy, 100, ih, mood_label, badge_col, p["panel_dark"], p["border_soft"], dot_col=badge_col, font="pet12")
+        # 右上角「档案」小胶囊：点开看四维/成长/本领/成就（舞台保持干净，不再堆静态文字）
+        if self.preview_img is None:
+            dx, dy, dw, dh = [int(v) for v in RECTS["dossier_btn"]]
+            draw_pill(dst, dx, dy, dw, dh, "档案", p["muted"], p["panel_dark"], p["border_soft"], icon="info", icon_col=p["mint"], font="pet12")
 
         if self.bubble and now < self.bubble_until:
             bx, by, bw, bh = 146, 62, 252, 38
@@ -3117,24 +3652,39 @@ class PetApp:
             draw_text(dst, mx + 60, my + 31, sub, p["amber"] if self.busy_op else p["mint"], "pet12")
 
     def _render_home_controls(self, dst, p, t):
-        sleep_label = "叫醒" if self.pet.get("resting") else "睡觉"
+        """陪伴页操作坞：4 个照顾抽屉键（带当前数值与 › 提示）+ 按住说话 + 更多。"""
+        resting = bool(self.pet.get("resting"))
+        satiety = int(self.pet.get("satiety") or 0)
+        mood = int(self.pet.get("mood") or 0)
+        energy = int(self.pet.get("energy") or 0)
+        sleep_label = "叫醒" if resting else "睡觉"
+        sleep_icon, sleep_rgb, sleep_col = ("sun", PALETTE_RGB["amber"], p["amber"]) if resting else ("sleep", PALETTE_RGB["sky"], p["sky"])
         care = [
-            ("feed", "喂食", "feed", PALETTE_RGB["amber"], p["amber"]),
-            ("play", "玩耍", "play", PALETTE_RGB["green"], p["green"]),
-            ("train", "训练", "train", PALETTE_RGB["purple"], p["purple"]),
-            ("sleep", sleep_label, "sleep", PALETTE_RGB["sky"], p["sky"]),
+            ("feed", "喂食", "feed", PALETTE_RGB["amber"], p["amber"], f"饱食 {satiety}"),
+            ("play", "玩耍", "play", PALETTE_RGB["green"], p["green"], f"心情 {mood}"),
+            ("train", "训练", "train", PALETTE_RGB["purple"], p["purple"], f"精力 {energy}"),
+            ("sleep", sleep_label, sleep_icon, sleep_rgb, sleep_col, "呼呼大睡" if resting else f"精力 {energy}"),
         ]
-        for key, label, icon_kind, accent_rgb, accent_col in care:
-            if key == "sleep" and self.pet.get("resting"):
-                icon_kind, accent_rgb, accent_col = "sun", PALETTE_RGB["amber"], p["amber"]
+        for key, label, icon_kind, accent_rgb, accent_col, sub in care:
             b_col = pal_color(mix_rgb(PALETTE_RGB["border"], accent_rgb, 0.46))
-            draw_button(dst, RECTS[key], label, p, border=b_col, fill=p["panel2"], font="pet18", icon=icon_kind, icon_col=accent_col)
+            draw_button(dst, RECTS[key], label, p, border=b_col, fill=p["panel2"], font="pet18", sub=sub,
+                        icon=icon_kind, icon_col=accent_col, chevron=True)
 
         self._render_mic_card(dst, p, t, RECTS["mic"])
 
-        draw_button(dst, RECTS["photo"], "拍照", p, border=pal_color(mix_rgb(PALETTE_RGB["border"], (125, 211, 252), 0.46)), fill=p["panel2"], font="pet16", icon="photo", icon_col=p["sky"])
-        draw_button(dst, RECTS["vision"], "识图", p, border=pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.55)), fill=p["panel2"], font="pet16", icon="vision", icon_col=p["mint"])
-        draw_button(dst, RECTS["social"], "串门", p, border=pal_color(mix_rgb(PALETTE_RGB["border"], (251, 146, 60), 0.5)), fill=p["panel2"], font="pet16", icon="social", icon_col=p["orange"])
+        # 「更多」：拍照 / 识图 / 串门社交 / 好友来信 / 委派对端 / 朗读 全部收进二级抽屉
+        mx, my, mw, mh = [int(v) for v in RECTS["more"]]
+        border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.5))
+        draw_shadow_card(dst, mx, my, mw, mh, 13, p["panel2"], border, border_w=1, shadow=True, shadow_dy=2)
+        chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.2))
+        round_rect(dst, mx + 12, my + 13, 28, 28, 8, chip)
+        draw_icon(dst, "more", mx + 26, my + 27, p["mint"], chip)
+        draw_text(dst, mx + 48, my + 6, "更多", p["text"], "pet18")
+        draw_text(dst, mx + 48, my + 30, "拍照 · 识图 · 串门 · 档案", p["muted"], "pet12")
+        unread = int(self.pet.get("unread") or 0)
+        if unread > 0:
+            draw_pill(dst, mx + mw - 98, my + 15, 46, 24, f"{unread}条", p["amber"], p["panel_dark"], p["amber"], font="pet12")
+        draw_text(dst, mx + mw - 16, my + 15, "›", p["muted"], "pet20")
 
     def _render_tabbar(self, dst, p):
         for key, label in TABS:

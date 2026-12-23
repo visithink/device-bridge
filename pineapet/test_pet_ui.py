@@ -163,14 +163,19 @@ class PureLogicTests(unittest.TestCase):
             if k in ("inbox_btn", "close_preview", "stats_card"):
                 continue
             self.assertFalse(rects_overlap(pet_main.PET_HIT_RECT, pet_main.RECTS[k]), f"宠物热区与 {k} 重叠")
-        # 主要操作按钮高度 ≥ 46px（小屏触控可达性）
-        for k in ("feed", "play", "train", "sleep", "mic", "photo", "vision", "social", "chat_mic", "chat_speak_bottom", "chat_latest",
+        # 主要操作按钮高度 ≥ 46px（小屏触控可达性）；3.1 起陪伴页底行是 按住说话(372×54) + 更多(232×54)
+        for k in ("feed", "play", "train", "sleep", "mic", "more", "chat_mic", "chat_speak_bottom", "chat_latest",
                   "chip_status", "chip_photo", "chip_social", "chip_vision", "live_snap", "live_ask", "live_close",
                   "sched_chip1", "sched_chip2", "sched_chip3"):
             self.assertGreaterEqual(pet_main.RECTS[k][3], 42, k)
-        for k in ("feed", "play", "train", "sleep", "mic", "photo", "vision", "social", "chat_mic", "live_snap", "live_ask", "live_close",
+        for k in ("feed", "play", "train", "sleep", "mic", "more", "chat_mic", "live_snap", "live_ask", "live_close",
                   "sched_chip1", "sched_chip2", "sched_chip3"):
             self.assertGreaterEqual(pet_main.RECTS[k][3], 46, k)
+        # 3.1 隐藏式入口：陪伴页不再直接摆 拍照/识图/串门 三个按钮（收进「更多」抽屉），也没有旧热区残留
+        for gone in ("photo", "vision", "social"):
+            self.assertNotIn(gone, pet_main.RECTS)
+        self.assertIn("more", pet_main.VIEW_RECTS["home"])
+        self.assertIn("dossier_btn", pet_main.VIEW_RECTS["home"])
         # 场景视口居中于舞台卡片内
         sx, sy, sw, sh = pet_main.RECTS["stage"]
         self.assertGreater(pet_main.SCENE_VIEW_X, sx)
@@ -233,22 +238,46 @@ class UIBehaviorTests(unittest.TestCase):
         self.assertIn("Lv.7", self.ui.reply)
 
     def test_11_care_buttons_and_touch_pet(self):
-        for key, op in (("feed", "feed"), ("play", "play"), ("train", "train"), ("sleep", "sleep")):
+        # 3.1 交互重设计：点 4 个照顾键只弹底部操作抽屉，不直接发请求；在抽屉里选具体动作后才执行
+        for key, row_id, op in (("feed", "feed_nut", "feed"), ("play", "play_local", "play"),
+                                ("train", "train_start", "train"), ("sleep", "sleep_go", "sleep")):
             self.calls.clear()
             x, y = center(pet_main.RECTS[key])
             self.ui.handle_touch(x, y, True, True, False)
             self._flush_worker()
+            self.assertEqual(self.calls, [], f"{key} 点击应只弹操作抽屉，不直接发请求")
+            self.assertEqual(self.ui.sheet, {"kind": key}, f"{key} 应打开对应抽屉")
+            model = self.ui._sheet_model(key)
+            row = next(r for r in model["rows"] if r["id"] == row_id)
+            rx, ry, rw, rh = row["rect"]
+            self.ui.handle_touch(rx + rw // 2, ry + rh // 2, True, True, False)
+            self._flush_worker()
+            self.assertIsNone(self.ui.sheet, f"{key} 选完应自动收起抽屉")
             self.assertEqual(len(self.calls), 1, key)
             self.assertEqual(self.calls[0]["op"], op, key)
+            self.assertNotIn("food", self.calls[0], key)
 
-        # 睡觉时按钮变成叫醒
+        # 喂食抽屉里选「蜂蜜蛋糕」→ 带 food=cake
+        self.calls.clear()
+        self.ui.handle_touch(*center(pet_main.RECTS["feed"]), True, True, False)
+        row = next(r for r in self.ui._sheet_model("feed")["rows"] if r["id"] == "feed_cake")
+        self.ui.handle_touch(*center(row["rect"]), True, True, False)
+        self._flush_worker()
+        self.assertEqual(self.calls[0]["op"], "feed")
+        self.assertEqual(self.calls[0].get("food"), "cake")
+
+        # 睡觉时按钮变成叫醒（仍走抽屉：点「叫醒果仔」才发 wake）
         self.ui.pet["resting"] = True
         self.calls.clear()
         self.ui.handle_touch(*center(pet_main.RECTS["sleep"]), True, True, False)
+        self.assertEqual(self.ui.sheet, {"kind": "sleep"})
+        row = next(r for r in self.ui._sheet_model("sleep")["rows"] if r["id"] == "wake_up")
+        self.ui.handle_touch(*center(row["rect"]), True, True, False)
         self._flush_worker()
         self.assertEqual(self.calls[0]["op"], "wake")
+        self.ui.pet["resting"] = False
 
-        # 点宠物本体 = 抚摸 + 爱心粒子
+        # 点宠物本体 = 抚摸 + 爱心粒子（无需弹窗，保持直接贴贴）
         self.calls.clear()
         self.ui.handle_touch(180, 200, True, True, False)
         self._flush_worker()
@@ -265,10 +294,11 @@ class UIBehaviorTests(unittest.TestCase):
         self.ui.advance()
         self.assertEqual(len(self.ui.pending), 1)
 
-        # 点击底层喂食按钮：被模态拦截，绝不发出 feed
+        # 点击底层喂食按钮：被模态拦截，绝不发出 feed，也不会偷偷打开抽屉
         self.ui.handle_touch(*center(pet_main.RECTS["feed"]), True, True, False)
         time.sleep(0.05)
         self.assertEqual(self.calls, [])
+        self.assertIsNone(self.ui.sheet)
 
         # 点击「取消」-> 只发 reject 对应 confirm_id
         self.ui.handle_touch(*center(pet_main.MODAL_REJECT), True, True, False)
@@ -1621,6 +1651,316 @@ class MergedBridgeTabTests(unittest.TestCase):
                 self.assertIn(label, texts)
             self.assertIn(res["title"], texts)
         self.ui.busy_op = None
+
+
+class HomeDrawerSheetTests(unittest.TestCase):
+    """3.1 陪伴页交互重设计：4 个照顾键 + 更多 + 档案全部走底部操作抽屉，其它入口收进二级弹窗。"""
+
+    def setUp(self):
+        self.ui = pet_main.PetApp()
+        self.ui.pet = {
+            "name": "果仔", "level": 3, "xp": 20, "xp_need": 80, "xp_ratio": 0.25,
+            "satiety": 70, "mood": 80, "energy": 60, "affection": 50, "nuts": 12,
+            "mood_face": "happy", "mood_label": "开心", "resting": False, "form": 1,
+            "stage_name": "松果崽", "top_skill": "社交 Lv.2", "next_stage": {"level": 5, "name": "松果精灵"},
+            "unread": 0, "friend_count": 1, "memory_count": 4, "badges": ["初次贴贴"],
+            "skills": {"shell": {"label": "命令", "lv": 3}, "social": {"label": "社交", "lv": 2}},
+            "inbox": [],
+        }
+        self.ui.bridge = {"peers": ["b"], "link_online": True, "mode": "direct"}
+        self.ui.target_peer = "b"
+        self.ui.connected = True
+        self.ui.reply = "最近的一句话"
+        self.calls = []
+        self.stub_response = {"ok": True, "reply": "好耶", "message_id": "m-sheet"}
+
+        def fake_action(body, timeout=15.0):
+            self.calls.append(dict(body))
+            return self.stub_response
+
+        self.ui.client.pet_action = fake_action
+        self.ui.client.pet_get = lambda path, timeout=3.0: {"ok": True}
+        self.ui.client.ensure_agent = lambda timeout=10.0: True
+
+    def _flush(self, timeout=2.5):
+        t0 = time.monotonic()
+        while self.ui.busy_op is not None and time.monotonic() - t0 < timeout:
+            self.ui.advance()
+            time.sleep(0.01)
+        self.ui.advance()
+
+    def _tap(self, xy):
+        x, y = xy
+        self.ui.handle_touch(x, y, False, True, False)
+        self.ui.handle_touch(x, y, False, False, True)
+
+    def _row_center(self, kind, rid):
+        model = self.ui._sheet_model(kind)
+        row = next(r for r in (model.get("rows") or []) if r["id"] == rid)
+        return center(row["rect"])
+
+    def _tile_center(self, kind, tid):
+        model = self.ui._sheet_model(kind)
+        tile = next(t for t in (model.get("tiles") or []) if t["id"] == tid)
+        return center(tile["rect"])
+
+    def test_63_sheet_geometry_all_kinds_inside_panel_and_touchable(self):
+        for kind in pet_main.SHEET_KINDS:
+            with self.subTest(kind=kind):
+                model = self.ui._sheet_model(kind)
+                self.assertIsNotNone(model)
+                px, py, pw, ph = model["panel"]
+                self.assertEqual(px, pet_main.SHEET_X)
+                self.assertEqual(pw, pet_main.SHEET_W)
+                self.assertEqual(py + ph, pet_main.SHEET_BOTTOM)
+                self.assertGreaterEqual(py, 60, "抽屉顶部不能盖住顶栏")
+                self.assertLessEqual(py + ph, pet_main.SCREEN_H)
+                cx, cy, cw, ch = model["close"]
+                self.assertTrue(px <= cx and cx + cw <= px + pw and py <= cy and cy + ch <= py + ph)
+                rects = [r["rect"] for r in model.get("rows") or []] + [t["rect"] for t in model.get("tiles") or []]
+                for rect in rects:
+                    rx, ry, rw, rh = rect
+                    self.assertGreaterEqual(rh, 46, "抽屉选项触控高度 ≥46")
+                    self.assertGreaterEqual(rx, px)
+                    self.assertLessEqual(rx + rw, px + pw)
+                    self.assertGreaterEqual(ry, py + 60)
+                    self.assertLessEqual(ry + rh, py + ph)
+                for i, r1 in enumerate(rects):
+                    for r2 in rects[i + 1:]:
+                        self.assertFalse(rects_overlap(r1, r2), f"{kind} 选项重叠")
+        # 4 个照顾抽屉与「更多」抽屉的选项集合
+        self.assertEqual([r["id"] for r in self.ui._sheet_model("feed")["rows"]], ["feed_nut", "feed_cake"])
+        self.assertEqual([r["id"] for r in self.ui._sheet_model("play")["rows"]], ["play_pat", "play_local", "play_peer"])
+        self.assertEqual([r["id"] for r in self.ui._sheet_model("train")["rows"]], ["train_start", "train_delegate"])
+        self.assertEqual([r["id"] for r in self.ui._sheet_model("sleep")["rows"]], ["sleep_go", "wake_up"])
+        self.assertEqual([t["id"] for t in self.ui._sheet_model("more")["tiles"]],
+                         ["t_photo", "t_vision", "t_social", "t_inbox", "t_delegate", "t_speak"])
+        # 训练抽屉附带本领熟练度横条；睡觉抽屉按状态切换 primary 高亮
+        tr = self.ui._sheet_model("train")
+        self.assertIn("extra", tr)
+        ex, ey, ew, eh = tr["extra"]["rect"]
+        self.assertLessEqual(ex + ew, 10 + 620)
+        self.assertLessEqual(ey + eh, 474)
+        sl = self.ui._sheet_model("sleep")
+        self.assertTrue(next(r for r in sl["rows"] if r["id"] == "sleep_go")["primary"])
+        self.ui.pet["resting"] = True
+        sl = self.ui._sheet_model("sleep")
+        self.assertTrue(next(r for r in sl["rows"] if r["id"] == "wake_up")["primary"])
+        # 松果币不足时蛋糕标签提示不足；对端离线时跨板动作标签提示离线
+        self.ui.pet["nuts"] = 3
+        cake = next(r for r in self.ui._sheet_model("feed")["rows"] if r["id"] == "feed_cake")
+        self.assertEqual(cake["tag"], "松果币不足")
+        self.ui.bridge["link_online"] = False
+        peer_row = next(r for r in self.ui._sheet_model("play")["rows"] if r["id"] == "play_peer")
+        self.assertEqual(peer_row["tag"], "对端离线")
+        # 未读为 0 时来信抽屉没有「全部已读」按钮
+        self.assertIsNone(self.ui._sheet_model("inbox")["action_rect"])
+        self.ui.pet["unread"] = 2
+        self.assertIsNotNone(self.ui._sheet_model("inbox")["action_rect"])
+        self.assertIsNone(self.ui._sheet_model("nope"))
+
+    def test_64_sheet_open_close_navigation_and_dispatch(self):
+        # 点面板外（舞台上方）关闭；点面板内空白不关闭；点 × 关闭
+        self._tap(center(pet_main.RECTS["feed"]))
+        self.assertEqual(self.ui.sheet, {"kind": "feed"})
+        self._tap((320, 100))
+        self.assertIsNone(self.ui.sheet)
+        self.assertEqual(self.calls, [])
+        self._tap(center(pet_main.RECTS["feed"]))
+        py = self.ui._sheet_model("feed")["panel"][1]
+        self._tap((320, py + 26))
+        self.assertEqual(self.ui.sheet, {"kind": "feed"})
+        cx, cy, cw, ch = self.ui._sheet_model("feed")["close"]
+        self._tap((cx + cw // 2, cy + ch // 2))
+        self.assertIsNone(self.ui.sheet)
+        self.assertEqual(self.calls, [])
+
+        # 抽屉打开时是模态的：点面板内标题空白处不关闭；点原底部 Tab 所在位置也只会落到抽屉选项，不会切页
+        self._tap(center(pet_main.RECTS["feed"]))
+        self._tap((320, py + 26))
+        self.assertEqual(self.ui.sheet, {"kind": "feed"})
+        self.assertEqual(self.calls, [])
+        self._tap(center(pet_main.TAB_RECTS["tools"]))
+        self._flush()
+        self.assertEqual(self.ui.view, "home", "抽屉面板盖住底部 Tab，点该区域不会切页")
+        self.assertEqual((self.calls[-1]["op"], self.calls[-1].get("food")), ("feed", "cake"))
+        self.assertIsNone(self.ui.sheet)
+        self.calls.clear()
+
+        # 玩耍 → 贴贴 / 找对端玩
+        self._tap(center(pet_main.RECTS["play"]))
+        self._tap(self._row_center("play", "play_pat"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "pat")
+        self._tap(center(pet_main.RECTS["play"]))
+        self._tap(self._row_center("play", "play_peer"))
+        self._flush()
+        self.assertEqual((self.calls[-1]["op"], self.calls[-1]["kind"]), ("social", "play"))
+        self.assertEqual(self.calls[-1]["peer"], "b")
+
+        # 训练 → 对端陪练出题（delegate_peer）
+        self._tap(center(pet_main.RECTS["train"]))
+        self._tap(self._row_center("train", "train_delegate"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "delegate_peer")
+        self.assertIn("训练", self.calls[-1]["task"])
+
+        # 睡觉：点「盖被子睡觉」回来后立刻回填 resting/四维，不等下一轮状态轮询
+        self.stub_response = {"ok": True, "reply": "晚安 Zzz", "care": {"ok": True, "action": "sleep", "text": "晚安 Zzz", "effect": {"anim": "sleep"}, "energy": 9, "satiety": 88, "mood": 77, "nuts": 5}}
+        self._tap(center(pet_main.RECTS["sleep"]))
+        self._tap(self._row_center("sleep", "sleep_go"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "sleep")
+        self.assertTrue(self.ui.pet.get("resting"), "睡觉回来应立即置 resting=True")
+        self.assertEqual((self.ui.pet.get("energy"), self.ui.pet.get("satiety"), self.ui.pet.get("mood"), self.ui.pet.get("nuts")), (9, 88, 77, 5))
+        self._tap(center(pet_main.RECTS["sleep"]))
+        sl = self.ui._sheet_model("sleep")
+        self.assertEqual([r["id"] for r in sl["rows"] if r.get("primary")], ["wake_up"], "立即打开抽屉就应高亮叫醒")
+        self.stub_response = {"ok": True, "reply": "伸个大懒腰", "care": {"ok": True, "action": "wake", "text": "伸个大懒腰", "effect": {"anim": "wake"}, "mood": 81}}
+        self._tap(self._row_center("sleep", "wake_up"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "wake")
+        self.assertFalse(self.ui.pet.get("resting"), "叫醒回来应立即置 resting=False")
+        self.stub_response = {"ok": True, "reply": "好耶", "message_id": "m-sheet"}
+
+    def test_65_more_sheet_hidden_entries_and_sub_sheets(self):
+        # 更多 → 拍照 / 识图 / 朗读
+        self._tap(center(pet_main.RECTS["more"]))
+        self.assertEqual(self.ui.sheet, {"kind": "more"})
+        self._tap(self._tile_center("more", "t_photo"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "capture")
+        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(self._tile_center("more", "t_vision"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "vision_start")
+        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(self._tile_center("more", "t_speak"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "tts")
+
+        # 更多 → 串门社交（二级抽屉原地切换）→ 送礼 / 串门 / 夸夸 / 一起玩
+        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(self._tile_center("more", "t_social"))
+        self.assertEqual(self.ui.sheet, {"kind": "social"})
+        self._tap(self._row_center("social", "social_gift"))
+        self._flush()
+        self.assertEqual((self.calls[-1]["op"], self.calls[-1]["kind"], self.calls[-1]["nuts"]), ("social", "gift", 10))
+        for rid, sk in (("social_visit", "visit"), ("social_praise", "praise"), ("social_play", "play")):
+            self._tap(center(pet_main.RECTS["more"]))
+            self._tap(self._tile_center("more", "t_social"))
+            self._tap(self._row_center("social", rid))
+            self._flush()
+            self.assertEqual((self.calls[-1]["op"], self.calls[-1]["kind"]), ("social", sk), rid)
+
+        # 更多 → 委派对端（二级抽屉）→ 讲个笑话
+        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(self._tile_center("more", "t_delegate"))
+        self.assertEqual(self.ui.sheet, {"kind": "delegate"})
+        self._tap(self._row_center("delegate", "del_joke"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "delegate_peer")
+        self.assertIn("笑话", self.calls[-1]["task"])
+
+        # 更多 → 好友来信（空信箱渲染不崩、无「全部已读」）→ 有未读时点「全部已读」发 read_inbox 并回填 pet
+        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(self._tile_center("more", "t_inbox"))
+        self.assertEqual(self.ui.sheet, {"kind": "inbox"})
+        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+        self.ui.pet.update({
+            "unread": 2,
+            "inbox": [{"from_pet": "栗栗", "kind": "gift", "text": "送你 10 枚松果币！", "read": False}],
+        })
+        self.stub_response = {"ok": True, "pet": dict(self.ui.pet, unread=0), "inbox": []}
+        model = self.ui._sheet_model("inbox")
+        self._tap(center(model["action_rect"]))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "read_inbox")
+        self.assertEqual(self.ui.pet["unread"], 0, "已读结果应回填未读数")
+        self.stub_response = {"ok": True, "reply": "好耶", "message_id": "m-sheet2"}
+
+        # 舞台「档案」胶囊 → 档案抽屉；点「换个名字」→ cycle_name
+        self._tap(center(pet_main.RECTS["dossier_btn"]))
+        self.assertEqual(self.ui.sheet, {"kind": "dossier"})
+        rr = self.ui._sheet_model("dossier")["rename_rect"]
+        self.stub_response = {"ok": True, "reply": "以后我就叫「松松」啦", "name": "松松", "old_name": "果仔", "message_id": "m-rename"}
+        self._tap(center(rr))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "cycle_name")
+        self.assertEqual(self.ui.pet.get("name"), "松松", "改名结果应立即回填档案/首页名称，不等下一轮轮询")
+        self.stub_response = {"ok": True, "reply": "好耶", "message_id": "m-sheet2"}
+
+    def test_66_voice_open_sheet_and_home_render_sheet_states(self):
+        from unittest import mock
+        # 语音/文本：打开档案 / 更多；不影响原有意图
+        self.assertEqual(pet_main.parse_pet_command("打开档案"), {"kind": "open_sheet", "sheet": "dossier"})
+        self.assertEqual(pet_main.parse_pet_command("灵宠档案"), {"kind": "open_sheet", "sheet": "dossier"})
+        self.assertEqual(pet_main.parse_pet_command("更多功能"), {"kind": "open_sheet", "sheet": "more"})
+        self.assertEqual(pet_main.parse_pet_command("更多操作"), {"kind": "open_sheet", "sheet": "more"})
+        self.assertEqual(pet_main.parse_pet_command("喂食")["kind"], "care")
+        self.assertEqual(pet_main.parse_pet_command("拍照")["kind"], "photo")
+        self.assertEqual(pet_main.parse_pet_command("今天天气怎么样")["kind"], "chat")
+        self.ui.view = "chat"
+        self.ui.execute_intent(pet_main.parse_pet_command("灵宠档案"))
+        self.assertEqual(self.ui.view, "home", "在别的 Tab 说「打开档案」应切回陪伴页并弹出抽屉")
+        self.assertEqual(self.ui.sheet, {"kind": "dossier"})
+        # 其他语音指令会先收起抽屉
+        self.ui.execute_intent(pet_main.parse_pet_command("喂食"))
+        self.assertIsNone(self.ui.sheet)
+        self._flush()
+
+        # 渲染：每个抽屉都能安全画出来，且关键文案出现
+        texts = []
+        orig_draw_text = pet_main.draw_text
+
+        def spy_text(dst, x, y, text, color, font="pet16"):
+            texts.append(str(text))
+            return orig_draw_text(dst, x, y, text, color, font)
+
+        self.ui.pet.update({"nuts": 12, "unread": 1, "inbox": [{"from_pet": "栗栗", "kind": "message", "text": "来串门呀", "read": False}]})
+        expected = {
+            "feed": ["喂食", "松子", "蜂蜜蛋糕"],
+            "play": ["玩耍", "贴贴 · 摸摸头", "捉光点", "找对端小伙伴玩"],
+            "train": ["训练", "开始特训", "本领熟练度", "命令 Lv.3"],
+            "sleep": ["睡觉", "盖被子睡觉", "叫醒果仔"],
+            "more": ["更多操作", "拍照", "识图", "串门社交", "好友来信", "委派对端", "朗读"],
+            "social": ["串门社交", "去串门", "一起玩", "送松果礼", "夸夸对端"],
+            "delegate": ["委派对端", "问问对端在干嘛", "让对端讲个笑话", "求一句鼓励"],
+            "dossier": ["灵宠档案", "本领熟练度", "距进化", "换个名字", "初次贴贴"],
+            "inbox": ["好友来信", "全部已读", "栗栗 · 传话"],
+        }
+        for kind in pet_main.SHEET_KINDS:
+            texts.clear()
+            self.ui.sheet = {"kind": kind}
+            dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
+            with mock.patch.object(pet_main, "draw_text", side_effect=spy_text):
+                self.ui.render(dst)
+            joined = "\n".join(texts)
+            for want in expected[kind]:
+                self.assertIn(want, joined, f"{kind} 抽屉应绘制「{want}」")
+        self.ui.sheet = None
+
+        # 陪伴页本体渲染：4 个照顾键带当前数值副标题 + 「更多」+「档案」；旧静态信息/按钮不再直接堆在舞台上
+        texts.clear()
+        dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
+        with mock.patch.object(pet_main, "draw_text", side_effect=spy_text):
+            self.ui.render(dst)
+        joined = "\n".join(texts)
+        for want in ("喂食", "饱食 70", "玩耍", "心情 80", "训练", "精力 60", "睡觉", "更多", "按住说话", "档案"):
+            self.assertIn(want, joined, f"陪伴页应绘制「{want}」")
+        for gone in ("拍照", "识图", "串门"):
+            self.assertNotIn(gone, texts, f"陪伴页不再直接摆「{gone}」按钮")
+        self.assertNotIn("全权限 Agent", texts, "舞台不再堆「全权限 Agent」静态胶囊")
+        self.assertNotIn("距进化", texts, "舞台不再堆「距进化」静态文案")
+        # 缓存路径下抽屉也要画出来（真机走 to_jpeg 画布缓存）
+        texts.clear()
+        cache_canvas = preview_mock.MockImageModule.Image(640, 480)
+        cache_canvas.to_jpeg = lambda *a, **kw: b""
+        self.ui.sheet = {"kind": "more"}
+        with mock.patch.object(pet_main, "draw_text", side_effect=spy_text):
+            self.ui.render(cache_canvas)
+        self.assertIn("更多操作", "\n".join(texts), "缓存底板路径下抽屉也应被绘制")
+        self.ui.sheet = None
 
 
 if __name__ == "__main__":

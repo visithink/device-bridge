@@ -1,6 +1,8 @@
 # DeviceBridge × 松果灵宠：两台 MaixCAM2 同步互调 + 桌面宠物 Agent
 
-> **2026-12-23 更新 · 已合并为单一应用（PineaPet 3.0）**：原「设备桥」前台应用（`device_bridge`）与「松果灵宠」（`pineapet`）已合并为一个应用 `pineapet`（3.0.0），**一块板首页只保留一个「松果灵宠」图标**，后台仍是同一个 `dbridge` 常驻 Agent。设备桥的全部能力（测试连通 / 系统信息 / 对端拍照 / 补光灯 / AI 互聊 / 问对端 AI / 刷新状态）并入灵宠的第 6 个 Tab「设备」：点顶栏「设备桥」按钮，或说“打开设备桥 / 测试连通 / 对端拍照 / 给对端补光 / 问对端AI：你好”直达，不再需要切换应用。`app/` 目录（DeviceBridge 前台 2.1）保留作历史参考，不再单独安装；玩法、6 Tab 小屏 UI 与真机验收见 [`pineapet/README.md`](pineapet/README.md)。
+> **2026-12-23 更新 · PineaPet 3.1 底部抽屉交互**：陪伴页的「喂食 / 玩耍 / 训练 / 睡觉」4 个照顾键改为点击后从底部弹出对应**操作抽屉**（选具体选项才发请求），「拍照 / 识图 / 串门社交 / 好友来信 / 委派对端 / 朗读」收进「更多」抽屉（2×3 大瓦片 + 二级抽屉），舞台右上角新增「档案」胶囊；抽屉模态独占触摸（点面板外或 `×` 关闭、不误触底部 Tab），语音说“打开档案 / 更多操作”可直接拉起，照顾/改名结果即时回填四维与 `resting`/名字。3.1.0 已装到板 A 并完成 13/13 实屏验证（见文末），设计预览见 [`docs/images/pet31-ui-contact-sheet.png`](docs/images/pet31-ui-contact-sheet.png)。
+>
+> **2026-12-23 更新 · 已合并为单一应用（PineaPet 3.0）**：原「设备桥」前台应用（`device_bridge`）与「松果灵宠」（`pineapet`）已合并为一个应用 `pineapet`，**一块板首页只保留一个「松果灵宠」图标**，后台仍是同一个 `dbridge` 常驻 Agent。设备桥的全部能力（测试连通 / 系统信息 / 对端拍照 / 补光灯 / AI 互聊 / 问对端 AI / 刷新状态）并入灵宠的第 6 个 Tab「设备」：点顶栏「设备桥」按钮，或说“打开设备桥 / 测试连通 / 对端拍照 / 给对端补光 / 问对端AI：你好”直达，不再需要切换应用。`app/` 目录（DeviceBridge 前台 2.1）保留作历史参考，不再单独安装；玩法、6 Tab 小屏 UI 与真机验收见 [`pineapet/README.md`](pineapet/README.md)。
 
 让两块 MaixCAM2 像调用本地函数一样同步调用对方设备上的工具，支持两种连接方式：
 
@@ -166,7 +168,7 @@ python -B device_bridge/dbridge/cli.py down --config .maixpy/device_bridge.json
 
 ### 一起部署（需先把开发板退回首页）
 
-> 3.0 起只需安装 `dbridge` Agent 与 `pineapet` 一个前台应用（`install-app` 安装的旧 `device_bridge` 可在板端 `/maixapp/apps/` 手动移除归档，再执行 `python3 gen_app_info.py` 刷新首页索引）。板 A 已完成该切换：`/maixapp/apps/pineapet` 为 3.0.0，旧 `device_bridge` 归档在 `/root/devicebridge/app-backups/`。
+> 3.0 起只需安装 `dbridge` Agent 与 `pineapet` 一个前台应用（`install-app` 安装的旧 `device_bridge` 可在板端 `/maixapp/apps/` 手动移除归档，再执行 `python3 gen_app_info.py` 刷新首页索引）。板 A 已完成该切换：`/maixapp/apps/pineapet` 当前为 3.1.0，旧 `device_bridge` 归档在 `/root/devicebridge/app-backups/`。
 
 ```powershell
 python -B device_bridge/dbridge/cli.py deploy --config .maixpy/device_bridge.direct.dev.json --device all
@@ -230,10 +232,10 @@ device_bridge/
   test_small_screen.py 小屏布局与热区约束自测（640×480 无重叠/触控面积/页签切换，9 项）
   test_pet.py         松果灵宠后台内核、权限/HITL、LLM 循环、定时/工具/画面问答与双 Agent HTTP 互调自测（40 项）
   pineapet/
-    app/main.py       合并版前台应用 PineaPet 3.0（6 Tab：陪伴/对话/画面/工具/定时/设备，34 项 UI 逻辑自测）
-    app/app.yaml      version 3.0.0（已合并设备桥）
-    test_pet_ui.py    灵宠 UI/交互/设备页单测（34 项）
-    tools/render_preview.py  11 个界面状态预览渲染（含设备页成功/失败态）
+    app/main.py       合并版前台应用 PineaPet 3.1（6 Tab + 底部抽屉：陪伴/对话/画面/工具/定时/设备，38 项 UI 逻辑自测）
+    app/app.yaml      version 3.1.0（已合并设备桥 + 抽屉交互）
+    test_pet_ui.py    灵宠 UI/交互/设备页/抽屉单测（38 项）
+    tools/render_preview.py  20 个界面状态预览渲染（含 9 种底部抽屉）
   tools/render_devicebridge_preview.py  旧设备桥 2.x 预览渲染（保留）
   docs/small-screen-ui/  小屏 UX 规划（PLAN.md、mockup.html、previews/）
 ```
@@ -353,6 +355,14 @@ ssh root@<板A地址> "curl -s -X POST http://127.0.0.1:17800/harness/b_ping -H 
 - 每次调用写 JSONL 日志：中继模式 Hub 在 `.maixpy/device_bridge_logs/hub.jsonl`，板端始终在 `/root/devicebridge/logs/agent.jsonl`；本机 `/ai/chat` 调用记录 `local_ai_chat` 日志条目（不记录 Key）。
 
 ## 自测与已完成的真机验证
+
+### PineaPet 3.1 底部抽屉交互（2026-12-23）
+
+- 改动：陪伴页移除 `photo`/`vision`/`social` 三个常驻按钮热区与舞台静态说明，改为 4 个带副标题的照顾键 + 「按住说话」+「更多」卡片 + 舞台右上「档案」胶囊；新增 9 种模态底部抽屉（feed/play/train/sleep/more/social/delegate/inbox/dossier），选项含松子/蜂蜜蛋糕（松果币不足时提示）、贴贴/捉光点/找对端玩（对端离线提示）、特训/对端陪练 + 本领熟练度横条、盖被子/叫醒（睡着时主按钮自动高亮）、更多 2×3 瓦片（拍照/识图/串门社交/好友来信/委派对端/朗读）、档案（四维/成长/本领/社交成就/换个名字）、来信（最多 3 条 + 全部已读）。
+- 即时回填：照顾动作成功后立刻把 `satiety/mood/energy/affection/nuts/level` 与 `resting`（sleep/wake）写回 `self.pet`，改名成功立刻写回 `name`，不等下一轮 2 秒状态轮询。
+- 单测：`cd pineapet && python -B -m unittest test_pet_ui` → **38 项 OK**（新增 `HomeDrawerSheetTests` test_63 几何/标签与主按钮、test_64 开关/模态屏蔽/分派与 `resting` 即时回填、test_65 更多与二级抽屉/档案改名即时回填/来信全部已读、test_66 语音 `open_sheet` 与全部抽屉+首页渲染）；`device_bridge` 既有 **107 项 OK**。预览：`render_preview.py` 输出 20 状态，拼图见 `docs/images/pet31-ui-contact-sheet.png`。
+- 板 A 实屏 E2E：`live_test_pet4.py` **13/13 PASS**（`run 20261223-164645-live_test_pet4`）——启动 3.1.0/6 Tab/无抽屉；点喂食键只弹抽屉（`busy` 为 None），点「松子」才发请求；玩耍抽屉 3 行、训练抽屉含本领 `extra`；睡觉→`resting=True`、再开抽屉唯一主按钮为「叫醒」、叫醒→`resting=False`；点面板外关闭无请求；更多 6 瓦片→串门社交二级→`×` 关闭；更多→委派对端二级 3 行→`×` 关闭；档案→「换个名字」名字即时 `栗栗→芽芽`；睡觉抽屉打开时点底部「工具」Tab 位置不切页；语音“打开档案/更多操作/喂食”依次生效；切页自动收抽屉并回陪伴页；退出后 `busy` 清空、无 fatal。
+- 板 A 部署：`/maixapp/apps/pineapet` **3.1.0**（安装前备份 `/root/devicebridge/app-backups/pineapet_1798015604_23553`）；测后已 `mode exit`，`launcher_daemon` + `launcher` 驻留首页、`busy` 已清空。实屏截图存 `docs/images/pet31-live-home.jpg`、`pet31-live-feed.jpg`、`pet31-live-more.jpg`、`pet31-live-dossier.jpg`。
 
 ### PineaPet 3.0 合并版（2026-12-23）
 

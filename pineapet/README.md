@@ -1,4 +1,4 @@
-# 松果灵宠（PineaPet，`pineapet`）3.0 · 已合并设备桥
+# 松果灵宠（PineaPet，`pineapet`）3.1 · 已合并设备桥
 
 住在松果派 PineaCAM（MaixCAM2）里的桌面宠物 Agent：
 
@@ -9,9 +9,13 @@
 - **2.0 小屏重构 + 完整 Agent 交互**：底部 5 Tab（陪伴 / 对话 / 实时画面 / 工具 / 定时），所有主按钮热区放大到 46–54px；对话页为可滚动气泡流（支持回填后台历史、清空、快捷提问与朗读）；实时画面页用 `camera.Camera(480×320)` 直播并可「拍一张」或「问问宠物」（走隐私确认弹窗后识图）；工具页可查看 18 项内建能力、运行/删除自定义工具，并提供「＋ 查温度 / ＋ 磁盘占用 / ＋ 进程排行」三个一键添加预设；定时页可开关/删除任务，3 个模板（每天 08:00 汇报、每 30 分钟巡检、21:30 提醒休息）直接创建「会执行 Agent」的任务，也支持 `once` / `daily` / `interval` 三种周期与语音添加。
 - **3.0 合并为单一应用（原 DeviceBridge 前台应用退役）**：首页只保留一个「松果灵宠」App 图标与一份代码/进程；底部 6 Tab（陪伴 / 对话 / 画面 / 工具 / 定时 / **设备**，各 100×46）。「设备」页承接原 DeviceBridge 2.x 能力：本机 / 链路 / 对端状态条、6 个跨板动作（测试连通 `ping`、系统信息 `sys.info`、对端拍照 `camera.capture` 并回传预览到陪伴页舞台、补光灯 `led.set` 乐观切换+失败回滚、AI 互聊、问对端 AI）、刷新状态与最近结果卡；跨板调用走本机 Agent 的 `/harness/<peer>_<tool>` 与 `/ai/chat`（仅 127.0.0.1）。顶栏「设备桥」按钮和语音「打开设备桥 / 设备桥」现在只切到「设备」Tab，不再退出本应用；后台 `switch_app=device_bridge` 事件同样映射为切 Tab；语音新增「测试连通」「对端拍照」「打开对端补光灯」「AI 互聊」「问对端AI：…」等桥接意图。合并后 `device_bridge/app/` 仅作历史参考保留，板端不再安装独立设备桥前台应用（后台 `dbridge` Agent 不变）。
 
-> **v3.0.0 合并验证（2026-12-23）**：本地 `pineapet/test_pet_ui.py` **34 项全部通过**（含新增 `MergedBridgeTabTests`：设备页 6 动作 + 刷新状态、对端拍照回传预览、补光灯乐观切换与回滚、语音桥接意图、错误文案、6 Tab 渲染与热区互斥）；`device_bridge` 后台/设备桥 107 项回归通过；`pineapet/tools/render_preview.py` 生成 11 个状态预览（新增 `preview_10_bridge_ok.png` / `preview_11_bridge_fail.png`）。
+- **3.1 底部抽屉交互（为 640×480 小屏减负）**：陪伴页不再堆叠所有按钮——「喂食 / 玩耍 / 训练 / 睡觉」4 个照顾键（各 148×54，带当前数值副标题与 `›`）点击后从底部弹出对应**操作抽屉**，选好具体选项（如松子/蜂蜜蛋糕、贴贴/捉光点/找对端玩、开始特训/对端陪练、盖被子/叫醒）才真正下发请求；「拍照 / 识图 / 串门社交 / 好友来信 / 委派对端 / 朗读」收进「更多」抽屉（2×3 大瓦片，可原地切换二级抽屉）；舞台右上角新增「档案」胶囊，点开查看四维、成长、本领熟练度、社交成就并可「换个名字」。抽屉是模态的：点面板外或 `×` 关闭、点面板空白不误触底层六 Tab；打开抽屉不发请求，选行才执行；语音新增「打开档案 / 更多操作」可直接拉起对应抽屉，切页/任何语音指令自动收起。照顾/改名结果里的四维、等级、`resting`、名字会立刻回填界面，不等下一轮 2 秒轮询。
+
+> **v3.1.0 抽屉交互验证（2026-12-23）**：本地 `pineapet/test_pet_ui.py` **38 项全部通过**（新增 `HomeDrawerSheetTests`：9 种抽屉几何/选项/主按钮高亮与随余额/链路切换标签、开关与模态屏蔽、更多及二级抽屉全部分派、档案改名与已读回填、语音 `open_sheet` 与全部抽屉+首页渲染）；`device_bridge` 后台/设备桥 107 项回归通过；`render_preview.py` 扩到 **20 个状态**（新增 `preview_12_sheet_feed.png` … `preview_20_sheet_inbox.png`）。**v3.1.0 已安装到板 A（10.145.25.1）并完成实屏验证**：`live_test_pet4.py` **13/13 PASS**（`run 20261223-164645-live_test_pet4`）——点 4 照顾键只弹抽屉不发请求、点行才喂食/玩耍/特训/睡觉/叫醒、睡醒切主按钮高亮即时刷新、点面板外与 `×` 关闭、更多→串门社交/委派对端二级抽屉、档案改名「栗栗→芽芽」即时回填、抽屉打开时点底部 Tab 不切页、语音打开档案/更多并喂食、切页自动收抽屉、退出后 `busy` 清空且 launcher 复位。
 >
-> **当前验证状态（重要）**：本地电脑 **137 个自动化测试全部通过**（`device_bridge` 后台/设备桥/宠物/新 Agent 能力 106 项 + 前台 UI/素材缓存/安装器/小屏 5 视图 31 项）。规划与设计图见 `pineapet/docs/UX2-小屏与Agent升级方案.md` 与 `pineapet/tools/previews/design/`；9 个前台状态预览由 `pineapet/tools/render_preview.py` 生成，DeviceBridge 2.1 六个状态预览由 `device_bridge/tools/render_preview.py` 生成（输出在 `docs/small-screen-ui/previews/`）。**v2.0.0 已安装到板 A（10.145.25.1）并完成实屏验证**：`live_test_pet2` 8/8 通过（5 Tab 切换与 46px 热区、对话页回填历史 + 快捷提问真机回复、实时画面 `camera.Camera(480×320)` 约 13 FPS 取景并正常关闭、工具页 18 项内建能力、定时页快捷添加「喝水」并删除、退出后 `busy` 释放且 launcher 复位）；同轮 `DeviceBridge 2.0`（单屏放大版）实屏 6/6 通过（新布局、测试/拍照/刷新热区、补光单键乐观切换与对端离线自动回滚）。**本次新增的 DeviceBridge 2.1 五页签（对话/画面/工具/任务/设备）、任务型定时、PineaPet 工具预设与任务模板尚未上板**，目前仅完成本地 137 项测试与 640×480 预览核对。下列 v1.1 真机结论基于 1.1.0：**板 A（10.145.25.1）已安装 v1.1.0 美化版并完成远程实屏运行态实测与正常启动器驻留**：
+> **v3.0.0 合并验证（2026-12-23）**：本地 `pineapet/test_pet_ui.py` **34 项全部通过**（含新增 `MergedBridgeTabTests`：设备页 6 动作 + 刷新状态、对端拍照回传预览、补光灯乐观切换与回滚、语音桥接意图、错误文案、6 Tab 渲染与热区互斥）；`device_bridge` 后台/设备桥 107 项回归通过；`pineapet/tools/render_preview.py` 当时生成 11 个状态预览（新增 `preview_10_bridge_ok.png` / `preview_11_bridge_fail.png`）。
+>
+> **v2.0 时期验证状态（历史记录）**：本地电脑当时 **137 个自动化测试全部通过**（`device_bridge` 后台/设备桥/宠物/新 Agent 能力 106 项 + 前台 UI/素材缓存/安装器/小屏 5 视图 31 项）。规划与设计图见 `pineapet/docs/UX2-小屏与Agent升级方案.md` 与 `pineapet/tools/previews/design/`；9 个前台状态预览由 `pineapet/tools/render_preview.py` 生成，DeviceBridge 2.1 六个状态预览由 `device_bridge/tools/render_preview.py` 生成（输出在 `docs/small-screen-ui/previews/`）。**v2.0.0 已安装到板 A（10.145.25.1）并完成实屏验证**：`live_test_pet2` 8/8 通过（5 Tab 切换与 46px 热区、对话页回填历史 + 快捷提问真机回复、实时画面 `camera.Camera(480×320)` 约 13 FPS 取景并正常关闭、工具页 18 项内建能力、定时页快捷添加「喝水」并删除、退出后 `busy` 释放且 launcher 复位）；同轮 `DeviceBridge 2.0`（单屏放大版）实屏 6/6 通过（新布局、测试/拍照/刷新热区、补光单键乐观切换与对端离线自动回滚）。**本次新增的 DeviceBridge 2.1 五页签（对话/画面/工具/任务/设备）、任务型定时、PineaPet 工具预设与任务模板尚未上板**，目前仅完成本地 137 项测试与 640×480 预览核对。下列 v1.1 真机结论基于 1.1.0：**板 A（10.145.25.1）已安装 v1.1.0 美化版并完成远程实屏运行态实测与正常启动器驻留**：
 > - **v1.1 视觉焕新与性能（对齐 `device_bridge` / `picoclaw` 深海军蓝+青绿琥珀体系）**：首页新图标、毛玻璃感圆角投影卡片、彩色圆角图标章 + 纯矢量图标按钮、胶囊进度条、风险分级 HITL 确认弹窗（隐私弹窗嵌真实照片缩略图）；角色改为电脑端 PIL 3 倍超采样预合成的**场景精灵图**（`app/assets/s_<形态>_<表情>_<呼吸帧>.jpg` 共 4 形态 × 9 表情 × 2 呼吸帧 = 72 张 356×204 RGB JPEG，另含 `bg.jpg`、`badge.png`，由 `pineapet/tools/make_assets.py` 一键生成，整个应用目录不到 1MB），板端 `image.load` 后整块平贴避免逐行绘制横纹锯齿；常态帧采用**离屏静态底板缓存**（`_base_signature` 未变时只全屏 blit 底板再叠角色精灵、粒子与气泡，像素与全量直绘一致），真机稳态帧率由约 11 FPS 提升到 **33.0 FPS**（启动期 29.6 FPS、串门等待期 29.7 FPS），可用内存保持约 149MB。
 > - **灵宠前台全链路（16/16 真机实测通过）**：启动连接、语音模型加载与帧率稳定、按住说话真实录音与本地 ASR 回复、抚摸爱心粒子、喂食/玩耍/训练/睡觉叫醒、本地 root 命令执行、HITL 高危 `reboot` 弹窗隔离与取消、审批确认执行（自建测试目录）、本机拍照预览与点 `×` 关闭、离线串门超时友好降级不卡 UI、链路卡片、点「退出」按钮完整释放资源；并在真实 `launcher_daemon` 下拉起常驻（`ppid` 为 `launcher_daemon`、`busy` 归属本进程 PID、SenseVoice 15.7s 就绪、零 Traceback）。
 > - **与 `device_bridge` 双向联动**：灵宠退出后设备桥麦克风无 `Busy` 且语音模型重新就绪；设备桥顶栏「宠物」按钮触发 `switch_app("pineapet")` 并释放资源；真实 `launcher_daemon` 守护体系下从灵宠说/发「打开设备桥」完成跨应用接力并交接 `busy`、设备桥退出自动回首页。
@@ -298,7 +302,7 @@ python -B device_bridge/test_direct.py
 python -B device_bridge/test_local.py
 python -B device_bridge/test_ai.py
 
-# 宠物测试：后台内核/权限/HITL/LLM循环/双Agent真实HTTP互调/定时/工具/画面问答(40) + 前台UI/联动/素材缓存/安装器仿真/小屏5视图(31)
+# 宠物测试：后台内核/权限/HITL/LLM循环/双Agent真实HTTP互调/定时/工具/画面问答(40) + 前台UI/联动/素材缓存/安装器仿真/小屏6视图/底部抽屉(38)
 python -B device_bridge/test_pet.py
 python -B pineapet/test_pet_ui.py
 
@@ -306,9 +310,8 @@ python -B pineapet/test_pet_ui.py
 python -B pineapet/tools/make_assets.py
 # 角色总览拼图：pineapet/tools/previews/new_pet_sprites_sheet.jpg
 
-# 2.0 界面预览：PineaPet 9 个状态 + DeviceBridge 4 个状态（PIL 模拟渲染，不碰板子）
+# 3.1 界面预览：PineaPet 20 个状态（首页含 4 照顾键与更多卡片 + 9 种底部抽屉 + 照片预览 + 对话/画面/工具/定时/设备页）
 python -B pineapet/tools/render_preview.py
-python -B device_bridge/tools/render_preview.py
 
 # 2.0 规划文档与设计线框
 #   pineapet/docs/UX2-小屏与Agent升级方案.md
@@ -317,9 +320,9 @@ python -B device_bridge/tools/render_preview.py
 
 预览产物在 `pineapet/tools/previews/`：
 
-- `pet_ui_contact_sheet.png`：2.0 九宫格拼图（陪伴 / 对话 / 实时画面 / 工具 / 定时等 9 个状态），单图 `preview_1_normal.png` … `preview_9_sched.png`；
+- `pet_ui_contact_sheet.png`：3.1 二十格拼图（首页 / 进化社交 / 隐私确认 / 照片预览 / 对话 / 实时画面 / 工具 / 定时 / 设备页成功失败 + 喂食/玩耍/训练/睡觉/更多/串门社交/委派对端/档案/好友来信 9 种抽屉），单图 `preview_1_normal.png` … `preview_20_sheet_inbox.png`；
 - `evolution_forms.png`：Lv.1 / Lv.5 / Lv.10 / Lv.20 四进化形态并排图；
-- `design/`：规划阶段产出的 5 屏线框图、触控规格对比图与任务流程图。
+- `design/`：规划阶段产出的 5 屏线框图、触控规格对比图与任务流程图（2.0/3.0 变更可对照本文件与 git 历史）。
 
 ## 7. 真机验收建议清单（部署后逐项确认）
 
@@ -346,10 +349,10 @@ pineapet/
   tools/
     make_assets.py        # 生成 4 形态×9 表情×2 呼吸帧角色插画、bg.jpg、badge.png、icon.png
     preview_mock.py       # PIL 模拟 MaixPy image 模块（用于测试与预览）
-    render_preview.py     # 生成 9 种 UI 状态图与拼图
+    render_preview.py     # 生成 20 种 UI 状态图与拼图
     make_design_mockups.py # 生成 2.0 线框图、规格对比图与流程图
     install_app.py        # 安装/卸载/查询脚本（原子安装 app.yaml/main.py/icon.png 与 assets/，支持 --device a/b/all）
-  test_pet_ui.py          # 前台/联动/素材缓存/安装器/2.0 小屏 5 视图测试（31 项）
+  test_pet_ui.py          # 前台/联动/素材缓存/安装器/小屏6视图/9种底部抽屉测试（38 项）
 
 device_bridge/
   dbridge/

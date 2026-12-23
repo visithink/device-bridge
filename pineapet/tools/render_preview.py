@@ -42,6 +42,12 @@ def build_states(out_dir: Path):
         "nuts": 35, "mood_face": "happy", "mood_label": "开心", "resting": False,
         "form": 1, "stage_name": "松果崽", "top_skill": "社交 Lv.2",
         "next_stage": {"level": 5, "name": "松果精灵"}, "unread": 0, "friend_count": 1,
+        "skills": {
+            "shell": {"label": "命令", "lv": 3}, "file": {"label": "文件", "lv": 2},
+            "vision": {"label": "视觉", "lv": 1}, "voice": {"label": "语音", "lv": 2},
+            "social": {"label": "社交", "lv": 4}, "gpio": {"label": "硬件", "lv": 1},
+        },
+        "badges": ["初次贴贴", "小试牛刀"], "memory_count": 6,
     }
     base_bridge = {"peers": ["10.145.25.2"], "link_online": True, "mode": "hub"}
 
@@ -53,7 +59,7 @@ def build_states(out_dir: Path):
     ui.bridge = dict(base_bridge)
     ui.ai_info = {"configured": False}
     ui.connected = True
-    ui.reply = "主人你好呀！长按上方「按住说话」跟我说话，或者点右边按钮喂我吃松果～"
+    ui.reply = "主人你好呀！点下方的 喂食 / 玩耍 / 训练 / 睡觉 会弹出操作抽屉，也可以长按「按住说话」跟我聊天～"
     ui.title = "松果灵宠"
     cases.append(("1_normal", ui))
 
@@ -199,6 +205,77 @@ def build_states(out_dir: Path):
         "ts": time.time(),
     }
     cases.append(("11_bridge_fail", ui11))
+
+    # 12~15. 3.1 陪伴页 4 个照顾键的底部操作抽屉：喂食 / 玩耍 / 训练 / 睡觉
+    ui12 = pet_main.PetApp()
+    ui12.pet = dict(base_pet)
+    ui12.bridge = dict(base_bridge)
+    ui12.connected = True
+    ui12.sheet = {"kind": "feed"}
+    cases.append(("12_sheet_feed", ui12))
+
+    ui13 = pet_main.PetApp()
+    ui13.pet = dict(base_pet)
+    ui13.bridge = dict(base_bridge)
+    ui13.connected = True
+    ui13.sheet = {"kind": "play"}
+    cases.append(("13_sheet_play", ui13))
+
+    ui14 = pet_main.PetApp()
+    ui14.pet = dict(base_pet, level=3, xp=20, xp_need=80, xp_ratio=0.25)
+    ui14.bridge = dict(base_bridge)
+    ui14.connected = True
+    ui14.sheet = {"kind": "train"}
+    cases.append(("14_sheet_train", ui14))
+
+    ui15 = pet_main.PetApp()
+    ui15.pet = dict(base_pet, energy=18, mood_face="sleepy", resting=True)
+    ui15.bridge = dict(base_bridge)
+    ui15.connected = True
+    ui15.sheet = {"kind": "sleep"}
+    cases.append(("15_sheet_sleep", ui15))
+
+    # 16~20. 「更多」二级抽屉：更多操作 / 串门社交 / 委派对端 / 灵宠档案 / 好友来信
+    ui16 = pet_main.PetApp()
+    ui16.pet = dict(base_pet, unread=2)
+    ui16.bridge = dict(base_bridge)
+    ui16.connected = True
+    ui16.sheet = {"kind": "more"}
+    cases.append(("16_sheet_more", ui16))
+
+    ui17 = pet_main.PetApp()
+    ui17.pet = dict(base_pet)
+    ui17.bridge = dict(base_bridge, link_online=False)
+    ui17.connected = True
+    ui17.sheet = {"kind": "social"}
+    cases.append(("17_sheet_social", ui17))
+
+    ui18 = pet_main.PetApp()
+    ui18.pet = dict(base_pet, level=5, form=2, stage_name="松果精灵", xp=130, xp_need=180, xp_ratio=0.72,
+                    next_stage={"level": 10, "name": "松果守护灵"}, top_skill="命令 Lv.4")
+    ui18.bridge = dict(base_bridge)
+    ui18.connected = True
+    ui18.sheet = {"kind": "delegate"}
+    cases.append(("18_sheet_delegate", ui18))
+
+    ui19 = pet_main.PetApp()
+    ui19.pet = dict(base_pet, level=5, form=2, stage_name="松果精灵", xp=130, xp_need=180, xp_ratio=0.72,
+                    next_stage={"level": 10, "name": "松果守护灵"}, top_skill="命令 Lv.4")
+    ui19.bridge = dict(base_bridge)
+    ui19.connected = True
+    ui19.sheet = {"kind": "dossier"}
+    cases.append(("19_sheet_dossier", ui19))
+
+    ui20 = pet_main.PetApp()
+    ui20.pet = dict(base_pet, unread=2, inbox=[
+        {"from_pet": "栗栗", "kind": "gift", "text": "送你 10 枚松果币，请你吃松子！", "read": False},
+        {"from_pet": "栗栗", "kind": "message", "text": "今天也要开开心心呀，有空来串门～", "read": False},
+        {"from_pet": "栗栗", "kind": "praise", "text": "你真是最棒的小伙伴！", "read": True},
+    ])
+    ui20.bridge = dict(base_bridge)
+    ui20.connected = True
+    ui20.sheet = {"kind": "inbox"}
+    cases.append(("20_sheet_inbox", ui20))
 
     imgs = []
     for name, u in cases:
