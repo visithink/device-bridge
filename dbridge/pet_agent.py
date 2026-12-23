@@ -39,10 +39,14 @@ from .pet_llm import (
     schemas_for_origin,
 )
 from .pet_policy import classify_shell, redact_text, summarize_shell
+from .pet_realtime import RealtimeCall, wav16k_from_pcm
 from .pet_state import BUILTIN_TOOLS, SOCIAL_KINDS, PetState
 from .tools import current_context
 
 CARE_OPS = {"feed", "pat", "play", "train", "sleep", "wake"}
+CALL_OPS = {"call_start", "call_feed", "call_take", "call_stop", "call_status"}
+# 实时通话音色参考：首次通话用 VoxCPM2 合成一句，转 16 kHz WAV 后缓存（云端 generate_audio 必填）
+CALL_VOICE_REF = "/root/devicebridge/pet/voice_ref.wav"
 
 # O5 Harness / 本机其他应用可通过 localhost /harness/local/<alias> 调用的安全本地工具
 LOCAL_HARNESS_TOOLS: dict[str, dict[str, Any]] = {
@@ -110,6 +114,8 @@ class PetEngine:
         self._ui_pid: int | None = None
         self._last_reply = ""
         self._stop = threading.Event()
+        self.realtime: RealtimeCall | None = None
+        self._call_voice_failed_at = 0.0
         self._ticker = threading.Thread(target=self._tick_loop, name=f"pet-tick-{self.device_id}", daemon=True)
         self._ticker.start()
 
@@ -320,6 +326,87 @@ class PetEngine:
         return {"ok": True, "reply": reply, "message_id": self._last_message_id, "pending": self.pending_for_ui()}
 
     # --------------------------------------------------------------- UI action
+    def _handle_call(self, op: str, body: dict[str, Any]) -> dict[str, Any]:
+        """实时 AI 通话：前台只负责喂麦克风 PCM、取喇叭 PCM、挂断。"""
+        call = self.realtime
+        if op == "call_status":
+            return {"ok": True, "call": call.status() if call is not None else {"state": "idle", "alive": False}}
+        if op == "call_start":
+            if call is not None and call.status().get("alive"):
+                call.stop()
+            key = read_api_key(self.ai_cfg)
+            if not key:
+                raise BridgeError("ai_config", "还没有配置云端 AI Key，先在「AI 设置」里扫码或填 Key。")
+            prompt = str(body.get("system") or "").strip() or self._call_system_prompt()
+            voice = self._call_voice_ref()
+            call = RealtimeCall(
+                self.ai_cfg,
+                key,
+                model=str(body.get("model") or ""),
+                mode=str(body.get("mode") or "audio"),
+                system_prompt=prompt,
+                voice_wav_b64=voice,
+            )
+            self.realtime = call
+            info = call.start()
+            self.emit("call_started", model=info.get("model"), mode=info.get("mode"), voice=bool(voice))
+            return {"ok": True, "call": call.status()}
+        if op == "call_feed":
+            if call is None:
+                return {"ok": False, "error": "通话未开始"}
+            raw = body.get("pcm") or body.get("audio") or ""
+            try:
+                pcm = base64.b64decode(str(raw)) if raw else b""
+            except (ValueError, TypeError):
+                raise BridgeError("invalid_args", "音频数据不是合法的 base64") from None
+            return call.feed(pcm)
+        if op == "call_take":
+            if call is None:
+                return {"ok": True, "state": "idle", "events": [], "text": ""}
+            return call.take()
+        # call_stop
+        if call is None:
+            return {"ok": True, "call": {"state": "idle"}}
+        info = call.stop()
+        self.realtime = None
+        self.emit("call_ended", sent_units=info.get("sent_units"), audio_bytes=info.get("audio_bytes"))
+        return {"ok": True, "call": info}
+
+    def _call_voice_ref(self) -> str:
+        """实时通话的音色参考（云端 generate_audio 必填 16 kHz WAV）。首次通话合成一次并缓存。"""
+        path = Path(CALL_VOICE_REF)
+        with contextlib.suppress(OSError):
+            if path.is_file() and path.stat().st_size > 2000:
+                return base64.b64encode(path.read_bytes()).decode("ascii")
+        # 失败后 5 分钟内不再重试，避免每次开通话都多等一次合成
+        if time.monotonic() - float(self._call_voice_failed_at or 0.0) < 300.0:
+            return ""
+        try:
+            # 注意：换文案要在板上实测，个别句子会被合成服务按内容策略拒绝（HTTP 400）
+            audio = tts_synthesize("你好，我是小宠物。", self.pet_cfg, self.ai_cfg, style="活泼可爱")
+            wav = wav16k_from_pcm(
+                Path(str(audio.get("pcm_path") or "")).read_bytes(),
+                int(audio.get("rate") or 48000),
+                int(audio.get("channels") or 1),
+            )
+            if not wav:
+                return ""
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(wav)
+            return base64.b64encode(wav).decode("ascii")
+        except Exception as exc:  # noqa: BLE001 - 没音色就退回纯文字通话，不影响能听见主人说话
+            self._call_voice_failed_at = time.monotonic()
+            self.emit("call_voice_skip", error=f"{type(exc).__name__}: {exc}"[:160])
+            return ""
+
+    def _call_system_prompt(self) -> str:
+        name = str(self.state.data.get("name") or "墩墩")
+        return (
+            f"你是部署在 MaixCAM2 开发板上的桌面电子宠物「{name}」，正在和主人实时语音通话。"
+            "说话要短、口语化、自然，一次别超过两句；主人打断你时立刻停下听。"
+            "你还能操作这块板子：看屏幕、拍照片、查系统、设定时提醒，需要时先用一句话说明再做。"
+        )
+
     def handle_action(self, body: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(body, dict):
             raise BridgeError("invalid_request", "body must be a JSON object")
@@ -362,6 +449,9 @@ class PetEngine:
             reply = "远端配置已清除，现在不再向远端服务器注册。"
             self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
             return {"ok": True, "remote": snapshot, "reply": reply, "message_id": self._last_message_id}
+
+        if op in CALL_OPS:
+            return self._handle_call(op, body)
 
         if op in CARE_OPS:
             food = str(body.get("food") or "nut")

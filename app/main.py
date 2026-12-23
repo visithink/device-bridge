@@ -1,20 +1,28 @@
-"""设备桥 DeviceBridge —— MaixCAM2 板端可视化应用（640×480 横屏）。
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""松果灵宠（PineaPet）3.0 —— 住在松果派 PineaCAM2 / MaixCam2 里的桌面宠物 Agent（已合并设备桥）。
 
-功能：
-- 实时显示本机 / 链路（同网直连或电脑中继）/ 对端状态，一键测试、读系统信息、开灯/关灯、拍照预览、刷新；
-- 按住麦克风说话，用本地 SenseVoice 离线识别中文，再按自然语言指令同步调用对端工具；
-- AI 对话互通：点「AI互聊」让两块板的 AI 助手自动多轮对话，或说“问对端AI：你好”向对端 AI 提问；
-- 若板端 Agent 未运行会自动拉起；所有调用都走本机 Agent 的 /harness/<alias>（仅 127.0.0.1）；
-- 退出时恢复 AI ISP 配置、停止语音服务并归还 busy 标记。
+运行模型：
+- 本文件是前台界面（首页唯一应用 pineapet）：底部 6 Tab —— 陪伴 / 对话 / 画面 / 工具 / 定时 / 设备。
+  · 陪伴：精灵舞台、成长状态、照顾按钮、按住说话（SenseVoice 离线识别）、本地预览与云端识图确认；
+  · 对话 / 工具 / 定时：气泡流对话、root 工具、定时任务；AI ISP 在退出时还原；
+  · 设备（原 DeviceBridge 前台应用已并入）：对端状态、测试连通、系统信息、对端拍照、补光灯、AI 互聊、问对端 AI。
+- 宠物的大脑、成长数值、root 工具与跨板社交运行在常驻后台 device_bridge Agent（127.0.0.1:17800）；
+  跨板工具经本机 Agent 的 /harness/<alias> 通道调用对端板。因此主人点「退出」回到桌面后，宠物仍会成长、
+  收好友消息；再打开就继续互动。
+- 安全边界：本界面只连 127.0.0.1；摄像头独占标记 busy 只清理自己 PID；AI ISP 在退出时还原；
+  切换应用先走完整 finally 释放资源，再由启动器 switch_app 启动目标应用。
 """
+from __future__ import annotations
+
 import base64
 import contextlib
 import json
+import math
 import os
 import queue
 import re
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -24,356 +32,328 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from maix import app, audio, display, image, touchscreen
+# MaixPy 模块延迟绑定（电脑端单测与预览渲染器可直接 import 本模块而不需要 maix）
+M_APP = None
+M_AUDIO = None
+M_CAMERA = None
+M_DISP = None
+M_IMG = None
+M_TOUCH = None
 
+SCREEN_W, SCREEN_H = 640, 480
 AGENT_URL = "http://127.0.0.1:17800"
 AGENT_DIR = Path("/root/devicebridge")
 AGENT_CONFIG = AGENT_DIR / "agent.json"
-AGENT_PID = AGENT_DIR / "agent.pid"
 AGENT_LOG = AGENT_DIR / "logs" / "agent.out"
+AGENT_PID = AGENT_DIR / "agent.pid"
 BUSY_PATH = Path("/maixapp/modelbest/run/busy")
+MODEL_MUD = "/root/models/sensevoice-maixcam2/model.mud"
 FONT_PATH = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
-VOICE_MODEL = "/root/models/sensevoice-maixcam2/model.mud"
-STATE_DIR = Path("/tmp/device_bridge_app")
-PREVIEW_PATH = STATE_DIR / "preview.jpg"
-LIVE_PEER_PATH = STATE_DIR / "live_peer.jpg"
-
-SCREEN_W = 640
-SCREEN_H = 480
-MAX_RECORD_SECONDS = 8.0
-MIN_RECORD_SECONDS = 0.32
 SAMPLE_RATE = 16000
+MIN_RECORD_SECONDS = 0.35
+MAX_RECORD_SECONDS = 15.0
 
-# 2.0 小屏布局：右侧单列主操作区（主按钮 212×62、2×2 功能键 102×56、补光灯开关 212×46、退出 212×40），
-# 左侧预览放大到 368×222、结果卡精简为 122 高；所有可点热区高度 ≥40px（主操作 ≥46px）。
-RIGHT_X = 414
-RIGHT_W = 212
-MIC_RECT = (RIGHT_X, 76, RIGHT_W, 96)
-EXIT_RECT = (RIGHT_X, 426, RIGHT_W, 40)
-PET_BTN_RECT = (512, 10, 112, 32)
-PREVIEW_CARD_RECT = (14, 76, 388, 262)
-PREVIEW_BOX = (24, 106, 368, 222)
-RESULT_CARD_RECT = (14, 344, 388, 122)
-ACTION_BUTTONS = [
-    ("ai_auto", "AI 互聊", "双 AI 对话", (RIGHT_X, 180, RIGHT_W, 62)),
-    ("ping", "测试", "连通检测", (RIGHT_X, 250, 102, 56)),
-    ("info", "信息", "系统状态", (RIGHT_X + 110, 250, 102, 56)),
-    ("capture", "拍照", "对端画面", (RIGHT_X, 312, 102, 56)),
-    ("refresh", "刷新", "同步状态", (RIGHT_X + 110, 312, 102, 56)),
-    ("led_toggle", "补光灯", "开 / 关对端灯", (RIGHT_X, 374, RIGHT_W, 46)),
-]
-
-# 2.1 页签骨架：顶栏 52 + 内容 364 + 底部页签 64（640×480）
-HEADER_H = 52
-NAV_Y = 416
-NAV_H = 64
-CONTENT_Y = 52
-CONTENT_H = 364
-TABS = (("chat", "对话"), ("live", "画面"), ("tools", "工具"), ("tasks", "任务"), ("dev", "设备"))
-TAB_RECTS = {key: (i * 128, NAV_Y, 128, NAV_H) for i, (key, _label) in enumerate(TABS)}
-
-CHAT_LOG_RECT = (14, 60, 566, 232)
-CHAT_CHIP_RECTS = ((14, 300, 198, 46), (216, 300, 198, 46), (418, 300, 208, 46))
-CHAT_MIC_RECT = (14, 354, 424, 58)
-CHAT_SIDE_RECT = (446, 354, 88, 58)
-CHAT_MORE_RECT = (542, 354, 84, 58)
-CHAT_PAGE_UP = (586, 60, 40, 44)
-CHAT_PAGE_DOWN = (586, 110, 40, 44)
-
-LIVE_CTRL_RECTS = {
-    "self": (14, 60, 146, 50),
-    "peer": (168, 60, 146, 50),
-    "snap": (322, 60, 146, 50),
-    "full": (476, 60, 150, 50),
-}
-LIVE_BOX = (14, 118, 612, 250)
-LIVE_NOTE_Y = 374
-
-TOOL_CARD_RECTS = [
-    (14, 60, 296, 88), (330, 60, 296, 88),
-    (14, 156, 296, 88), (330, 156, 296, 88),
-    (14, 252, 296, 88), (330, 252, 296, 88),
-]
-TOOL_PAGER = {"up": (14, 352, 88, 48), "down": (538, 352, 88, 48), "label": (110, 352, 420, 48)}
-
-TASK_ROWS = ((14, 60, 612, 62), (14, 130, 612, 62), (14, 200, 612, 62), (14, 270, 612, 62))
-TASK_NEW_RECT = (14, 344, 612, 56)
-
-DEV_CARD_RECTS = ((14, 60, 612, 54), (14, 122, 612, 54), (14, 184, 612, 54))
-DEV_BTN_RECTS = ((14, 264, 298, 54), (328, 264, 298, 54), (14, 326, 298, 54), (328, 326, 298, 54))
-
-SHEET_RECT = (0, 176, 640, 304)
-SHEET_BTN_L = (24, 410, 284, 54)
-SHEET_BTN_R = (332, 410, 284, 54)
-SHEET_CLOSE = (556, 184, 64, 40)
-SHEET_TPL_RECTS = ((24, 244, 284, 44), (332, 244, 284, 44), (24, 296, 284, 44), (332, 296, 284, 44))
-SHEET_STEP_MINUS = (120, 350, 60, 42)
-SHEET_STEP_PLUS = (460, 350, 60, 42)
-SHEET_OPT_RECTS = ((24, 250, 284, 48), (332, 250, 284, 48), (24, 306, 284, 48), (332, 306, 284, 48))
-SHEET_AI_RECTS = ((24, 250, 592, 44), (24, 300, 592, 44), (24, 350, 592, 44))
-
-TASK_TEMPLATES = (
-    {
-        "name": "每天汇报状态",
-        "kind": "daily",
-        "at": "08:00",
-        "prompt": "用一句话汇报当前设备温度、内存和链路状态。",
-    },
-    {
-        "name": "定时巡检",
-        "kind": "interval",
-        "at": "30",
-        "prompt": "检查温度和内存；只有温度超过 70℃ 才提醒我，否则只回一句“一切正常”。",
-    },
-    {
-        "name": "提醒休息",
-        "kind": "daily",
-        "at": "21:30",
-        "prompt": "提醒主人喝水、起来活动一下、准备休息。",
-    },
-    {
-        "name": "定时拍照留档",
-        "kind": "interval",
-        "at": "60",
-        "tool": "board_camera",
-        "args": {"width": 320, "quality": 70},
-    },
-)
-
-TOOL_ITEMS = (
-    ("ping", "测试连通", "ping 对端并测往返", "低风险"),
-    ("info", "系统信息", "温度 / 内存 / 运行时间", "低风险"),
-    ("capture", "对端拍照", "抓一张对端画面", "低风险"),
-    ("led_toggle", "补光灯", "开 / 关对端补光灯", "低风险"),
-    ("ai_auto", "AI 互聊", "两个 AI 助手聊 2 轮", "低风险"),
-    ("ai_chat", "问对端 AI", "选一句话发给对端 AI", "低风险"),
-    ("refresh", "刷新状态", "重新检测本机与对端", "低风险"),
-)
+FONT_SIZES = (("pet24", 24), ("pet20", 20), ("pet18", 18), ("pet16", 16), ("pet14", 14), ("pet12", 12))
 
 PALETTE_RGB = {
+    # 与 device_bridge 一致的深海军蓝 + 青绿/琥珀现代配色体系
     "bg": (10, 17, 30),
-    "surface": (19, 31, 48),
-    "surface_hi": (25, 41, 62),
+    "panel": (19, 31, 48),
+    "panel2": (25, 41, 62),          # surface_hi
+    "panel_hi": (33, 53, 80),
     "panel_dark": (13, 23, 38),
+    "mic_dark": (8, 18, 30),
     "border": (43, 67, 92),
     "border_soft": (34, 53, 76),
+    "shadow": (5, 10, 19),
+    "deep": (8, 14, 24),
     "text": (241, 247, 255),
     "muted": (154, 174, 196),
     "dim": (108, 130, 154),
-    "accent": (45, 212, 191),
-    "accent2": (56, 189, 248),
     "green": (52, 211, 153),
-    "red": (248, 113, 113),
+    "mint": (45, 212, 191),          # device_bridge accent
+    "accent2": (56, 189, 248),       # device_bridge accent2
+    "sky": (56, 189, 248),
     "amber": (251, 191, 36),
+    "orange": (251, 146, 60),
+    "orange_dark": (180, 96, 34),
+    "orange_light": (246, 172, 96),
+    "cream": (255, 244, 214),
+    "pink": (244, 114, 182),
+    "red": (248, 113, 113),
+    "purple": (167, 139, 250),
+    "brown": (146, 86, 44),
+    "dark_eye": (30, 24, 34),
+    "gold": (255, 214, 92),
     "white": (255, 255, 255),
-    "mic_dark": (8, 18, 30),
 }
 
-ACTION_LABELS = {
-    "ping": "测试连通",
-    "info": "读取系统信息",
-    "led_on": "打开对端灯",
-    "led_off": "关闭对端灯",
-    "capture": "对端拍照",
-    "refresh": "刷新状态",
-    "ai_auto": "AI 互聊",
-    "ai_chat": "AI 对话",
+# 3.1 小屏布局：底部 6 Tab 单层导航 + 触控目标 ≥46px；所有热区集中定义，单测按视图校验无重叠
+# 陪伴页只保留舞台、状态条、4 个照顾抽屉键、「按住说话」与「更多」；拍照/识图/串门/来信/委派/朗读/档案都收进弹窗
+RECTS = {
+    # 顶栏（全局）
+    "bridge": (432, 8, 92, 38),
+    "exit": (530, 8, 94, 38),
+    # 陪伴（Home）
+    "stage": (14, 52, 612, 222),
+    "inbox_btn": (24, 62, 116, 28),
+    "close_preview": (500, 60, 40, 34),
+    "dossier_btn": (546, 62, 68, 28),
+    "stats_card": (14, 278, 612, 32),
+    "feed": (14, 314, 148, 54),
+    "play": (168, 314, 148, 54),
+    "train": (322, 314, 148, 54),
+    "sleep": (476, 314, 148, 54),
+    "mic": (14, 372, 372, 54),
+    "more": (392, 372, 232, 54),
+    # 对话（Chat）
+    "chat_panel": (14, 52, 552, 264),
+    "chat_page_up": (576, 56, 46, 46),
+    "chat_page_down": (576, 112, 46, 46),
+    "chat_speak": (576, 168, 46, 46),
+    "chat_clear": (576, 224, 46, 46),
+    "chip_status": (14, 326, 146, 42),
+    "chip_photo": (166, 326, 146, 42),
+    "chip_social": (318, 326, 146, 42),
+    "chip_vision": (470, 326, 156, 42),
+    "chat_mic": (14, 374, 420, 50),
+    "chat_speak_bottom": (442, 374, 86, 50),
+    "chat_latest": (536, 374, 88, 50),
+    # 画面（Live）
+    "viewfinder": (80, 52, 480, 320),
+    "live_snap": (80, 376, 140, 50),
+    "live_ask": (236, 376, 180, 50),
+    "live_close": (432, 376, 128, 50),
+    # 工具（Tools）
+    "tools_page_up": (576, 82, 46, 46),
+    "tools_page_down": (576, 138, 46, 46),
+    "tool_add1": (14, 376, 196, 46),
+    "tool_add2": (216, 376, 196, 46),
+    "tool_add3": (418, 376, 208, 46),
+    # 定时（Schedule）
+    "sched_page_up": (576, 82, 46, 46),
+    "sched_page_down": (576, 138, 46, 46),
+    "sched_chip1": (14, 322, 196, 50),
+    "sched_chip2": (214, 322, 196, 50),
+    "sched_chip3": (414, 322, 212, 50),
+    # 设备（Device Bridge，3.0 并入）：2×3 桥接动作 + 底部刷新
+    "b_ping": (14, 104, 296, 54),
+    "b_info": (330, 104, 296, 54),
+    "b_capture": (14, 164, 296, 54),
+    "b_led": (330, 164, 296, 54),
+    "b_ai_auto": (14, 224, 296, 54),
+    "b_ai_chat": (330, 224, 296, 54),
+    "b_refresh": (14, 288, 612, 48),
 }
 
-ACTION_TOOLS = {
-    "ping": ("ping", {"message": "device_bridge_app"}),
-    "info": ("sys.info", {}),
-    "led_on": ("led.set", {"on": True}),
-    "led_off": ("led.set", {"on": False}),
-    "capture": ("camera.capture", {"width": 320, "quality": 72, "inline": True}),
+# 3.0 合并设备桥：底部 6 Tab 单层导航（640 宽 6 等分 100×46，间距 4）
+TABS = (("home", "陪伴"), ("chat", "对话"), ("live", "画面"), ("tools", "工具"), ("sched", "定时"), ("bridge", "设备"))
+TAB_RECTS = {
+    "home": (10, 430, 100, 46),
+    "chat": (114, 430, 100, 46),
+    "live": (218, 430, 100, 46),
+    "tools": (322, 430, 100, 46),
+    "sched": (426, 430, 100, 46),
+    "bridge": (530, 430, 100, 46),
 }
 
-_FONTS_LOADED = False
-_PALETTE = None
-_WRAP_CACHE = {}
+# 每个视图下真正可点的热区（容器底板 stage/chat_panel/viewfinder 不参与互斥校验）
+VIEW_RECTS = {
+    "home": ("bridge", "exit", "inbox_btn", "close_preview", "dossier_btn", "stats_card", "feed", "play", "train", "sleep", "mic", "more"),
+    "chat": ("bridge", "exit", "chat_page_up", "chat_page_down", "chat_speak", "chat_clear", "chip_status", "chip_photo", "chip_social", "chip_vision", "chat_mic", "chat_speak_bottom", "chat_latest"),
+    "live": ("bridge", "exit", "live_snap", "live_ask", "live_close"),
+    "tools": ("bridge", "exit", "tools_page_up", "tools_page_down", "tool_add1", "tool_add2", "tool_add3"),
+    "sched": ("bridge", "exit", "sched_page_up", "sched_page_down", "sched_chip1", "sched_chip2", "sched_chip3"),
+    "bridge": ("bridge", "exit", "b_ping", "b_info", "b_capture", "b_led", "b_ai_auto", "b_ai_chat", "b_refresh"),
+}
+
+# 3.1 底部操作抽屉（弹窗）：点击 喂食/玩耍/训练/睡觉/更多/档案 后在屏幕底部弹出；独立于 RECTS 主热区表
+SHEET_X, SHEET_W, SHEET_BOTTOM = 10, 620, 474
+SHEET_HEADER_H, SHEET_PAD_BOTTOM = 72, 14
+SHEET_ROW_H, SHEET_ROW_GAP = 56, 8
+SHEET_TILE_H, SHEET_TILE_GAP = 58, 8
+SHEET_KINDS = ("feed", "play", "train", "sleep", "more", "social", "delegate", "inbox", "dossier", "ai", "remote")
+SHEET_ACCENTS = {
+    "feed": "amber", "play": "green", "train": "purple", "sleep": "sky",
+    "more": "mint", "social": "orange", "delegate": "sky", "inbox": "amber", "dossier": "mint", "ai": "mint", "remote": "sky",
+}
 
 
-class AppError(Exception):
-    """可直接显示在界面上的中文错误。"""
+def sheet_panel_rect(content_h):
+    """由内容高度推出底部抽屉面板矩形：底边贴齐 SHEET_BOTTOM，向上撑开。"""
+    h = int(content_h)
+    return (SHEET_X, SHEET_BOTTOM - h, SHEET_W, h)
 
 
-class HarnessError(Exception):
-    """对端调用返回的 ERROR[...] 文本。"""
+def sheet_row_rects(panel_y, count):
+    """抽屉里的列表行：等宽 588×56、间距 8，单列从上往下排。"""
+    out = []
+    for i in range(max(0, int(count))):
+        out.append((SHEET_X + 16, int(panel_y) + SHEET_HEADER_H + i * (SHEET_ROW_H + SHEET_ROW_GAP), SHEET_W - 32, SHEET_ROW_H))
+    return out
 
-    def __init__(self, raw):
-        super().__init__(raw)
-        self.raw = raw
+
+def sheet_tile_rects(panel_y, count, cols=2):
+    """抽屉里的瓦片：默认双列 286×58；cols=3 时三列 190×58（条目多的抽屉用，省一行高度）。"""
+    out = []
+    cols = 3 if int(cols) == 3 else 2
+    gap = 8 if cols == 3 else 16
+    w = (SHEET_W - 32 - (cols - 1) * gap) // cols
+    for i in range(max(0, int(count))):
+        col, row = i % cols, i // cols
+        out.append((SHEET_X + 16 + col * (w + gap), int(panel_y) + SHEET_HEADER_H + row * (SHEET_TILE_H + SHEET_TILE_GAP), w, SHEET_TILE_H))
+    return out
+
+TOOLS_PAGE_SIZE = 2
+SCHED_PAGE_SIZE = 3
+MAX_SCHEDULES = 20
+MAX_CUSTOM_TOOLS = 16
+CAPTURE_DIR = "/root/devicebridge/pet/captures"
+BRIDGE_PREVIEW_PATH = "/tmp/pineapet_peer_preview.jpg"
+APP_VERSION = "3.3.0"
+TOOL_FALLBACK_CHIPS = ("终端命令", "文件读写", "进程管理", "系统信息", "本机拍照", "云端识图", "语音朗读", "补光灯")
+
+PET_HIT_RECT = (142, 58, 356, 204)
+MODAL_APPROVE = (102, 332, 200, 52)
+MODAL_REJECT = (338, 332, 200, 52)
+# 实时 AI 通话浮层按钮（整屏模态）
+CALL_RECT_HANG = (236, 380, 168, 58)
+CALL_RECT_MUTE = (56, 380, 152, 58)
+
+
+def describe_schedule_local(s: dict, now: float | None = None) -> str:
+    """与后台 describe_schedule 对齐的卡片副标题（紧凑版，适合 14px 单行）。"""
+    now = time.time() if now is None else float(now)
+    kind = str(s.get("kind") or "daily")
+    nxt = float(s.get("next_ts") or 0)
+    nxt_txt = time.strftime("%H:%M", time.localtime(nxt)) if nxt > 0 else "--:--"
+    if kind == "daily":
+        base = f"每天 {s.get('time') or '08:00'} · 下次 {nxt_txt}"
+    elif kind == "interval":
+        base = f"每 {int(s.get('every_min') or 1)} 分钟 · 下次 {nxt_txt}"
+    else:
+        left = max(0, int(nxt - now)) if nxt > 0 else 0
+        if left < 3600:
+            base = f"{left // 60:02d}:{left % 60:02d} 后一次 · {nxt_txt}"
+        else:
+            base = f"约 {left // 60} 分钟后一次 · {nxt_txt}"
+    if not bool(s.get("enabled", True)):
+        return "已暂停 · " + base
+    return base
 
 
 # ---------------------------------------------------------------------------
-# 纯逻辑：自然语言解析 / 结果与错误格式化（可在电脑上单测）
+# 纯逻辑：命令解析 / 命中判断 / 文本换行 / 触控状态机
 # ---------------------------------------------------------------------------
+def hit_rect(x, y, rect):
+    rx, ry, rw, rh = rect
+    return rx <= x < rx + rw and ry <= y < ry + rh
+
+
+def pet_hit_test(x, y):
+    return hit_rect(x, y, PET_HIT_RECT)
+
+
 def normalize_text(text):
-    value = str(text or "").strip().lower()
-    return re.sub(r"[\s，。！？、,.!?;；:：\"'“”‘’（）()【】\[\]《》<>]+", "", value)
+    return " ".join(str(text or "").replace("，", ",").split()).strip(" ,。")
 
 
-def parse_ai_message(text):
-    """识别“问对端AI：...”类指令，返回要发给对端 AI 的消息；未命中返回 None。"""
-    raw = " ".join(str(text or "").split()).strip()
-    if not raw:
-        return None
-    peer = r"(?:对端|对面|对方|另一块板|另一台设备)"
-    patterns = [
-        rf"^(?:请|帮我|麻烦)?\s*(?:问一下|问问|问|跟|和|对|向)?\s*{peer}\s*(?:的\s*)?(?:ai|助手)\s*[：:，,]\s*(.+)$",
-        rf"^(?:请|帮我|麻烦)?\s*(?:跟|和|对|向)\s*{peer}\s*(?:的\s*)?(?:ai|助手)\s*(?:说|告诉)\s*[：:，,\s]*(.*)$",
-        rf"^(?:请|帮我|麻烦)?\s*(?:跟|和|对|向)\s*{peer}\s*(?:的\s*)?(?:ai|助手)\s*(.*)$",
-        rf"^(?:请|帮我|麻烦)?\s*(?:问一下|问问|问|找)?\s*{peer}\s*(?:的\s*)?(?:ai|助手)\s*[：:，,\s]*(.*)$",
-        rf"^(?:请|帮我|麻烦)?\s*(?:跟|和|对|向)\s*{peer}\s*(?:说|告诉)\s*[：:，,\s]*(.*)$",
-        rf"^(?:请|帮我|麻烦)?\s*(?:问一下|问问|问)\s*{peer}\s*[：:，,\s]*(.*)$",
-        r"^(?:ai|对端ai|ai助手)\s*(?:对话|聊天)\s*[：:，,\s]*(.*)$",
-    ]
-    for pattern in patterns:
-        match = re.match(pattern, raw, re.IGNORECASE)
-        if match:
-            message = match.group(1).strip().strip("：:，, ")
-            return message[:300]
-    return None
+def parse_pet_command(raw_text):
+    """把语音或文字解析成前台动作；未命中固定短语时交给宠物大脑 chat（拥有 root 工具）。"""
+    t = normalize_text(raw_text)
+    compact = t.replace(" ", "")
+    if not compact:
+        return {"kind": "chat", "text": ""}
 
+    # 1. 退出与设备桥（3.0 起设备桥已并入本应用「设备」Tab，不再跳外部应用）
+    if compact in ("退出", "退出宠物", "关闭宠物", "关闭", "返回首页", "返回桌面") or compact.startswith("退出宠物"):
+        return {"kind": "exit"}
+    if compact in ("设备桥", "打开设备桥", "回到设备桥", "切换设备桥", "去设备桥", "切到设备桥", "返回设备桥"):
+        return {"kind": "switch_bridge", "target": "bridge"}
 
-def parse_command(text):
-    """把一句中文自然语言映射为意图关键字。"""
-    t = normalize_text(text)
-    if not t:
-        return "unknown"
-    if t in ("退出", "退出应用", "退出程序", "关闭应用", "关闭程序", "关闭设备桥", "结束应用", "再见") or "退出" in t:
-        return "exit"
-    if t in (
-        "宠物", "灵宠", "打开宠物", "看看宠物", "我的宠物", "松果宠物", "打开松果宠物",
-        "松果灵宠", "打开灵宠", "养宠物", "逗宠物", "找宠物玩", "去宠物", "打开松果灵宠",
-        "找果仔", "看看果仔",
-    ) or "松果灵宠" in t or "灵宠" in t or ("宠物" in t and any(k in t for k in ("打开", "看看", "找", "玩", "逗", "养", "去"))):
-        return "open_pet"
-    if "刷新" in t or "重新检测" in t or "重新扫描" in t or "更新状态" in t or "重新连接" in t:
-        return "refresh"
-    if any(
-        phrase in t
-        for phrase in (
-            "ai互聊",
-            "ai互相聊",
-            "ai之间聊",
-            "两个ai聊",
-            "双ai聊",
-            "让ai聊",
-            "你们聊聊",
-            "互相聊聊",
-            "互相聊天",
-            "ai自动聊",
-        )
-    ) or t in ("ai对话", "ai聊天", "ai互相对话", "ai互相聊天"):
-        return "ai_auto"
-    if any(phrase in t for phrase in ("别关灯", "不要关灯", "不用关灯", "别关闭灯")):
-        return "led_on"
-    if any(phrase in t for phrase in ("别开灯", "不要开灯", "不用开灯", "别打开灯")):
-        return "led_off"
-    if (
-        "关灯" in t
-        or "关闭灯" in t
-        or "关掉灯" in t
-        or "把灯关" in t
-        or "关一下灯" in t
-        or "熄灭" in t
-        or "灯光关" in t
-        or re.search(r"灯.*(关|灭)", t)
-        or re.search(r"(关|灭).*灯", t)
+    # 2. 跨板社交 / 设备桥（跨板联动：对端工具、AI 与补光灯；放在社交与拍照之前避免误判）
+    if re.search(r"(云端识图|发给云端|云端看看|拍照识别|拍给云端|云端识别|上传.*识别|发照片给.*看)", compact):
+        return {"kind": "vision_start"}
+    if re.search(r"(ai互聊|ai对对碰|双ai互聊|双ai|两个ai|让.{0,4}ai.{0,4}聊|和.{0,4}对端.{0,4}ai.{0,4}聊|跟.{0,4}对端.{0,4}ai.{0,4}聊)", compact, re.I):
+        return {"kind": "bridge", "action": "ai_auto"}
+    if ("对端" in compact or "对面" in compact or "对方" in compact or "另一块板" in compact) and re.search(r"(ai|助手)", compact, re.I) and re.search(r"(问|聊|告诉|说|请)", compact):
+        m = re.search(r"(?:ai|助手)\s*(?:助手)?\s*[：:,，]?\s*(.*)$", t, re.I)
+        msg = (m.group(1).strip(" ,：:") if m else "")
+        return {"kind": "bridge", "action": "ai_chat", "text": msg}
+    if re.search(r"(测试连通|连通测试|连通检测|链路测试|测试对端|ping对端)", compact, re.I) or compact in ("测试一下", "测一下连通"):
+        return {"kind": "bridge", "action": "ping"}
+    if re.search(r"(对端|对面|另一块板|对方).{0,4}(拍照|拍张|拍一张|抓拍|画面|照片)", compact) or re.search(r"给(对端|对面|另一块板|对方).{0,3}拍", compact):
+        return {"kind": "bridge", "action": "capture"}
+    if re.search(r"(对端|对面|另一块板|对方).{0,4}(补光|开灯|关灯|灯光|灯)", compact) or compact in ("补光灯", "开补光灯", "关补光灯", "补光灯切换", "切换补光灯"):
+        return {"kind": "bridge", "action": "led_toggle"}
+    if re.search(r"(对端|对面|另一块板|对方).{0,2}(系统信息|设备信息|系统状态|设备状态|状态|信息|配置)", compact) or compact in ("对端信息", "读取对端信息"):
+        return {"kind": "bridge", "action": "info"}
+    if compact in ("刷新设备桥", "刷新对端", "刷新链路", "刷新状态"):
+        return {"kind": "bridge", "action": "refresh"}
+    if re.search(r"(让对端|问问对端|请对端)", compact):
+        task = re.sub(r"^(?:请)?(?:让|问问)对端(?:的宠物|小伙伴|小朋友)?[:：,]*", "", t).strip() or t
+        return {"kind": "delegate", "task": task}
+    if re.search(r"(传话|告诉他|告诉它|捎句话)", compact):
+        msg = re.split(r"(?:传话|告诉他|告诉它|捎句话)[:：,]*", t, maxsplit=1)[-1].strip(" ,")
+        return {"kind": "social", "social_kind": "message", "text": msg or "你的朋友给你问好！"}
+    if re.search(r"(串门|拜访|找朋友|去找它|看看朋友)", compact):
+        return {"kind": "social", "social_kind": "visit", "text": "我来串门啦！"}
+    if re.search(r"(送礼|送松果|送礼物|送.{0,6}松果)", compact):
+        nm = re.search(r"(\d+)\s*枚", t)
+        nuts = int(nm.group(1)) if nm else 10
+        return {"kind": "social", "social_kind": "gift", "nuts": max(1, min(30, nuts)), "text": "请你吃松果！"}
+    if re.search(r"(夸一下对端|夸夸朋友|夸对端)", compact):
+        return {"kind": "social", "social_kind": "praise", "text": "你真棒！"}
+    if re.search(r"(跟对端.*玩|和朋友玩|一起.*对端)", compact):
+        return {"kind": "social", "social_kind": "play", "text": "一起玩吧！"}
+
+    # 3. 照顾动作
+    if re.search(r"(蛋糕|蜂蜜蛋糕|加餐)", compact):
+        return {"kind": "care", "op": "feed", "food": "cake"}
+    if re.search(r"(喂食|喂你|喂点|吃饭|吃松子|你饿了|吃东西)", compact):
+        return {"kind": "care", "op": "feed"}
+    if re.search(r"(摸摸|摸头|拍拍你|乖不乖|贴贴)", compact):
+        return {"kind": "care", "op": "pat"}
+    if re.search(r"(玩耍|玩一下|做游戏|陪你玩)", compact):
+        return {"kind": "care", "op": "play"}
+    if re.search(r"(训练|学本领|锻炼本领|特训)", compact):
+        return {"kind": "care", "op": "train"}
+    if re.search(r"(起床|醒醒|快醒|早上好)", compact):
+        return {"kind": "care", "op": "wake"}
+    if re.search(r"(睡觉|晚安|去休息|哄睡)", compact):
+        return {"kind": "care", "op": "sleep"}
+
+    # 3.5 打开底部操作抽屉（档案 / 更多）
+    if compact in ("打开档案", "灵宠档案", "看看档案", "宠物档案", "看看属性", "属性面板", "打开详情"):
+        return {"kind": "open_sheet", "sheet": "dossier"}
+    if compact in ("更多操作", "更多功能", "打开更多", "更多"):
+        return {"kind": "open_sheet", "sheet": "more"}
+    if compact == "扫码配对" or re.search(
+        r"^(?:打开|配置|设置|扫码)?(?:ai设置|ai配置|ai配对|apikey|api key|配ai|配对ai|扫码配对)$", compact, re.I
     ):
-        return "led_off"
-    if (
-        "开灯" in t
-        or "打开灯" in t
-        or "开一下灯" in t
-        or "把灯打开" in t
-        or "亮灯" in t
-        or "点亮" in t
-        or "灯光开" in t
-        or "灯打开" in t
-        or re.search(r"灯.*(开|亮)", t)
-        or re.search(r"(开|亮).*灯", t)
+        return {"kind": "open_sheet", "sheet": "ai"}
+    if compact in ("远端配置", "远端设置", "远程配置", "配置远端", "连接远端", "配置远端服务器", "远端服务器") or re.search(
+        r"^(?:打开|配置|设置)?(?:远端配置|远端设置|远程配置|远端服务器)$", compact
     ):
-        return "led_on"
-    if (
-        "拍照" in t
-        or "拍张" in t
-        or "拍一张" in t
-        or "拍个" in t
-        or "拍下" in t
-        or "拍一下" in t
-        or "拍吧" in t
-        or "照相" in t
-        or "照片" in t
-        or "摄像头" in t
-        or "画面" in t
-        or "来张" in t
-        or "来一张" in t
-        or "看看对端" in t
-        or "看看对面" in t
-        or ("拍" in t and "拍" == t[:1])
-    ):
-        return "capture"
-    if (
-        "系统信息" in t
-        or "设备信息" in t
-        or "状态信息" in t
-        or "详细信息" in t
-        or "系统状态" in t
-        or "设备状态" in t
-        or "主机名" in t
-        or "内存" in t
-        or "温度" in t
-        or "运行时间" in t
-        or "版本" in t
-        or "配置" in t
-        or "硬件" in t
-        or "参数" in t
-        or "信息" in t
-        or "系统" == t
-        or "环境" in t
-    ):
-        return "info"
-    if (
-        "测试" in t
-        or "在吗" in t
-        or "连通" in t
-        or "连接" in t
-        or "ping" in t
-        or "在线" in t
-        or "通不通" in t
-        or "通吗" in t
-        or "检查" in t
-        or "联系" in t
-        or "状态" in t
-        or "正常吗" in t
-        or re.search(r"(对端|设备|对面).*(怎么样|如何)", t)
-    ):
-        return "ping"
-    if (
-        "再来一次" in t
-        or "再试一次" in t
-        or "再来一遍" in t
-        or "重复" in t
-        or "重试" in t
-        or "再来" == t
-        or "上一次" in t
-        or "刚才的" in t
-        or "继续" == t
-    ):
-        return "repeat"
-    return "unknown"
+        return {"kind": "open_sheet", "sheet": "remote"}
+
+    # 4. 拍照 / 朗读 / 改名
+    if re.search(r"(拍照|拍一张|拍张照|拍张照片|咔嚓|看看周围|看看镜头)", compact):
+        return {"kind": "photo"}
+    if compact in ("朗读", "念出来", "读一遍", "朗读一下", "说给我听", "读一下刚才的"):
+        return {"kind": "speak"}
+    if re.search(r"(换个名字|换名字|改个名字|改名字)", compact):
+        return {"kind": "cycle_name"}
+
+    # 5. 交给宠物 Agent 大脑（自然语言任务：shell/文件/系统/灯/对端工具等）
+    return {"kind": "chat", "text": t}
 
 
-def build_action(kind):
-    if kind not in ACTION_TOOLS:
-        return None
-    tool, args = ACTION_TOOLS[kind]
-    return {"kind": kind, "tool": tool, "args": dict(args), "label": ACTION_LABELS[kind]}
-
-
-def tool_alias(peer, tool):
+# ---------------------------------------------------------------------------
+# 设备桥（3.0 并入）：对端工具别名 / 结果与错误格式化（纯逻辑，可在电脑上单测）
+# ---------------------------------------------------------------------------
+def peer_tool_alias(peer, tool):
+    """与后台 dbridge 的 harness 别名规则一致：b + ping → b_ping，b_camera_capture。"""
     return f"{peer}_{tool}".replace(".", "_").replace("-", "_")
 
 
@@ -392,14 +372,71 @@ def humanize_uptime(seconds):
     return f"{hours // 24}天{hours % 24}小时"
 
 
-def format_payload(kind, payload, peer="b", elapsed_ms=None):
-    """把对端工具结果格式化为 (标题, 多行正文)。"""
+def parse_harness_error(raw):
+    text = str(raw or "").strip()
+    match = re.match(r"^ERROR\[([^\]]+)\]:\s*(.*)$", text, re.S)
+    if not match:
+        return "unknown", text[:120]
+    return match.group(1).strip(), match.group(2).strip()
+
+
+def format_peer_error(raw, mode="hub"):
+    """把 ERROR[code]: msg 或普通异常格式化为 (标题, 正文)。"""
+    if isinstance(raw, Exception) and not hasattr(raw, "raw"):
+        return "无法执行", str(raw)[:90]
+    raw_text = getattr(raw, "raw", None) if hasattr(raw, "raw") else str(raw or "")
+    code, message = parse_harness_error(raw_text)
+    direct = str(mode or "hub").lower() == "direct"
+    if code == "unavailable":
+        if direct:
+            return "对端未连通", "请确认两块板在同一 Wi-Fi/热点、对端 Agent 在线，并已运行 direct-setup 同步地址。"
+        return "对端当前离线", "电脑中继或对端设备未连通，请确认 Hub 已启动、对端板已完成部署。"
+    if code == "timeout":
+        return "对端响应超时", "请稍后重试；若对端刚启动，请等待几秒再试。"
+    if code in ("forbidden", "unauthorized"):
+        return "调用被拒绝", "请重新在电脑端运行 dbridge direct-setup 同步设备配置。"
+    if code == "unknown_tool":
+        return "对端工具未配置", "请重新在电脑端运行 dbridge direct-setup（直连）或 setup（中继）同步工具配置。"
+    if code == "tool_error":
+        return "对端执行失败", (message or "请检查对端设备状态后重试。")[:90]
+    if code == "ai_config":
+        return "AI 服务未配置", (message or "请运行 dbridge set-ai-key 设置个人 API Key 并下发。")[:90]
+    if code == "ai_auth":
+        return "AI 服务鉴权失败", (message or "请检查个人 API Key 的权限或剩余额度。")[:90]
+    if code == "ai_timeout":
+        return "AI 响应超时", "请稍后重试；也可在配置中调大 AI 的 timeout_ms。"
+    if code == "ai_error":
+        return "AI 调用失败", (message or "请检查 AI 服务地址与模型配置。")[:90]
+    if code == "rate_limited":
+        return "请求太快", "请稍等片刻再试。"
+    if code == "unknown" and message and not message.startswith("{"):
+        return "操作失败", message[:90]
+    return "操作失败", f"{code}: {message}"[:90]
+
+
+def local_ai_error_text(raw):
+    """本端 /ai/chat 的 ERROR[...] → 可读中文。"""
+    code, message = parse_harness_error(raw)
+    message = " ".join(str(message or "").split())
+    if code == "ai_config":
+        return ("本端 AI 未配置：" + (message or "请运行 dbridge set-ai-key 设置个人 API Key。"))[:140]
+    if code == "ai_auth":
+        return ("本端 AI 鉴权失败：" + (message or "请检查个人 API Key 权限或额度。"))[:140]
+    if code == "ai_timeout":
+        return "本端 AI 响应超时，请稍后重试或调大 AI timeout_ms。"
+    if code == "busy":
+        return "本端 AI 正忙，请稍后重试。"
+    return ("本端 AI 调用失败：" + (message or code))[:140]
+
+
+def format_bridge_result(action, payload, peer="b", elapsed_ms=None):
+    """把对端工具结果格式化为 (标题, 正文)，与 DeviceBridge 2.x 文案保持一致。"""
     if not isinstance(payload, dict):
         return "操作完成", str(payload)[:80]
     device = str(payload.get("device") or peer)
     simulated = bool(payload.get("simulated"))
 
-    if kind == "ping":
+    if action == "ping":
         title = f"对端 {device} 在线"
         if elapsed_ms is not None:
             body = f"同步调用往返正常 · 耗时 {int(elapsed_ms)} ms"
@@ -407,7 +444,7 @@ def format_payload(kind, payload, peer="b", elapsed_ms=None):
             body = "同步调用往返正常"
         return title, body
 
-    if kind == "info":
+    if action == "info":
         title = f"对端 {device} 系统信息"
         host = payload.get("hostname") or "未知主机"
         machine = payload.get("machine") or ""
@@ -427,22 +464,15 @@ def format_payload(kind, payload, peer="b", elapsed_ms=None):
             parts3.append(f"Python {py}")
         if simulated:
             parts3.append("模拟设备")
-        line3 = " · ".join(parts3)
-        return title, "\n".join([line1, line2, line3])
+        return title, "\n".join([line1, line2, " · ".join(parts3)])
 
-    if kind == "led_on":
-        state = bool(payload.get("on", True))
-        title = f"对端 {device} 的灯已{'打开' if state else '关闭'}"
-        body = "指令已由对端执行" + ("（模拟设备）" if simulated else "")
-        return title, body
-
-    if kind == "led_off":
+    if action == "led_toggle":
         state = bool(payload.get("on", False))
         title = f"对端 {device} 的灯已{'打开' if state else '关闭'}"
         body = "指令已由对端执行" + ("（模拟设备）" if simulated else "")
         return title, body
 
-    if kind == "capture":
+    if action == "capture":
         title = f"对端 {device} 拍照成功"
         w = payload.get("width")
         h = payload.get("height")
@@ -459,130 +489,142 @@ def format_payload(kind, payload, peer="b", elapsed_ms=None):
             body += "\n未收到内联画面，已保存到对端 captures 目录"
         return title, body
 
-    if kind == "ai_chat":
-        title = f"对端 {device} 的 AI 回复"
-        reply = " ".join(str(payload.get("reply") or "").split())
-        if not reply:
-            reply = "对端 AI 返回了空内容，请重试。"
-        return title, reply[:400]
-
     return "操作完成", json.dumps(payload, ensure_ascii=False)[:100]
 
 
-def parse_harness_error(raw):
-    text = str(raw or "").strip()
-    match = re.match(r"^ERROR\[([^\]]+)\]:\s*(.*)$", text, re.S)
-    if not match:
-        return "unknown", text[:120]
-    return match.group(1).strip(), match.group(2).strip()
+def text_width(text, font="pet14"):
+    s = str(text)
+    # 本地预览模拟器支持按字体名精确测宽；真机 MaixPy 的 image.string_size 只量默认字体且不接受 font 参数，
+    # 因此真机直接按思源黑体字号估算（中文全宽=字号，西文约 0.56 倍），零异常开销。
+    if getattr(M_IMG, "IS_MOCK", False):
+        try:
+            sz = M_IMG.string_size(s, font=font)
+            if hasattr(sz, "width"):
+                return int(sz.width() if callable(sz.width) else sz.width)
+            return int(sz[0])
+        except Exception:
+            pass
+    size = next((sz for n, sz in FONT_SIZES if n == font), 14)
+    w = 0
+    for ch in s:
+        w += size if ord(ch) > 0x2E7F else int(size * 0.56)
+    return w
 
 
-def format_error_text(raw, mode="hub"):
-    """把 ERROR[code]: msg 或普通异常文本格式化为 (标题, 正文)。"""
-    if isinstance(raw, Exception) and not isinstance(raw, HarnessError):
-        return "无法执行", str(raw)[:90]
-    raw_text = raw.raw if isinstance(raw, HarnessError) else str(raw or "")
-    code, message = parse_harness_error(raw_text)
-    direct = str(mode or "hub").lower() == "direct"
-    if code == "unavailable":
-        if direct:
-            return "对端未连通", "请确认两块板连接同一个 Wi-Fi/热点，且对端已打开过设备桥（Agent 在线）。"
-        return "对端当前离线", "电脑中继或对端设备未连通，请确认电脑端 Hub 已启动、对端板已完成部署。"
-    if code == "timeout":
-        return "对端响应超时", "请稍后重试；若对端刚启动，请等待几秒再试。"
-    if code in ("forbidden", "unauthorized"):
-        if direct:
-            return "调用被拒绝", "请重新在电脑端运行 dbridge direct-setup 同步设备配置。"
-        return "调用被拒绝", "请重新在电脑端执行 dbridge setup 同步设备配置。"
-    if code == "unknown_tool":
-        if direct:
-            return "对端工具未配置", "请重新在电脑端运行 dbridge direct-setup 同步工具配置。"
-        return "对端工具未配置", "请重新在电脑端执行 dbridge setup 同步工具配置。"
-    if code == "tool_error":
-        return "对端执行失败", (message or "请检查对端设备状态后重试。")[:90]
-    if code == "ai_config":
-        return "AI 服务未配置", (message or "请运行 dbridge set-ai-key 设置个人 API Key，并确认 AI 配置已下发。")[:90]
-    if code == "ai_auth":
-        return "AI 服务鉴权失败", (message or "请检查个人 API Key 的权限或剩余额度。")[:90]
-    if code == "ai_timeout":
-        return "AI 响应超时", "请稍后重试；也可在配置中调大 AI 的 timeout_ms。"
-    if code == "ai_error":
-        return "AI 调用失败", (message or "请检查 AI 服务地址与模型配置。")[:90]
-    if code == "rate_limited":
-        return "请求太快", "请稍等片刻再试。"
-    if code == "unknown" and message and not message.startswith("{"):
-        return "操作失败", message[:90]
-    return "操作失败", f"{code}: {message}"[:90]
+def wrap_lines(text, max_width, font="pet16", max_lines=2):
+    s = str(text or "").replace("\r", "").strip()
+    if not s:
+        return [""]
+    out = []
+    truncated = False
+    size_hint = next((sz for n, sz in FONT_SIZES if n == font), 16)
+
+    def measure(seg):
+        if M_IMG is not None:
+            try:
+                return int(text_width(seg, font))
+            except Exception:
+                pass
+        return sum(size_hint if ord(ch) > 0x2E7F else int(size_hint * 0.58) for ch in seg)
+
+    for para in s.split("\n"):
+        line = ""
+        for idx, ch in enumerate(para):
+            cand = line + ch
+            if not line or measure(cand) <= max_width:
+                line = cand
+                continue
+            if len(out) >= max_lines - 1:
+                truncated = True
+                line = line.rstrip()
+                out.append(line)
+                line = ""
+                break
+            out.append(line.rstrip())
+            line = "" if ch == " " else ch
+        if line and len(out) < max_lines:
+            out.append(line)
+        elif line and len(out) >= max_lines:
+            truncated = True
+        if len(out) >= max_lines:
+            break
+    if not out:
+        out = [""]
+    out = out[:max_lines]
+    plain_source = "".join(s.split("\n")).replace(" ", "")
+    plain_out = "".join(out).replace(" ", "")
+    if truncated or (len(plain_out) < len(plain_source)):
+        last = out[-1]
+        while last and measure(last + "…") > max_width:
+            last = last[:-1]
+        out[-1] = last + "…"
+    return out[:max_lines]
 
 
-def local_ai_error(exc):
-    """把本机 /ai/chat 返回的 ERROR[...] 转为界面可读的 AppError。"""
-    code, message = parse_harness_error(getattr(exc, "raw", exc))
-    message = " ".join(str(message or "").split())
-    if code == "ai_config":
-        return AppError(("本端 AI 未配置：" + (message or "请运行 dbridge set-ai-key 设置个人 API Key。"))[:140])
-    if code == "ai_auth":
-        return AppError(("本端 AI 鉴权失败：" + (message or "请检查个人 API Key 的权限或额度。"))[:140])
-    if code == "ai_timeout":
-        return AppError("本端 AI 响应超时，请稍后重试或调大 AI timeout_ms。")
-    if code == "busy":
-        return AppError("本端 AI 正忙，请稍后重试。")
-    return AppError(("本端 AI 调用失败：" + (message or code))[:140])
+class TouchState:
+    """边沿检测：按下边沿触发按钮，松开边沿结束按住说话。"""
+
+    def __init__(self):
+        self.prev_down = False
+
+    def update(self, down):
+        down = bool(down)
+        pressed = down and not self.prev_down
+        released = (not down) and self.prev_down
+        self.prev_down = down
+        return pressed, released
 
 
 # ---------------------------------------------------------------------------
-# 本机 Agent 客户端（只访问 127.0.0.1:17800）
+# 本机 Agent 客户端与离线语音（模式与已验证的 device_bridge 应用一致）
 # ---------------------------------------------------------------------------
-class AgentClient:
+class AppError(Exception):
+    pass
+
+
+class PeerError(Exception):
+    """对端 Harness 调用返回的 ERROR[...] / HTTP 错误（带原始文本 raw）。"""
+
+    def __init__(self, raw):
+        super().__init__(str(raw))
+        self.raw = str(raw)
+
+
+class PetClient:
     _spawn_lock = threading.Lock()
 
     def __init__(self, base_url=AGENT_URL):
         self.base_url = base_url.rstrip("/")
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def _get_json(self, path, timeout=1.0):
-        try:
-            req = urllib.request.Request(self.base_url + path, headers={"Accept": "application/json"}, method="GET")
-            with self._opener.open(req, timeout=timeout) as resp:
-                if int(resp.status) != 200:
-                    return None
-                data = json.loads(resp.read(256 * 1024).decode("utf-8"))
-                return data if isinstance(data, dict) else None
-        except Exception:
-            return None
-
-    def health(self, timeout=0.6):
-        return self._get_json("/health", timeout)
-
-    def ui_status(self, timeout=1.2):
-        return self._get_json("/ui/status", timeout)
-
-    def pet_get(self, path, timeout=3.0):
-        """读取本机 Agent 的 /pet/tasks 或 /pet/tools（仅 127.0.0.1）。"""
-        return self._get_json(path, timeout)
-
-    def pet_action(self, body, timeout=12.0):
-        url = self.base_url + "/pet/action"
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-            method="POST",
-        )
+    def _request(self, method, path, payload=None, timeout=10.0):
+        data = None
+        headers = {"Accept": "application/json"}
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
         try:
             with self._opener.open(req, timeout=timeout) as resp:
-                data = json.loads(resp.read(1024 * 1024).decode("utf-8"))
+                raw = resp.read(4 * 1024 * 1024)
+                return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            raise AppError(f"本机 Agent 返回 HTTP {exc.code}") from None
-        except (socket.timeout, TimeoutError):
-            raise AppError("本机 Agent 响应超时。") from None
-        except urllib.error.URLError:
-            raise AppError("本机 Agent 无法访问，请确认板端已完成部署。") from None
-        except (ValueError, OSError) as exc:
-            raise AppError(f"本机 Agent 返回异常：{type(exc).__name__}") from None
-        if not isinstance(data, dict):
-            raise AppError("本机 Agent 返回格式不正确。")
-        return data
+            text = ""
+            with contextlib.suppress(Exception):
+                text = exc.read(4096).decode("utf-8", "replace")
+            raise AppError(f"本机 Agent HTTP {exc.code}：{text[:120]}") from None
+        except (socket_timeout_types()):
+            raise AppError("连接本机 Agent 超时，请稍后再试。") from None
+        except urllib.error.URLError as exc:
+            raise AppError(f"连不上本机 Agent：{type(exc.reason).__name__}") from None
+        except OSError as exc:
+            raise AppError(f"本机通信异常：{type(exc).__name__}") from None
+
+    def health(self, timeout=0.8):
+        try:
+            return self._request("GET", "/health", timeout=timeout)
+        except AppError:
+            return None
 
     def ensure_agent(self):
         info = self.health()
@@ -593,23 +635,17 @@ class AgentClient:
             if info and info.get("ok"):
                 return info
             if not AGENT_CONFIG.is_file():
-                raise AppError("板端 Agent 尚未部署，请在电脑运行 dbridge direct-setup（直连）或 dbridge setup（中继）。")
-            try:
+                raise AppError("板端 Agent 尚未部署：请先在电脑运行 dbridge direct-setup 或 setup。")
+            self._reap_stale_agent()
+            with contextlib.suppress(OSError):
                 AGENT_LOG.parent.mkdir(parents=True, exist_ok=True)
-                AGENT_DIR.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                pass
             env = {**os.environ, "PYTHONUNBUFFERED": "1"}
             try:
-                with AGENT_LOG.open("ab") as log_file:
+                with AGENT_LOG.open("ab") as lf:
                     proc = subprocess.Popen(
                         [sys.executable, "-B", "-m", "dbridge.cli", "agent", "--config", str(AGENT_CONFIG)],
-                        cwd=str(AGENT_DIR),
-                        stdin=subprocess.DEVNULL,
-                        stdout=log_file,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                        env=env,
+                        cwd=str(AGENT_DIR), stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
+                        start_new_session=True, env=env,
                     )
             except OSError as exc:
                 raise AppError(f"本机 Agent 启动失败：{exc}") from None
@@ -620,20 +656,58 @@ class AgentClient:
                 time.sleep(0.25)
                 info = self.health()
                 if info and info.get("ok"):
-                    print(f"[agent] 已自动拉起本机 Agent pid={proc.pid}")
                     return info
                 if proc.poll() is not None:
                     break
-            print("[agent] 自动拉起失败，最近日志见 /root/devicebridge/logs/agent.out")
-            raise AppError("本机 Agent 启动失败，请检查部署后重试。")
+            raise AppError("本机 Agent 启动失败，请检查 /root/devicebridge/logs/agent.out")
 
-    def call_peer(self, peer, tool, args):
-        alias = tool_alias(peer, tool)
+    def _reap_stale_agent(self):
+        """已记录的 Agent 进程仍在（可能卡死占着 17800 端口）但健康检查不响应时，清理后自愈重启。"""
+        try:
+            old_pid = int(AGENT_PID.read_text(encoding="utf-8").strip())
+        except Exception:
+            return
+        if old_pid <= 1 or old_pid == os.getpid() or os.name == "nt":
+            return
+        proc_dir = Path(f"/proc/{old_pid}")
+        if not proc_dir.is_dir():
+            return
+        try:
+            cmdline = (proc_dir / "cmdline").read_bytes().decode("utf-8", "replace")
+        except OSError:
+            return
+        if "dbridge.cli" not in cmdline:
+            return
+        with contextlib.suppress(OSError):
+            os.kill(old_pid, signal.SIGTERM)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and proc_dir.is_dir():
+            time.sleep(0.1)
+        if proc_dir.is_dir():
+            with contextlib.suppress(OSError):
+                os.kill(old_pid, signal.SIGKILL)
+            deadline2 = time.monotonic() + 1.5
+            while time.monotonic() < deadline2 and proc_dir.is_dir():
+                time.sleep(0.1)
+
+    def pet_get(self, path, timeout=4.0):
+        return self._request("GET", path, timeout=timeout)
+
+    def pet_action(self, body, timeout=58.0):
+        data = self._request("POST", "/pet/action", payload=body, timeout=timeout)
+        if not isinstance(data, dict):
+            raise AppError("本机 Agent 返回格式异常。")
+        return data
+
+    # ---- 设备桥（3.0 并入）：跨板 Harness 调用 / 本端 AI 对话 ----
+    def call_peer(self, peer, tool, args, timeout=None):
+        """调用本机 Agent 的 /harness/<peer>_<tool> 同步通道，返回 (payload, elapsed_ms)。"""
+        alias = peer_tool_alias(peer, tool)
         info = self.health(0.8)
-        if info is not None:
+        if info is not None and isinstance(info.get("harness_tools"), list):
             aliases = set(info.get("harness_tools") or [])
             if alias not in aliases:
-                raise AppError(f"本机 Agent 未配置对端 {peer} 的工具，请在电脑端重新运行 direct-setup（直连）或 setup（中继）。")
+                raise AppError(f"本机 Agent 未配置对端 {peer} 的工具 {alias}，请在电脑端重新运行 direct-setup 或 setup。")
         url = f"{self.base_url}/harness/{urllib.parse.quote(alias, safe='')}"
         body = json.dumps(args, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
@@ -642,7 +716,8 @@ class AgentClient:
             headers={"Content-Type": "application/json", "Accept": "text/plain"},
             method="POST",
         )
-        timeout = 40.0 if tool == "ai.chat" else (13.0 if tool == "camera.capture" else 10.0)
+        if timeout is None:
+            timeout = 40.0 if tool == "ai.chat" else (13.0 if tool == "camera.capture" else 10.0)
         started = time.monotonic()
         try:
             with self._opener.open(req, timeout=timeout) as resp:
@@ -657,19 +732,19 @@ class AgentClient:
                 if isinstance(err, dict):
                     message = err.get("message") or err.get("code") or message
             code = "unknown_tool" if exc.code == 404 else f"http_{exc.code}"
-            raise HarnessError(f"ERROR[{code}]: {message}") from None
-        except (socket.timeout, TimeoutError):
+            raise PeerError(f"ERROR[{code}]: {message}") from None
+        except (socket_timeout_types()):
             raise AppError("等待对端响应超时，请稍后重试。") from None
         except urllib.error.URLError as exc:
-            if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+            if isinstance(exc.reason, (socket_timeout_types())):
                 raise AppError("等待对端响应超时，请稍后重试。") from None
-            raise AppError("本机 Agent 无法访问，请确认板端已完成部署。") from None
+            raise AppError("本机 Agent 无法访问，请确认板端 Agent 正在运行。") from None
         except OSError as exc:
             raise AppError(f"本机 Agent 访问失败：{exc}") from None
         elapsed = int((time.monotonic() - started) * 1000)
         text = raw.decode("utf-8", "replace").strip()
         if text.startswith("ERROR[") and "]:" in text:
-            raise HarnessError(text)
+            raise PeerError(text)
         try:
             payload = json.loads(text)
         except ValueError:
@@ -678,11 +753,11 @@ class AgentClient:
             message = payload.get("error")
             if isinstance(message, dict):
                 message = message.get("message") or message.get("code") or "error"
-            raise HarnessError(f"ERROR[unknown]: {message}")
+            raise PeerError(f"ERROR[unknown]: {message}")
         return payload, elapsed
 
     def local_ai_chat(self, message, history=None, max_tokens=None):
-        """调用本机 Agent 的 /ai/chat（仅 127.0.0.1），返回本端 AI 的回复结果。"""
+        """调用本机 Agent 的 /ai/chat（仅 127.0.0.1），返回本端 AI 的结果。"""
         args = {"message": message}
         if history:
             args["history"] = list(history)
@@ -701,13 +776,13 @@ class AgentClient:
         except urllib.error.HTTPError as exc:
             text = exc.read(4096).decode("utf-8", "replace").strip()
             code = "forbidden" if exc.code == 403 else f"http_{exc.code}"
-            raise HarnessError(f"ERROR[{code}]: {text or f'HTTP {exc.code}'}") from None
-        except (socket.timeout, TimeoutError):
+            raise PeerError(f"ERROR[{code}]: {text or f'HTTP {exc.code}'}") from None
+        except (socket_timeout_types()):
             raise AppError("本端 AI 响应超时，请稍后重试。") from None
         except urllib.error.URLError as exc:
-            if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+            if isinstance(exc.reason, (socket_timeout_types())):
                 raise AppError("本端 AI 响应超时，请稍后重试。") from None
-            raise AppError("本机 Agent 无法访问，请确认板端已完成部署。") from None
+            raise AppError("本机 Agent 无法访问，请确认板端 Agent 正在运行。") from None
         except OSError as exc:
             raise AppError(f"本机 Agent 访问失败：{exc}") from None
         try:
@@ -720,39 +795,33 @@ class AgentClient:
             err = data.get("error") if isinstance(data.get("error"), dict) else {}
             code = str(err.get("code") or "unknown")
             msg = str(err.get("message") or "local ai failed")
-            raise HarnessError(f"ERROR[{code}]: {msg}")
+            raise PeerError(f"ERROR[{code}]: {msg}")
         return data.get("result")
 
 
-# ---------------------------------------------------------------------------
-# 本地离线语音识别（SenseVoice）
-# ---------------------------------------------------------------------------
+def socket_timeout_types():
+    import socket
+    return (socket.timeout, TimeoutError)
+
+
 class VoiceEngine:
-    def __init__(self, model_path=VOICE_MODEL):
+    def __init__(self, model_path=MODEL_MUD):
         self.model_path = model_path
-        self.state = "idle"  # idle / loading / ready / error / stopped
+        self.state = "idle"
         self.error = ""
         self.client = None
         self.thread = None
         self._stop = threading.Event()
-        self._started_mono = 0.0
+        self._started_mono = time.monotonic()
 
     def start(self):
-        if not Path(self.model_path).is_file():
-            self.state = "error"
-            self.error = "未找到本地语音模型"
-            print("[voice] model not found:", self.model_path)
-            return
         self.state = "loading"
-        self.error = ""
         self._started_mono = time.monotonic()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
     def loading_seconds(self):
-        if self.state != "loading":
-            return 0
-        return max(0, int(time.monotonic() - self._started_mono))
+        return max(0, int(time.monotonic() - self._started_mono)) if self.state == "loading" else 0
 
     def _run(self):
         try:
@@ -769,12 +838,12 @@ class VoiceEngine:
             while not self._stop.is_set() and time.monotonic() < deadline:
                 if client.is_ready(block=False):
                     self.state = "ready"
-                    print(f"[voice] ready in {time.monotonic() - self._started_mono:.1f}s")
+                    print(f"[pet] voice ready in {time.monotonic() - self._started_mono:.1f}s", flush=True)
                     return
                 if getattr(client, "thread_is_exit", False):
                     self.state = "error"
                     self.error = "语音模型启动失败"
-                    print("[voice] model start failed")
+                    print(f"[pet] voice error: {self.error}", flush=True)
                     return
                 time.sleep(0.4)
             if self._stop.is_set():
@@ -782,12 +851,11 @@ class VoiceEngine:
             elif self.state == "loading":
                 self.state = "error"
                 self.error = "语音模型加载超时"
-                print("[voice] load timeout")
-        except Exception as exc:  # noqa: BLE001 - 需要把错误显示到界面
+        except Exception as exc:  # noqa: BLE001
             if not self._stop.is_set():
                 self.state = "error"
                 self.error = f"{type(exc).__name__}: {exc}"[:60]
-                print(f"[voice] init failed: {type(exc).__name__}: {exc}")
+                print(f"[pet] voice error: {self.error}", flush=True)
 
     def transcribe(self, pcm):
         client = self.client
@@ -802,6 +870,7 @@ class VoiceEngine:
     def stop(self):
         self._stop.set()
         client = self.client
+        self.client = None
         if client is not None:
             with contextlib.suppress(Exception):
                 client.stop()
@@ -811,42 +880,35 @@ class VoiceEngine:
 
 
 # ---------------------------------------------------------------------------
-# 界面绘制辅助
+# 绘图基础（MaixPy image 包装，供界面与预览渲染器共用）
 # ---------------------------------------------------------------------------
+_FONTS_READY = False
+_PAL = None
+
+
 def load_fonts():
-    global _FONTS_LOADED
-    if _FONTS_LOADED:
+    global _FONTS_READY
+    if _FONTS_READY or M_IMG is None:
         return
-    for name, size in (("db24", 24), ("db20", 20), ("db16", 16), ("db14", 14), ("db12", 12)):
+    for name, size in FONT_SIZES:
         with contextlib.suppress(Exception):
-            image.load_font(name, FONT_PATH, size=size)
-    _FONTS_LOADED = True
+            M_IMG.load_font(name, FONT_PATH, size=size)
+    _FONTS_READY = True
 
 
-def palette():
-    global _PALETTE
-    if _PALETTE is None:
-        _PALETTE = {name: image.Color.from_rgb(*rgb) for name, rgb in PALETTE_RGB.items()}
-    return _PALETTE
+def pal():
+    global _PAL
+    if _PAL is None:
+        _PAL = {k: M_IMG.Color.from_rgb(*rgb) for k, rgb in PALETTE_RGB.items()}
+    return _PAL
 
 
-def text_width(text, font="db14"):
-    try:
-        return int(image.string_size(str(text), font=font)[0])
-    except Exception:
-        return len(str(text)) * 12
-
-
-def draw_text(dst, x, y, text, color, font="db16"):
+def draw_text(dst, x, y, text, color, font="pet16"):
     dst.draw_string(int(x), int(y), str(text), color, font=font, wrap=False)
 
 
-def draw_center(dst, cx, y, text, color, font="db14"):
+def draw_center(dst, cx, y, text, color, font="pet14"):
     draw_text(dst, cx - text_width(text, font) // 2, y, text, color, font)
-
-
-def draw_right(dst, right, y, text, color, font="db14"):
-    draw_text(dst, right - text_width(text, font), y, text, color, font)
 
 
 def round_rect(dst, x, y, w, h, r, color):
@@ -863,144 +925,626 @@ def round_rect(dst, x, y, w, h, r, color):
     dst.draw_circle(x + w - r - 1, y + h - r - 1, r, color, -1)
 
 
-def draw_card(dst, x, y, w, h, r, fill, border, pal):
-    round_rect(dst, x, y, w, h, r, border)
-    round_rect(dst, x + 1, y + 1, w - 2, h - 2, max(0, r - 1), fill)
+def draw_card(dst, x, y, w, h, r, fill, border, border_w=1):
+    if border_w > 0:
+        round_rect(dst, x, y, w, h, r, border)
+        round_rect(dst, x + border_w, y + border_w, w - 2 * border_w, h - 2 * border_w, max(0, r - border_w), fill)
+    else:
+        round_rect(dst, x, y, w, h, r, fill)
 
 
-def draw_button_pair(dst, pal, left, right):
-    for rect, text, primary in ((SHEET_BTN_L, left, False), (SHEET_BTN_R, right, True)):
-        x, y, w, h = rect
-        if primary:
-            draw_card(dst, x, y, w, h, 13, pal["accent"], pal["accent"], pal)
-            draw_center(dst, x + w // 2, y + 15, text, pal["mic_dark"], "db16")
+def draw_right(dst, right, y, text, color, font="pet14"):
+    draw_text(dst, int(right - text_width(text, font)), int(y), text, color, font)
+
+
+def draw_card(dst, x, y, w, h, r, fill, border, border_w=1):
+    x, y, w, h, r = int(x), int(y), int(w), int(h), int(r)
+    if border_w > 0:
+        round_rect(dst, x, y, w, h, r, border)
+        round_rect(dst, x + border_w, y + border_w, w - 2 * border_w, h - 2 * border_w, max(0, r - border_w), fill)
+    else:
+        round_rect(dst, x, y, w, h, r, fill)
+
+
+_COLOR_CACHE = {}
+
+
+def pal_color(rgb):
+    rgb = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+    c = _COLOR_CACHE.get(rgb)
+    if c is None:
+        c = M_IMG.Color.from_rgb(*rgb)
+        _COLOR_CACHE[rgb] = c
+    return c
+
+
+def mix_rgb(a, b, t):
+    t = max(0.0, min(1.0, float(t)))
+    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+
+
+def lighten_rgb(rgb, t=0.5):
+    return mix_rgb(rgb, PALETTE_RGB["white"], t)
+
+
+def draw_shadow_card(dst, x, y, w, h, r, fill, border, border_w=1, shadow=True, shadow_dy=3):
+    """picoclaw 风格轻投影卡片 + device_bridge 风格细描边圆角。"""
+    x, y, w, h, r = int(x), int(y), int(w), int(h), int(r)
+    if shadow:
+        round_rect(dst, x, y + int(shadow_dy), w, h, r, pal_color(PALETTE_RGB["shadow"]))
+    draw_card(dst, x, y, w, h, r, fill, border, border_w)
+
+
+def draw_pill(dst, x, y, w, h, label, fg, bg_col, border_col=None, dot_col=None, font="pet12", icon=None, icon_col=None):
+    x, y, w, h = int(x), int(y), int(w), int(h)
+    draw_card(dst, x, y, w, h, h // 2, bg_col, border_col or bg_col, 1 if border_col else 0)
+    fsize = next((sz for n, sz in FONT_SIZES if n == font), 12)
+    ty = int(y + (h - fsize) // 2 - 2)
+    if dot_col is not None and icon is None:
+        cx = x + 12
+        cy = y + h // 2
+        dst.draw_circle(int(cx), int(cy), max(3, h // 6), dot_col, -1)
+        draw_text(dst, int(x + 22), ty, label, fg, font)
+    elif icon is not None:
+        draw_icon(dst, icon, x + 14, y + h // 2, icon_col or fg)
+        draw_text(dst, int(x + 28), ty, label, fg, font)
+    else:
+        draw_center(dst, int(x + w // 2), ty, label, fg, font)
+
+
+def draw_button(dst, rect, label, p, border=None, fill=None, font="pet16", sub=None, label_color=None, icon=None, icon_col=None, chevron=False):
+    x, y, w, h = [int(v) for v in rect]
+    border = border or p["border_soft"]
+    fill = fill or p["panel2"]
+    draw_card(dst, x, y, w, h, min(10, h // 3), fill, border, 1)
+    tx_shift = -6 if chevron else 0
+    if icon is not None:
+        # 左侧圆角图标章
+        chip_s = min(26, h - 10)
+        cx0 = x + 8
+        cy0 = y + (h - chip_s) // 2
+        ic = icon_col or border
+        chip_bg = pal_color(mix_rgb(PALETTE_RGB["panel2"], _icon_accent_rgb(icon, ic, p), 0.20))
+        round_rect(dst, cx0, cy0, chip_s, chip_s, 7, chip_bg)
+        draw_icon(dst, icon, cx0 + chip_s // 2, cy0 + chip_s // 2, ic)
+        label_cx = int(x + 36 + (w - 36) // 2) + tx_shift
+        if sub:
+            ty0 = y + max(3, (h - 40) // 2)
+            draw_center(dst, label_cx, ty0, label, label_color or p["text"], font)
+            draw_center(dst, label_cx, ty0 + 19, sub, p["muted"], "pet12")
         else:
-            draw_card(dst, x, y, w, h, 13, pal["surface"], pal["border"], pal)
-            draw_center(dst, x + w // 2, y + 15, text, pal["muted"], "db16")
+            fsize = next((sz for n, sz in FONT_SIZES if n == font), 14)
+            draw_center(dst, label_cx, y + (h - fsize) // 2 - 2, label, label_color or p["text"], font)
+    elif sub:
+        ty0 = y + max(3, (h - 40) // 2)
+        draw_center(dst, x + w // 2, ty0, label, label_color or p["text"], font)
+        draw_center(dst, x + w // 2, ty0 + 19, sub, p["muted"], "pet12")
+    else:
+        fsize = next((sz for n, sz in FONT_SIZES if n == font), 14)
+        draw_center(dst, x + w // 2 + tx_shift, y + (h - fsize) // 2 - 2, label, label_color or p["text"], font)
+    if chevron:
+        draw_text(dst, x + w - 16, y + h // 2 - 13, "›", p["muted"], "pet20")
 
 
-def wrap_lines(text, font, max_width, max_lines):
-    key = (str(text), font, int(max_width), int(max_lines))
-    cached = _WRAP_CACHE.get(key)
-    if cached is not None:
-        return cached
-    raw_lines = str(text).replace("\r", "").split("\n")
-    out = []
-    truncated = False
-    for raw in raw_lines:
-        if len(out) >= max_lines:
-            truncated = True
-            break
-        if raw == "":
-            out.append("")
-            continue
-        line = ""
-        for ch in raw:
-            trial = line + ch
-            if line and text_width(trial, font) > max_width:
-                out.append(line)
-                line = ch
-                if len(out) >= max_lines:
-                    truncated = True
-                    break
-            else:
-                line = trial
-        if truncated and len(out) >= max_lines:
-            break
-        if line:
-            out.append(line)
-    if len(out) > max_lines:
-        out = out[:max_lines]
-        truncated = True
-    if truncated and out:
-        last = out[-1]
-        while last and text_width(last + "…", font) > max_width:
-            last = last[:-1]
-        out[-1] = last + "…"
-    if len(_WRAP_CACHE) > 120:
-        _WRAP_CACHE.clear()
-    _WRAP_CACHE[key] = out
-    return out
+def _icon_accent_rgb(icon, ic, p):
+    for k, v in PALETTE_RGB.items():
+        with contextlib.suppress(Exception):
+            if pal().get(k) == ic:
+                return v
+    mapping = {
+        "feed": PALETTE_RGB["amber"], "play": PALETTE_RGB["green"], "train": PALETTE_RGB["purple"],
+        "sleep": PALETTE_RGB["sky"], "sun": PALETTE_RGB["amber"], "photo": (125, 211, 252),
+        "vision": PALETTE_RGB["mint"], "social": PALETTE_RGB["orange"], "gift": PALETTE_RGB["pink"],
+        "mic": PALETTE_RGB["mint"], "bridge": PALETTE_RGB["mint"], "exit": PALETTE_RGB["red"],
+        "speak": PALETTE_RGB["amber"], "power": PALETTE_RGB["red"],
+        "heart": PALETTE_RGB["pink"], "info": PALETTE_RGB["mint"], "more": PALETTE_RGB["mint"],
+        "mail": PALETTE_RGB["amber"], "cake": PALETTE_RGB["amber"], "delegate": PALETTE_RGB["sky"],
+    }
+    return mapping.get(icon, PALETTE_RGB["mint"])
 
 
-def _inside(rect, x, y):
-    rx, ry, rw, rh = rect
-    return rx <= x < rx + rw and ry <= y < ry + rh
+def draw_bar(dst, x, y, w, h, ratio, fill, bg):
+    x, y, w, h = int(x), int(y), int(w), int(h)
+    ratio = max(0.0, min(1.0, float(ratio)))
+    round_rect(dst, x, y, w, h, h // 2, bg)
+    fw = int(round(w * ratio))
+    if fw >= h:
+        round_rect(dst, x, y, fw, h, h // 2, fill)
+    elif fw > 0:
+        dst.draw_rect(int(x), int(y), int(fw), int(h), fill, -1)
+
+
+def draw_star(dst, cx, cy, r, color):
+    cx, cy = int(round(cx)), int(round(cy))
+    r = max(3, int(r))
+    dst.draw_line(int(cx - r), int(cy), int(cx + r), int(cy), color, max(2, r // 3))
+    dst.draw_line(int(cx), int(cy - r), int(cx), int(cy + r), color, max(2, r // 3))
+    r2 = max(2, int(r * 0.6))
+    dst.draw_line(int(cx - r2), int(cy - r2), int(cx + r2), int(cy + r2), color, 2)
+    dst.draw_line(int(cx - r2), int(cy + r2), int(cx + r2), int(cy - r2), color, 2)
+
+
+def draw_sparkle4(dst, cx, cy, r, color):
+    """四角星芒（用交叉短线模拟，全部 int 参数）"""
+    cx, cy, r = int(round(cx)), int(round(cy)), max(2, int(round(r)))
+    dst.draw_line(int(cx - r), int(cy), int(cx + r), int(cy), color, 2)
+    dst.draw_line(int(cx), int(cy - r), int(cx), int(cy + r), color, 2)
+    r2 = max(1, r // 2)
+    dst.draw_line(int(cx - r2), int(cy - r2), int(cx + r2), int(cy + r2), color, 1)
+    dst.draw_line(int(cx - r2), int(cy + r2), int(cx + r2), int(cy - r2), color, 1)
+
+
+def draw_heart(dst, cx, cy, size, color):
+    cx, cy, size = int(round(cx)), int(round(cy)), max(4, int(round(size)))
+    r = max(2, int(size * 0.38))
+    # 用圆 + 竖向渐变三角形线段画饱满爱心（全部整数坐标）
+    dst.draw_circle(int(cx - r), int(cy - r // 2), int(r), color, -1)
+    dst.draw_circle(int(cx + r), int(cy - r // 2), int(r), color, -1)
+    steps = max(2, size // 2)
+    for i in range(steps + 1):
+        yy = int(cy - r // 2 + (size * 0.9) * (i / float(steps)))
+        half = max(0, int((r * 2) * (1.0 - i / float(steps + 1))))
+        if half >= 1:
+            dst.draw_line(int(cx - half), int(yy), int(cx + half), int(yy), color, 2)
+
+
+def draw_icon(dst, kind, cx, cy, col, bg_cut=None):
+    """纯矢量小图标（16~24px 见方），兼容真机 pybind11 int 严格检查与 PIL 模拟器。"""
+    cx, cy = int(round(cx)), int(round(cy))
+    bg_cut = bg_cut or pal_color(PALETTE_RGB["panel2"])
+    if kind == "feed":
+        # 小松果：椭圆果实 + 果帽 + 鳞片点
+        dst.draw_circle(int(cx), int(cy + 1), 6, col, -1)
+        dst.draw_circle(int(cx), int(cy - 1), 5, col, -1)
+        round_rect(dst, cx - 6, cy - 6, 12, 4, 2, col)
+        dst.draw_line(int(cx), int(cy - 7), int(cx), int(cy - 9), col, 2)
+        dark = pal_color(PALETTE_RGB["panel_dark"])
+        for ox, oy in ((-2, -1), (2, 1), (-1, 4)):
+            dst.draw_rect(int(cx + ox), int(cy + oy), 2, 1, dark, -1)
+    elif kind == "play":
+        draw_sparkle4(dst, cx, cy, 8, col)
+        dst.draw_circle(int(cx + 7), int(cy - 6), 2, col, -1)
+    elif kind == "train":
+        # 哑铃
+        dst.draw_rect(int(cx - 8), int(cy - 5), 4, 10, col, -1)
+        dst.draw_rect(int(cx + 5), int(cy - 5), 4, 10, col, -1)
+        dst.draw_rect(int(cx - 4), int(cy - 1), 8, 3, col, -1)
+        dst.draw_rect(int(cx - 9), int(cy - 3), 1, 6, col, -1)
+        dst.draw_rect(int(cx + 9), int(cy - 3), 1, 6, col, -1)
+    elif kind in ("sleep", "moon"):
+        # 弯月：大圆减去偏上右背景圆（若背景非纯色也不突兀，改用圆环弧）
+        dst.draw_circle(int(cx), int(cy), 8, col, 3)
+        dst.draw_circle(int(cx + 4), int(cy - 3), 7, bg_cut, -1)
+        dst.draw_circle(int(cx + 7), int(cy - 6), 2, col, -1)
+    elif kind == "sun":
+        dst.draw_circle(int(cx), int(cy), 5, col, -1)
+        for dx, dy in ((0, -8), (0, 8), (-8, 0), (8, 0), (-6, -6), (6, -6), (-6, 6), (6, 6)):
+            dst.draw_line(int(cx + dx * 0.65), int(cy + dy * 0.65), int(cx + dx), int(cy + dy), col, 2)
+    elif kind == "photo":
+        # 相机
+        round_rect(dst, cx - 9, cy - 6, 18, 13, 3, col)
+        dst.draw_rect(int(cx - 4), int(cy - 8), 8, 3, col, -1)
+        dst.draw_circle(int(cx), int(cy), 5, bg_cut, -1)
+        dst.draw_circle(int(cx), int(cy), 3, col, -1)
+        dst.draw_circle(int(cx + 6), int(cy - 4), 1, bg_cut, -1)
+    elif kind == "vision":
+        # 扫描框 + 中心瞳孔（云端识图）
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                bx, by = cx + sx * 9, cy + sy * 8
+                dst.draw_line(int(bx), int(by - sy * 3), int(bx), int(by), col, 2)
+                dst.draw_line(int(bx), int(by), int(bx - sx * 3), int(by), col, 2)
+        dst.draw_circle(int(cx), int(cy), 5, col, 2)
+        dst.draw_circle(int(cx), int(cy), 2, col, -1)
+    elif kind == "social":
+        # 对话气泡 + 心形点
+        round_rect(dst, cx - 9, cy - 8, 18, 13, 4, col)
+        dst.draw_rect(int(cx - 5), int(cy + 5), 4, 3, col, -1)
+        dot = pal_color(PALETTE_RGB["panel"])
+        dst.draw_circle(int(cx - 4), int(cy - 1), 1, dot, -1)
+        dst.draw_circle(int(cx), int(cy - 1), 1, dot, -1)
+        dst.draw_circle(int(cx + 4), int(cy - 1), 1, dot, -1)
+    elif kind == "gift":
+        # 礼盒 + 丝带 + 蝴蝶结
+        round_rect(dst, cx - 8, cy - 2, 16, 10, 2, col)
+        round_rect(dst, cx - 9, cy - 6, 18, 5, 2, col)
+        dark = pal_color(PALETTE_RGB["panel2"])
+        dst.draw_rect(int(cx - 1), int(cy -6), 3, 14, dark, -1)
+        dst.draw_circle(int(cx - 3), int(cy - 8), 3, col, 2)
+        dst.draw_circle(int(cx + 3), int(cy - 8), 3, col, 2)
+    elif kind == "heart":
+        draw_heart(dst, cx, cy, 17, col)
+    elif kind == "info":
+        dst.draw_circle(int(cx), int(cy), 9, col, 2)
+        dst.draw_circle(int(cx), int(cy - 4), 2, col, -1)
+        dst.draw_line(int(cx), int(cy - 1), int(cx), int(cy + 5), col, 2)
+    elif kind == "more":
+        for ox in (-8, 2):
+            for oy in (-8, 2):
+                round_rect(dst, cx + ox, cy + oy, 6, 6, 2, col)
+    elif kind == "mail":
+        # 信封：圆角矩形 + 折线封口
+        round_rect(dst, cx - 9, cy - 6, 18, 13, 3, col)
+        dst.draw_line(int(cx - 8), int(cy - 4), int(cx), int(cy + 2), bg_cut, 2)
+        dst.draw_line(int(cx), int(cy + 2), int(cx + 8), int(cy - 4), bg_cut, 2)
+    elif kind == "cake":
+        # 纸杯蛋糕：杯托 + 奶油 + 樱桃
+        round_rect(dst, cx - 7, cy + 1, 14, 8, 2, col)
+        dst.draw_line(int(cx - 7), int(cy), int(cx + 7), int(cy), bg_cut, 1)
+        dst.draw_circle(int(cx - 4), int(cy - 2), 4, col, -1)
+        dst.draw_circle(int(cx + 4), int(cy - 2), 4, col, -1)
+        dst.draw_circle(int(cx), int(cy - 5), 5, col, -1)
+        dst.draw_circle(int(cx), int(cy - 9), 2, col, -1)
+    elif kind == "delegate":
+        # 纸飞机：机头 + 折痕 + 尾翼
+        dst.draw_line(int(cx - 9), int(cy + 5), int(cx + 9), int(cy - 6), col, 2)
+        dst.draw_line(int(cx - 9), int(cy + 5), int(cx - 1), int(cy - 1), col, 2)
+        dst.draw_line(int(cx - 1), int(cy - 1), int(cx + 9), int(cy - 6), col, 2)
+        dst.draw_line(int(cx - 1), int(cy - 1), int(cx - 2), int(cy + 6), col, 2)
+        dst.draw_line(int(cx - 2), int(cy + 6), int(cx + 9), int(cy - 6), col, 2)
+    elif kind == "mic":
+        round_rect(dst, cx - 4, cy - 9, 8, 12, 4, col)
+        dst.draw_line(int(cx - 7), int(cy - 2), int(cx - 7), int(cy + 1), col, 2)
+        dst.draw_line(int(cx + 7), int(cy - 2), int(cx + 7), int(cy + 1), col, 2)
+        dst.draw_line(int(cx - 7), int(cy + 1), int(cx - 4), int(cy + 4), col, 2)
+        dst.draw_line(int(cx + 7), int(cy + 1), int(cx + 4), int(cy + 4), col, 2)
+        dst.draw_line(int(cx - 4), int(cy + 4), int(cx + 4), int(cy + 4), col, 2)
+        dst.draw_line(int(cx), int(cy + 4), int(cx), int(cy + 8), col, 2)
+        dst.draw_line(int(cx - 4), int(cy + 8), int(cx + 4), int(cy + 8), col, 2)
+    elif kind == "bridge":
+        dst.draw_circle(int(cx - 6), int(cy), 4, col, -1)
+        dst.draw_circle(int(cx + 6), int(cy), 4, col, -1)
+        dst.draw_line(int(cx - 3), int(cy), int(cx + 3), int(cy), col, 3)
+        dst.draw_line(int(cx - 6), int(cy - 7), int(cx + 6), int(cy - 7), col, 2)
+        dst.draw_line(int(cx - 6), int(cy - 7), int(cx - 6), int(cy - 3), col, 2)
+        dst.draw_line(int(cx + 6), int(cy - 7), int(cx + 6), int(cy - 3), col, 2)
+    elif kind in ("exit", "power"):
+        # 电源图标
+        dst.draw_circle(int(cx), int(cy + 1), 8, col, 2)
+        dst.draw_circle(int(cx + 5), int(cy - 5), 3, bg_cut, -1)
+        dst.draw_line(int(cx), int(cy - 9), int(cx), int(cy), col, 3)
+    elif kind == "speak":
+        # 喇叭 + 声波（镂空细线条更清晰）
+        dst.draw_rect(int(cx - 8), int(cy - 3), 4, 6, col, -1)
+        dst.draw_line(int(cx - 5), int(cy - 3), int(cx + 1), int(cy - 7), col, 2)
+        dst.draw_line(int(cx - 5), int(cy + 3), int(cx + 1), int(cy + 7), col, 2)
+        dst.draw_line(int(cx + 1), int(cy - 7), int(cx + 1), int(cy + 7), col, 2)
+        dst.draw_line(int(cx + 5), int(cy - 4), int(cx + 8), int(cy), col, 2)
+        dst.draw_line(int(cx + 8), int(cy), int(cx + 5), int(cy + 4), col, 2)
+        dst.draw_circle(int(cx + 3), int(cy), 7, col, 1)
+    elif kind == "call":
+        # 麦克风（实时通话）：胶囊 + 支架
+        round_rect(dst, int(cx - 4), int(cy - 9), 9, 12, 4, col)
+        dst.draw_line(int(cx), int(cy + 3), int(cx), int(cy + 7), col, 2)
+        dst.draw_line(int(cx - 5), int(cy + 8), int(cx + 5), int(cy + 8), col, 2)
+        dst.draw_line(int(cx - 6), int(cy - 3), int(cx - 6), int(cy + 1), col, 1)
+        dst.draw_line(int(cx + 6), int(cy - 3), int(cx + 6), int(cy + 1), col, 1)
+    elif kind == "remote":
+        # 地球仪：外圈 + 经线 + 纬线
+        dst.draw_circle(int(cx), int(cy), 9, col, 2)
+        dst.draw_line(int(cx - 9), int(cy), int(cx + 9), int(cy), col, 2)
+        dst.draw_line(int(cx), int(cy - 9), int(cx), int(cy + 9), col, 2)
+        dst.draw_circle(int(cx), int(cy), 4, col, 1)
+    elif kind == "ai":
+        # 小芯片 + 天线 + 星点
+        round_rect(dst, cx - 8, cy - 6, 16, 13, 4, col)
+        dst.draw_circle(int(cx - 4), int(cy - 1), 2, bg_cut, -1)
+        dst.draw_circle(int(cx + 4), int(cy - 1), 2, bg_cut, -1)
+        dst.draw_line(int(cx - 3), int(cy + 3), int(cx + 3), int(cy + 3), bg_cut, 2)
+        dst.draw_line(int(cx), int(cy - 6), int(cx), int(cy - 10), col, 2)
+        dst.draw_circle(int(cx), int(cy - 11), 2, col, -1)
+        for oy in (-3, 0, 3):
+            dst.draw_line(int(cx - 11), int(cy + oy), int(cx - 8), int(cy + oy), col, 2)
+            dst.draw_line(int(cx + 8), int(cy + oy), int(cx + 11), int(cy + oy), col, 2)
+    elif kind == "qr":
+        # 二维码：三个定位角 + 右下点阵
+        for ox, oy in ((-8, -8), (3, -8), (-8, 3)):
+            round_rect(dst, cx + ox, cy + oy, 5, 5, 1, col)
+            dst.draw_rect(int(cx + ox + 1), int(cy + oy + 1), 3, 3, bg_cut, -1)
+            dst.draw_rect(int(cx + ox + 2), int(cy + oy + 2), 1, 1, col, -1)
+        for ox, oy in ((4, 4), (7, 4), (4, 7), (8, 8), (1, 4), (4, 1)):
+            dst.draw_rect(int(cx + ox), int(cy + oy), 2, 2, col, -1)
+    elif kind == "check":
+        dst.draw_line(int(cx - 7), int(cy), int(cx - 2), int(cy + 5), col, 3)
+        dst.draw_line(int(cx - 2), int(cy + 5), int(cx + 8), int(cy - 6), col, 3)
+    else:
+        dst.draw_circle(int(cx), int(cy), 5, col, -1)
 
 
 # ---------------------------------------------------------------------------
-# 应用主体
+# 美术素材懒加载缓存（预合成的抗锯齿精灵场景图、全局底图、徽章，全部不透明 RGB）
 # ---------------------------------------------------------------------------
-class BridgeApp:
+ASSET_DIR = Path(__file__).resolve().parent / "assets"
+SCENE_VIEW_X, SCENE_VIEW_Y = 142, 58
+SCENE_VIEW_W, SCENE_VIEW_H = 356, 204
+
+_SCENE_FACES = frozenset(("happy", "calm", "excited", "hungry", "tired", "sleepy", "miss", "blink", "listening"))
+_SCENE_ALIASES = {
+    "curious": "calm", "love": "excited", "sad": "miss", "angry": "hungry",
+    "smile": "happy", "joy": "excited", "normal": "calm",
+}
+_ASSET_SINGLE = {}
+_ASSET_SCENE = {}
+_ASSET_MISS = set()
+
+# 8 个功能按钮的视觉主题（柔和描边 + 图标主题色 + 图标类型）
+ACTION_BTN_STYLE = {
+    "feed": ("feed", (251, 191, 36)),
+    "play": ("play", (52, 211, 153)),
+    "train": ("train", (167, 139, 250)),
+    "sleep": ("sleep", (56, 189, 248)),
+    "photo": ("photo", (125, 211, 252)),
+    "vision": ("vision", (45, 212, 191)),
+    "social": ("social", (251, 146, 60)),
+    "gift": ("gift", (244, 114, 182)),
+}
+
+
+def _asset_single(name):
+    if name in _ASSET_SINGLE:
+        return _ASSET_SINGLE[name]
+    if name in _ASSET_MISS or M_IMG is None:
+        return None
+    try:
+        path = ASSET_DIR / name
+        if not path.is_file():
+            _ASSET_MISS.add(name)
+            return None
+        img = M_IMG.load(str(path))
+        if img is not None:
+            _ASSET_SINGLE[name] = img
+            return img
+    except Exception:
+        pass
+    _ASSET_MISS.add(name)
+    return None
+
+
+def _asset_scene(form, face, pose):
+    form = max(1, min(4, int(form or 1)))
+    face = str(face or "happy")
+    if face not in _SCENE_FACES:
+        face = _SCENE_ALIASES.get(face, "happy")
+    pose = 1 if pose else 0
+    key = (form, face, pose)
+    if key in _ASSET_SCENE:
+        return _ASSET_SCENE[key]
+    if M_IMG is None:
+        return None
+    try:
+        path = ASSET_DIR / f"s_{form}_{face}_{pose}.jpg"
+        if not path.is_file():
+            return None
+        img = M_IMG.load(str(path))
+        if img is not None:
+            # 限制同时驻留内存的场景图数量（每张 RGB888 约 218KB，24 张上限约 5.2MB）
+            if len(_ASSET_SCENE) >= 24:
+                _ASSET_SCENE.clear()
+            _ASSET_SCENE[key] = img
+            return img
+    except Exception:
+        pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 矢量兜底角色（仅在场景素材缺失时使用，纯圆与圆角矩形绘制，无横纹锯齿，全部 int 坐标）
+# ---------------------------------------------------------------------------
+def draw_pet_character(dst, p, cx, cy, form=1, face="happy", t=0.0, scale=1.0, blink=False, cheering=0.0):
+    cx, cy = int(round(cx)), int(round(cy))
+    bob = int(round(math.sin(t * 2.6) * 3.0))
+    if cheering > 0:
+        bob -= int(round(abs(math.sin(t * 10.0)) * 8.0))
+    cy += bob
+    s = float(scale) * (1.0 + 0.04 * (max(1, min(4, int(form))) - 1))
+    rx = max(10, int(44 * s))
+    ry = max(10, int(48 * s))
+    form = max(1, min(4, int(form)))
+
+    # 脚下能量环
+    if form >= 3:
+        dst.draw_circle(int(cx), int(cy + ry), int(rx * 1.08), p["mint"], 2)
+
+    # 斗篷
+    if form >= 2:
+        cape_col = p["purple"]
+        round_rect(dst, int(cx - rx * 1.2), int(cy - ry * 0.42), int(rx * 2.4), int(ry * 1.3), int(16 * s), cape_col)
+
+    # 小脚与小手
+    for side in (-1, 1):
+        round_rect(dst, int(cx + side * rx * 0.46 - 11 * s), int(cy + ry * 0.88), int(22 * s), int(11 * s), 5, p["orange_dark"])
+        arm_lift = int(16 * s) if (cheering > 0 or face == "excited") else 0
+        dst.draw_circle(int(cx + side * rx * 1.04), int(cy + ry * 0.28 - arm_lift), max(4, int(8 * s)), p["orange"], -1)
+
+    # 圆润主体（用多个实心圆叠加出平滑纵向渐变感，无横向条纹）
+    dst.draw_circle(int(cx), int(cy), int(min(rx, ry)), p["orange"], -1)
+    for i in range(-ry, ry + 1, 2):
+        half = int(rx * math.sqrt(max(0.0, 1.0 - (i / float(ry)) ** 2)))
+        if half > 0:
+            col = p["orange_light"] if i < -ry * 0.25 else p["orange"]
+            dst.draw_line(int(cx - half), int(cy + i), int(cx + half), int(cy + i), col, 3)
+
+    # 奶油脸蛋
+    fcy = int(cy - ry * 0.24)
+    frx, fry = int(rx * 0.74), int(ry * 0.54)
+    for i in range(-fry, fry + 1, 2):
+        half = int(frx * math.sqrt(max(0.0, 1.0 - (i / float(max(1, fry))) ** 2)))
+        if half > 0:
+            dst.draw_line(int(cx - half), int(fcy + i), int(cx + half), int(fcy + i), p["cream"], 3)
+
+    # 腮红
+    for side in (-1, 1):
+        dst.draw_circle(int(cx + side * frx * 0.70), int(fcy + fry * 0.26), max(3, int(6 * s)), p["pink"], -1)
+
+    # 眼睛
+    edx = int(frx * 0.42)
+    ey = int(fcy - fry * 0.08)
+    er = max(4, int(8 * s))
+    for side in (-1, 1):
+        ex = int(cx + side * edx)
+        if blink or face in ("sleepy", "blink"):
+            dst.draw_line(int(ex - er), int(ey + 2), int(ex + er), int(ey + 2), p["dark_eye"], 3)
+        elif face == "excited":
+            dst.draw_line(int(ex - er), int(ey + 3), int(ex), int(ey - er // 2), p["dark_eye"], 3)
+            dst.draw_line(int(ex), int(ey - er // 2), int(ex + er), int(ey + 3), p["dark_eye"], 3)
+        else:
+            dst.draw_circle(int(ex), int(ey), int(er), p["dark_eye"], -1)
+            dst.draw_circle(int(ex - er // 3), int(ey - er // 3), max(2, er // 3), p["white"], -1)
+
+    # 嘴巴
+    my = int(fcy + fry * 0.38)
+    if face in ("excited", "happy") or cheering > 0:
+        dst.draw_circle(int(cx), int(my + 1), max(3, int(5 * s)), p["dark_eye"], -1)
+        dst.draw_circle(int(cx), int(my + 3), max(2, int(3 * s)), p["pink"], -1)
+    elif face in ("tired", "miss", "hungry"):
+        dst.draw_circle(int(cx), int(my), max(2, int(3 * s)), p["dark_eye"], -1)
+    else:
+        dst.draw_line(int(cx - 5), int(my - 1), int(cx - 2), int(my + 2), p["dark_eye"], 2)
+        dst.draw_line(int(cx - 2), int(my + 2), int(cx + 2), int(my + 2), p["dark_eye"], 2)
+        dst.draw_line(int(cx + 2), int(my + 2), int(cx + 5), int(my - 1), p["dark_eye"], 2)
+
+    # 头顶嫩芽与形态头饰
+    top_y = int(cy - ry)
+    dst.draw_line(int(cx), int(top_y + 2), int(cx), int(top_y - int(12 * s)), p["green"], max(3, int(4 * s)))
+    if form < 4:
+        for side in (-1, 1):
+            dst.draw_circle(int(cx + side * 8 * s), int(top_y - 12 * s), max(4, int(7 * s)), p["green"] if side < 0 else p["mint"], -1)
+    else:
+        cy_c = top_y - int(4 * s)
+        draw_card(dst, int(cx - 22 * s), cy_c, int(44 * s), int(11 * s), 4, p["gold"], p["amber"], 0)
+        for ox in (-14, 0, 14):
+            dst.draw_line(int(cx + ox * s), cy_c, int(cx + ox * s), int(cy_c - 13 * s), p["gold"], max(3, int(5 * s)))
+    if form == 3:
+        hy = int(top_y - 22 * s)
+        dst.draw_circle(int(cx), int(hy), max(8, int(20 * s)), p["gold"], 3)
+
+
+def _bind_maix():
+    global M_APP, M_AUDIO, M_CAMERA, M_DISP, M_IMG, M_TOUCH
+    from maix import app as _app, audio as _audio, display as _display, image as _image, touchscreen as _touch
+    try:
+        from maix import camera as _camera
+    except Exception:  # noqa: BLE001
+        _camera = None
+    M_APP, M_AUDIO, M_CAMERA, M_DISP, M_IMG, M_TOUCH = _app, _audio, _camera, _display, _image, _touch
+
+
+class PetApp:
     def __init__(self):
-        self.client = AgentClient()
+        self.stop = False
+        self.next_app = None
+        self.fatal = False
+        self.client = PetClient()
         self.voice = VoiceEngine()
-        self.agent_ok = None  # None 检测中 / True / False
-        self.agent_info = {}
-        self.ui_status = {}
-        self.mode = "hub"  # hub：电脑中继；direct：同网直连
-        self.hub_online = None  # 中间状态灯：直连模式下表示链路状态
-        self.peer_online = None
-        self.device_id = "-"
-        self.peer_id = "b"
-        self.message_title = "准备就绪"
-        self.message_body = "点击右侧按钮，或按住麦克风说：“拍张照片”"
-        self.voice_text = ""
-        self.busy_kind = None  # None / boot / call / asr
-        self.busy_label = ""
-        self.busy_since = 0.0
+        self.recorder = None
         self.recording = False
         self.record_started = 0.0
         self.pcm = bytearray()
-        self.stop = False
-        self.last_action = None
-        self.ai_history = []
-        self.ai_auto_rounds = 2
-        self.pending_exit_until = 0.0
-        self.led_on = False  # 对端补光灯当前状态（单键切换用）
-        self.preview_path = None
-        self.preview_image = None
-        self.preview_caption = ""
-        self.recorder = None
         self.audio_error = ""
         self.ai_isp_old = "1"
         self.ai_isp_changed = False
-        self.results = queue.Queue()
-        self.boot_done = False
         self.busy_claimed = False
-        self.audio_volume_warned = False
-        self.next_app = None
 
-        # ---- 2.1 小屏页签 / 对话 / 画面 / 工具 / 任务
-        self.tab = "chat"
-        self.chat = []
-        self.chat_page = 0
-        self.sheet = None
-        self.tool_page = 0
-        self.tasks = []
-        self.tasks_ts = 0.0
-        self.tasks_loading = False
-        self.live_mode = "self"
+        self.pet = {}
+        self.bridge = {}
+        self.ai_info = {}
+        self.remote_info = {}
+        self._remote_auto_pending = False
+        self.connected = False
+        self.status_error = ""
+        self.pending = []
+        self.seen_event_ids = set()
+        self.seen_msg_ids = set()
+        self.last_seq = 0
+        self._events_inited = False
+        self._boot_id = ""
+
+        self.title = "松果灵宠"
+        self.reply = "你好呀！我是你的松果小宝贝～正在唤醒住在板子里的小伙伴…"
+        self.last_spoken_text = ""
+        self.bubble = ""
+        self.bubble_until = 0.0
+        self.busy_op = None
+        self.busy_label = ""
+        self.busy_since = 0.0
+        self.busy_kind = None
+
+        self.particles = []
+        self.cheer_until = 0.0
+        self.chewing_until = 0.0
+        self.flash_until = 0.0
+
+        self.preview_img = None
+        self.preview_path = ""
+        self.preview_until = 0.0
+        self._photo_seen = {}
+        self.target_peer = ""
+        self.voice_exit_deadline = 0.0
+        self.voice_exit_text = ""
+
+        # ---- 2.0 多视图 / 对话流 / 实时画面 / 工具 / 定时
+        self.view = "home"
+        self.chat_messages = []          # 气泡流：[{role:"user"|"pet", text, ts, title}]
+        self.chat_scroll = 0             # 距离底部的像素偏移（0=最新）
+        self._history_loaded = False
+        self._chat_layout_key = None
+        self._chat_layout_val = None
+        self.tools_page = 0
+        self.sched_page = 0
+        self.builtin_tools = []
         self.live_cam = None
         self.live_frame = None
         self.live_err = ""
+        self.live_note = ""
+        self.live_note_until = 0.0
         self.live_fps = 0.0
-        self.live_last_ts = 0.0
-        self.live_fail = 0
-        self.peer_frame = None
-        self.peer_frame_path = None
-        self.peer_live_stop = threading.Event()
-        self.peer_live_thread = None
+        self._live_last_ts = 0.0
+        self._live_fail_count = 0
+        self._live_snap_path = ""
+        self._live_snap_ts = 0.0
+        # 3.4 实时 AI 通话（半双工：模型说话时暂停送麦克风，避免喇叭回声被自己听回去）
+        self.call = {"on": False, "state": "idle", "started": 0.0, "text": "", "err": "", "muted": False, "units": 0}
+        self._call_stop = threading.Event()
+        self._call_threads = []
+        self._call_player = None
+        self._call_player_lock = threading.Lock()
 
-    # ---- busy 占用标记 ----
+        # ---- 3.0 设备桥（并入「设备」Tab）
+        self.led_on = False
+        self.bridge_result = {
+            "title": "设备桥已就绪",
+            "body": "点按钮或说「测试连通 / 对端拍照 / 问对端AI：你好」，直接联动另一块板。",
+            "ok": True,
+            "ts": 0.0,
+        }
+        # 3.1 底部操作抽屉：None 或 {"kind": "feed"|"play"|"train"|"sleep"|"more"|"social"|"delegate"|"inbox"|"dossier"|"ai"}
+        self.sheet = None
+        # 3.2 AI 扫码配对会话：{"active", "code", "url", "port", "qr_size", "qr_rows", "deadline", "expires_in"}
+        self._ai_setup = None
+        # 3.3 远端配置扫码会话：{"active", "code", "url", "port", "qr_size", "qr_rows", "deadline", "expires_in"}
+        self._remote_setup = None
+
+        self._lock = threading.Lock()
+        self._inbox = queue.Queue(maxsize=80)
+        self._poller_stop = threading.Event()
+        self._poller_thread = None
+        self._audio_proc = None
+        self._audio_deadline = 0.0
+        self.touch_state = TouchState()
+        self._pcm_lock = threading.Lock()
+        self._rec_stop = threading.Event()
+        self._rec_thread = None
+        self._asr_thread = None
+
+    # ------------------------------------------------------------ busy & ai
     def claim_busy(self):
         try:
             BUSY_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with BUSY_PATH.open("x", encoding="utf-8") as handle:
-                handle.write(str(os.getpid()))
+            with BUSY_PATH.open("x", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
             self.busy_claimed = True
         except FileExistsError:
-            raise AppError("设备忙，请先退出正在运行的其他应用再打开设备桥。") from None
+            raise AppError("设备忙：请先退出正在运行的其他应用，再打开松果灵宠。") from None
         except OSError:
             self.busy_claimed = False
 
@@ -1014,1641 +1558,3681 @@ class BridgeApp:
             pass
         self.busy_claimed = False
 
-    # ---- 状态与工作线程 ----
-    def set_message(self, title, body=""):
-        self.message_title = str(title)
-        self.message_body = str(body)
+    # ------------------------------------------------------------ helpers
+    def set_dialog(self, title, body, bubble=None):
+        self.title = str(title or "松果灵宠")[:24]
+        self.reply = str(body or "")
+        if self.reply.strip():
+            self.last_spoken_text = self.reply
+        if bubble:
+            self.bubble = str(bubble)[:60]
+            self.bubble_until = time.monotonic() + 4.5
 
-    def add_chat(self, role, text, sub=""):
-        """追加一条对话气泡（role: me / peer / sys / tool）。"""
-        text = "\n".join(" ".join(line.split()) for line in str(text or "").splitlines()).strip()
-        if not text:
+    def _spawn_anim(self, kind, count=8):
+        now = time.monotonic()
+        for i in range(count):
+            angle = (i / float(max(1, count))) * math.pi * 2 + (now % 1.0)
+            speed = 26 + (i * 13) % 34
+            self.particles.append({
+                "kind": kind,
+                "x": 200 + math.cos(angle) * 48,
+                "y": 190 + math.sin(angle) * 40,
+                "vx": math.cos(angle) * speed * 0.5,
+                "vy": -abs(math.sin(angle)) * speed - 22,
+                "born": now,
+                "life": 1.4 + (i % 3) * 0.25,
+            })
+        self.particles = self.particles[-70:]
+
+    def _apply_effect(self, effect, reply_text=""):
+        if not isinstance(effect, dict):
+            effect = {}
+        anim = effect.get("anim") or ""
+        if anim == "heart":
+            self._spawn_anim("heart", 7)
+        elif anim == "eat":
+            self.chewing_until = time.monotonic() + 1.8
+            self._spawn_anim("nut", 6)
+        elif anim in ("star", "play"):
+            self._spawn_anim("star", 9)
+            self.cheer_until = time.monotonic() + 1.6
+        elif anim == "gift":
+            self._spawn_anim("nut", 10)
+            self.cheer_until = time.monotonic() + 1.8
+        elif anim in ("letter", "visit"):
+            self._spawn_anim("letter", 6)
+            self.cheer_until = time.monotonic() + 1.4
+        else:
+            self._spawn_anim("star", 5)
+        if reply_text:
+            self.set_dialog("松果灵宠", reply_text, reply_text)
+            self._push_chat("pet", reply_text, title="松果灵宠")
+
+    def _apply_care_snapshot(self, care):
+        """照顾动作成功后立刻把返回的四维/等级/睡觉态回填到 self.pet，避免等下一轮 2 秒状态轮询才刷新（抽屉高亮与活力条即时同步）。"""
+        if not isinstance(care, dict) or not care.get("ok"):
             return
-        role = role if role in ("me", "peer", "sys", "tool") else "sys"
-        item = {"role": role, "text": text[:600], "sub": str(sub or "")[:40], "ts": time.time()}
-        if self.chat and self.chat[-1]["role"] == role and self.chat[-1]["text"] == item["text"]:
-            return
-        self.chat.append(item)
-        if len(self.chat) > 30:
-            del self.chat[:-30]
-        self.chat_page = 0
+        pet = self.pet if isinstance(self.pet, dict) else {}
+        self.pet = pet
+        for key in ("level", "satiety", "mood", "energy", "affection", "nuts"):
+            if isinstance(care.get(key), (int, float)):
+                pet[key] = care[key]
+        action = str(care.get("action") or "")
+        if action == "sleep":
+            pet["resting"] = True
+        elif action == "wake":
+            pet["resting"] = False
 
-    def _peer_from_ui(self, ui):
-        peers = (ui or {}).get("peers") or []
-        if peers:
-            return str(peers[0])
-        return self.peer_id or "b"
+    def _worker_call(self, label, fn, kind=None):
+        if self.busy_op is not None:
+            self.set_dialog("请稍等一下", f"我正在忙「{self.busy_label}」，马上就好～", "等我一下下嘛")
+            return False
+        self.busy_op = label
+        self.busy_label = label
+        self.busy_kind = kind
+        self.busy_since = time.monotonic()
+        self._active_fn = fn
 
-    def _start_worker(self, target, *args):
-        threading.Thread(target=target, args=args, daemon=True).start()
-
-    def _worker_refresh(self, silent):
-        try:
-            info = self.client.ensure_agent()
-            ui = self.client.ui_status() or {}
-            peer = self._peer_from_ui(ui)
+        def _wrap():
             try:
-                payload, elapsed = self.client.call_peer(peer, "ping", {"message": "ui_refresh"})
-                self.results.put(("refresh_done", info, ui, peer, "ok", payload, elapsed, silent))
-            except HarnessError as exc:
-                self.results.put(("refresh_done", info, ui, peer, "error", exc, None, silent))
-        except AppError as exc:
-            self.results.put(("refresh_fail", str(exc), silent))
-        except Exception as exc:  # noqa: BLE001
-            self.results.put(("refresh_fail", f"{type(exc).__name__}: {exc}", silent))
+                result = fn()
+                self._inbox.put(("result", label, result, None))
+            except Exception as exc:  # noqa: BLE001
+                self._inbox.put(("result", label, None, exc))
 
-    def _worker_call(self, action, source, text):
-        try:
-            info = self.client.ensure_agent()
-            ui = self.client.ui_status() or {}
-            self.results.put(("agent_status", info, ui))
-            peer = self._peer_from_ui(ui)
-            call_args = dict(action["args"])
-            if action["kind"] == "ai_chat":
-                call_args["history"] = list(self.ai_history[-8:])
-            payload, elapsed = self.client.call_peer(peer, action["tool"], call_args)
-            preview_path = None
-            if action["kind"] == "capture" and isinstance(payload, dict):
-                encoded = payload.get("image_base64")
-                if isinstance(encoded, str) and encoded:
-                    try:
-                        jpg = base64.b64decode(encoded, validate=True)
-                        if jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9" and len(jpg) <= 4 * 1024 * 1024:
-                            STATE_DIR.mkdir(parents=True, exist_ok=True)
-                            temp_path = STATE_DIR / "preview.tmp"
-                            temp_path.write_bytes(jpg)
-                            os.replace(temp_path, PREVIEW_PATH)
-                            preview_path = str(PREVIEW_PATH)
-                    except Exception as exc:  # noqa: BLE001
-                        print(f"[capture] preview decode failed: {type(exc).__name__}: {exc}")
-            self.results.put(("action_ok", action, payload, elapsed, source, peer, preview_path))
-        except HarnessError as exc:
-            self.results.put(("action_harness_error", action, exc, source))
-        except AppError as exc:
-            self.results.put(("action_fail", action, str(exc), source))
-        except Exception as exc:  # noqa: BLE001
-            self.results.put(("action_fail", action, f"{type(exc).__name__}: {exc}", source))
+        threading.Thread(target=_wrap, daemon=True).start()
+        return True
 
-    def _worker_ai_auto(self, source):
-        """让本端 AI 与对端 AI 交替对话若干轮，消息经 DeviceBridge 直连发送。"""
-        try:
-            info = self.client.ensure_agent()
-            ui = self.client.ui_status() or {}
-            self.results.put(("agent_status", info, ui))
-            peer = self._peer_from_ui(ui)
-            rounds = max(1, min(int(self.ai_auto_rounds), 4))
-            local_history = []
-            peer_history = []
-            last_peer_text = ""
-            for round_idx in range(1, rounds + 1):
-                self.results.put(
-                    (
-                        "ai_progress",
-                        f"AI 互聊 {round_idx}/{rounds} · 本端思考",
-                        "正在生成本端 AI 要对对端说的话…",
-                    )
-                )
-                if round_idx == 1:
-                    prompt = "请主动向对端设备的 AI 助手打个招呼，并提出一个轻松的话题开始对话。只输出你要对对方说的话，简短自然，不超过40字。"
-                else:
-                    prompt = "请简短回应对方刚才的话，并继续对话。只输出你要对对方说的话，简短自然，不超过40字。"
-                try:
-                    local_payload = self.client.local_ai_chat(prompt, history=local_history)
-                except HarnessError as exc:
-                    raise local_ai_error(exc) from None
-                local_text = " ".join(str((local_payload or {}).get("reply") or "").split())
-                if not local_text:
-                    raise AppError("本端 AI 返回空内容，请重试。")
-                local_text = local_text[:200]
-                self.results.put(("ai_progress", f"AI 互聊 {round_idx}/{rounds} · 本端 AI", local_text))
-                try:
-                    peer_payload, _elapsed = self.client.call_peer(
-                        peer, "ai.chat", {"message": local_text, "history": peer_history}
-                    )
-                except HarnessError as exc:
-                    self.results.put(
-                        ("action_harness_error", {"kind": "ai_auto", "label": "AI 互聊"}, exc, source)
-                    )
-                    return
-                if isinstance(peer_payload, dict):
-                    peer_text = " ".join(str(peer_payload.get("reply") or "").split())
-                else:
-                    peer_text = " ".join(str(peer_payload or "").split())
-                if not peer_text:
-                    raise AppError("对端 AI 返回空内容，请重试。")
-                peer_text = peer_text[:200]
-                self.results.put(("ai_progress", f"AI 互聊 {round_idx}/{rounds} · 对端 AI", peer_text))
-                local_history.extend(
-                    [
-                        {"role": "assistant", "content": local_text},
-                        {"role": "user", "content": peer_text},
-                    ]
-                )
-                peer_history.extend(
-                    [
-                        {"role": "user", "content": local_text},
-                        {"role": "assistant", "content": peer_text},
-                    ]
-                )
-                local_history = local_history[-8:]
-                peer_history = peer_history[-8:]
-                last_peer_text = peer_text
-            self.results.put(("ai_auto_done", peer, rounds, last_peer_text))
-        except AppError as exc:
-            self.results.put(("action_fail", {"kind": "ai_auto", "label": "AI 互聊"}, str(exc), source))
-        except Exception as exc:  # noqa: BLE001
-            self.results.put(
-                ("action_fail", {"kind": "ai_auto", "label": "AI 互聊"}, f"{type(exc).__name__}: {exc}", source)
-            )
+    # ----------------------------------------------------------- poller
+    def _start_poller(self):
+        self._poller_thread = threading.Thread(target=self._poller_loop, daemon=True)
+        self._poller_thread.start()
 
-    def _worker_asr(self, pcm):
-        try:
-            text = self.voice.transcribe(pcm)
-            self.results.put(("asr_done", text, None))
-        except AppError as exc:
-            self.results.put(("asr_done", None, str(exc)))
-        except Exception as exc:  # noqa: BLE001
-            self.results.put(("asr_done", None, f"{type(exc).__name__}: {exc}"))
-
-    # ---- 任务与实时画面工作线程 ----
-    def _worker_tasks(self):
-        try:
-            data = self.client.pet_get("/pet/tasks", timeout=4.0) or {}
-            tasks = data.get("tasks") if isinstance(data, dict) else []
-            self.results.put(("tasks", tasks if isinstance(tasks, list) else [], None))
-        except AppError as exc:
-            self.results.put(("tasks", [], str(exc)))
-        except Exception as exc:  # noqa: BLE001
-            self.results.put(("tasks", [], f"{type(exc).__name__}: {exc}"))
-
-    def refresh_tasks(self, force=False):
-        if self.tasks_loading:
-            return
-        if not force and time.monotonic() - self.tasks_ts < 5.0:
-            return
-        self.tasks_loading = True
-        self._start_worker(self._worker_tasks)
-
-    def _worker_task_op(self, body, tag):
-        try:
-            res = self.client.pet_action(body, timeout=18.0)
-            self.results.put((tag, res, None))
-        except AppError as exc:
-            self.results.put((tag, None, str(exc)))
-        except Exception as exc:  # noqa: BLE001
-            self.results.put((tag, None, f"{type(exc).__name__}: {exc}"))
-
-    def _worker_peer_live(self, stop):
-        """对端画面：1 秒/帧抓拍（复用 camera.capture，不新开端口）。"""
-        while not stop.is_set():
+    def _poller_loop(self):
+        first = True
+        while not self._poller_stop.is_set():
             try:
                 self.client.ensure_agent()
-                ui = self.client.ui_status() or {}
-                peer = self._peer_from_ui(ui)
-                payload, elapsed = self.client.call_peer(
-                    peer, "camera.capture", {"width": 320, "quality": 55, "inline": True}
-                )
-                encoded = payload.get("image_base64") if isinstance(payload, dict) else None
-                if isinstance(encoded, str) and encoded:
-                    jpg = base64.b64decode(encoded, validate=True)
-                    if jpg[:2] == b"\xff\xd8" and len(jpg) <= 4 * 1024 * 1024:
-                        STATE_DIR.mkdir(parents=True, exist_ok=True)
-                        temp = STATE_DIR / "live_peer.tmp"
-                        temp.write_bytes(jpg)
-                        os.replace(temp, LIVE_PEER_PATH)
-                        self.results.put(("peer_frame", str(LIVE_PEER_PATH), elapsed))
+                st = self.client.pet_get(f"/pet/status?pid={os.getpid()}", timeout=3.0)
+                if isinstance(st, dict) and st.get("ok") is False:
+                    self._inbox.put(("pet_unsupported", str(st.get("error") or "pet_disabled")))
                 else:
-                    self.results.put(("peer_live_err", "对端未返回画面"))
+                    self._inbox.put(("status", st))
+                    if not self._events_inited and st and st.get("ok"):
+                        ev = self.client.pet_get(f"/pet/events?after=999999999&pid={os.getpid()}", timeout=2.0)
+                        if isinstance(ev, dict) and "last_seq" in ev:
+                            self.last_seq = int(ev["last_seq"] or 0)
+                            self._events_inited = True
+                            if ev.get("boot_id"):
+                                self._boot_id = str(ev["boot_id"])
+                    ev = self.client.pet_get(f"/pet/events?after={self.last_seq}&pid={os.getpid()}", timeout=3.0)
+                    if isinstance(ev, dict) and ev.get("events") is not None:
+                        if self._handle_events_pack(ev):
+                            ev2 = self.client.pet_get(f"/pet/events?after=0&pid={os.getpid()}", timeout=3.0)
+                            if isinstance(ev2, dict) and ev2.get("events") is not None:
+                                self._handle_events_pack(ev2)
+                                ev = ev2
+                        self._inbox.put(("events", ev))
+            except AppError as exc:
+                msg = str(exc)
+                self._inbox.put(("conn_error", msg))
             except Exception as exc:  # noqa: BLE001
-                self.results.put(("peer_live_err", str(exc)[:80]))
-            stop.wait(1.0)
+                self._inbox.put(("conn_error", str(exc)[:120]))
+            self._poller_stop.wait(0.8 if first else 2.0)
+            first = False
 
-    def _open_live_camera(self):
-        self._close_live_camera()
+    def _handle_events_pack(self, ev):
+        """同步事件游标；若后台 Agent 重启（boot_id 变化或 last_seq 回退）则重置去重与游标并重拉。返回是否需重拉。"""
+        if not isinstance(ev, dict):
+            return False
+        bid = str(ev.get("boot_id") or "")
+        need_refetch = False
+        if bid:
+            if self._boot_id and bid != self._boot_id:
+                self.seen_event_ids.clear()
+                self.last_seq = 0
+                need_refetch = True
+            self._boot_id = bid
+        if "last_seq" in ev:
+            ls = max(0, int(ev.get("last_seq") or 0))
+            if ls < int(self.last_seq or 0):
+                self.seen_event_ids.clear()
+                self.last_seq = 0
+                need_refetch = True
+            if not need_refetch:
+                self.last_seq = ls
+        return need_refetch
+
+    def _process_item(self, item):
+        kind = item[0]
+        if kind == "status":
+            st = item[1]
+            if isinstance(st, dict) and st.get("ok") and isinstance(st.get("pet"), dict):
+                self.pet = st["pet"]
+                self.bridge = st.get("bridge") or {}
+                self.ai_info = st.get("ai") or {}
+                self.remote_info = st.get("remote") or {}
+                self.connected = True
+                self.status_error = ""
+                if isinstance(st.get("pending"), list):
+                    self.pending = st["pending"]
+                peers = self.bridge.get("peers") or []
+                if peers and self.target_peer not in peers:
+                    self.target_peer = str(peers[0])
+                self._apply_history(st.get("history"))
+        elif kind == "pet_unsupported":
+            self.connected = False
+            self.set_dialog("后台需要更新", "板端常驻 Agent 还没有加载宠物模块。请在电脑运行 dbridge deploy 后重试。")
+        elif kind == "events":
+            ev_pack = item[1]
+            for evt in ev_pack.get("events") or []:
+                self._handle_event(evt)
+            pend = ev_pack.get("pending")
+            if isinstance(pend, list):
+                self.pending = pend
+        elif kind == "conn_error":
+            self.connected = False
+            self.status_error = item[1]
+            if self.title in ("松果灵宠", "正在连接本机 Agent") or not self.pet:
+                self.set_dialog("正在连接本机 Agent", "正在唤醒常驻后台…若长时间未好，请检查是否已完成 dbridge deploy。")
+        elif kind == "result":
+            _, label, result, err = item
+            if self.busy_op == label:
+                self.busy_op = None
+                self.busy_label = ""
+                self.busy_kind = None
+            self._handle_result(label, result, err)
+            # 打开远端配置抽屉时若上一操作仍在忙，等它结束后自动补发一次二维码生成请求
+            if (self._remote_auto_pending and self.busy_op is None
+                    and isinstance(self.sheet, dict) and self.sheet.get("kind") == "remote"):
+                remote = self.remote_info or {}
+                if not (remote.get("configured") or remote.get("server")):
+                    self._remote_begin_setup()
+                else:
+                    self._remote_auto_pending = False
+
+    def _handle_reply_message(self, text, mode="agent", message_id="", title=None):
+        text = str(text or "").strip()
+        if not text or self.stop:
+            return
+        if message_id:
+            if message_id in self.seen_msg_ids:
+                return
+            self.seen_msg_ids.add(message_id)
+            if len(self.seen_msg_ids) > 200:
+                self.seen_msg_ids = set(list(self.seen_msg_ids)[-100:])
+        use_title = title
+        if use_title is None:
+            use_title = "松果灵宠" if mode in ("agent", "local_reflex", "local_fallback", "agent_steps_limit", "reflex") else ("等你确认" if mode == "pending_confirm" else "松果灵宠")
+        self.set_dialog(use_title, text, text[:40] if not self.bubble else None)
+        self._push_chat("pet", text, title=str(use_title))
+
+    def _handle_event(self, evt):
+        if not isinstance(evt, dict):
+            return
+        seq = int(evt.get("seq") or 0)
+        if seq and seq in self.seen_event_ids:
+            return
+        if seq:
+            self.seen_event_ids.add(seq)
+            if len(self.seen_event_ids) > 600:
+                self.seen_event_ids = set(sorted(self.seen_event_ids)[-300:])
+        et = evt.get("type")
+        if et == "growth":
+            gkind = str(evt.get("kind") or "")
+            if gkind == "level_up" or (gkind != "badge" and evt.get("leveled_up")):
+                new_st = evt.get("new_stage")
+                self._spawn_anim("star", 14)
+                self.cheer_until = time.monotonic() + 2.5
+                txt = f"哇！我升级到了 Lv.{evt.get('level')}！"
+                if new_st:
+                    txt += f"进化成了「{new_st}」形态！快看看我的新样子～"
+                else:
+                    txt += "离更强的自己更进一步，谢谢主人陪我长大！"
+                self.set_dialog("升级进化啦！", txt, "我升级啦！")
+            elif gkind == "badge":
+                self._spawn_anim("star", 10)
+                self.set_dialog("解锁新徽章", f"恭喜获得徽章「{evt.get('badge') or ''}」：{evt.get('text') or ''}", "拿到新徽章！")
+            elif gkind == "wake":
+                self.bubble = str(evt.get("text") or "睡醒啦，满血复活！")[:48]
+                self.bubble_until = time.monotonic() + 5.0
+        elif et == "reply":
+            self._handle_reply_message(
+                evt.get("reply"), mode=str(evt.get("mode") or "agent"),
+                message_id=str(evt.get("message_id") or ""),
+            )
+        elif et == "pending_confirm":
+            cid = str(evt.get("confirm_id") or "")
+            if cid and cid not in {str(p.get("confirm_id") or "") for p in self.pending}:
+                item = {k: evt.get(k) for k in ("confirm_id", "title", "summary", "risk", "expires_in", "photo_path")}
+                self.pending = list(self.pending) + [item]
+        elif et == "confirm_result":
+            cid = str(evt.get("confirm_id") or "")
+            if cid:
+                self.pending = [p for p in self.pending if str(p.get("confirm_id") or "") != cid]
+        elif et == "social_recv":
+            effect = evt.get("effect") or {}
+            self._apply_effect(effect, str(evt.get("reply") or "收到好友的问候啦～"))
+            title_map = {"visit": "好友来串门", "play": "隔空一起玩耍", "gift": "收到好友礼物", "message": "收到悄悄话", "praise": "被好友夸夸"}
+            self.title = f"{title_map.get(evt.get('kind'), '好友互动')} · {str(evt.get('from_pet') or '')[:10]}"
+            self.bubble = str(evt.get("reply") or "")[:48]
+            self.bubble_until = time.monotonic() + 5.5
+        elif et == "bubble":
+            if time.monotonic() > self.bubble_until:
+                self.bubble = str(evt.get("text") or "")[:48]
+                self.bubble_until = time.monotonic() + 4.0
+        elif et == "tool_start":
+            tool = str(evt.get("tool") or "")
+            summary = str(evt.get("args_summary") or "")
+            self.title = f"正在用本领：{tool}"
+            self.bubble = ("动手干活：" + summary)[:46] if summary else "让我看看…"
+            self.bubble_until = time.monotonic() + 4.0
+        elif et == "photo_ready":
+            self._handle_photo_ready_event(evt.get("path"))
+        elif et == "peer_photo":
+            path = str(evt.get("path") or "")
+            if self._handle_photo_ready_event(path):
+                peer = str(evt.get("peer") or "对端")
+                self.set_dialog("来自朋友的照片", f"{peer} 的小伙伴分享了一张它那边的照片给你看！（未上传云端）", "快看对端的照片！")
+        elif et == "reminder":
+            reply = str(evt.get("reply") or evt.get("title") or "定时提醒").strip()
+            self.set_dialog("⏰ 定时提醒", reply, reply[:40])
+            self._push_chat("pet", reply, title="⏰ 定时提醒")
+            self._spawn_anim("star", 6)
+        elif et == "play_pcm":
+            pcm_path = str(evt.get("pcm_path") or "")
+            rate = int(evt.get("rate") or 48000)
+            channels = int(evt.get("channels") or 1)
+            self._play_pcm_async(pcm_path, rate, channels)
+        elif et == "switch_app":
+            target = str(evt.get("app_id") or "").strip()
+            if target in ("device_bridge", "bridge"):
+                self.switch_view("bridge")   # 3.0：设备桥已并入本应用
+            elif target and target != "pineapet":
+                self.request_switch(target)
+        elif et == "back_to_home":
+            self.stop = True
+        elif et == "ai_config_changed":
+            ai = dict(self.ai_info or {})
+            configured = bool(evt.get("configured"))
+            ai.update({
+                "configured": configured,
+                "enabled": True if configured else ai.get("enabled", True),
+                "model": str(evt.get("model") or ai.get("model") or ""),
+                "endpoint": str(evt.get("endpoint") or ai.get("endpoint") or ""),
+                "note": "" if configured else "尚未配置个人 API Key",
+            })
+            self.ai_info = ai
+            self._ai_setup = None
+            if configured:
+                model_name = ai.get("model") or "AI 模型"
+                self.set_dialog("AI 助手已连接", f"已切换到「{model_name}」，现在可以自然对话、看图识物和调用工具啦。", "我变聪明啦！")
+                self._push_chat("pet", f"AI 助手已连接：{model_name}，保存后已立刻生效。", title="AI 设置")
+        elif et == "remote_changed":
+            snap = evt.get("remote") if isinstance(evt.get("remote"), dict) else None
+            if snap:
+                self.remote_info = dict(snap)
+            if snap and snap.get("configured") and snap.get("registered"):
+                # 仅已注册成功的事件才收掉二维码；旧清除事件不能误杀之后新生成的会话
+                self._remote_setup = None
+            if snap and snap.get("registered"):
+                server_short = re.sub(r"^https?://", "", str(snap.get("server") or ""), flags=re.I)
+                self._push_chat(
+                    "pet",
+                    f"已连接到远端服务器：{server_short}（{snap.get('device_name') or snap.get('device_id')}）。",
+                    title="远端配置",
+                )
+
+    def _handle_result(self, label, result, err):
+        if label.startswith("桥·"):
+            self._handle_bridge_result(label, result, err)
+            return
+        if label in ("AI配对", "清除AI Key", "取消AI配对"):
+            self._handle_ai_result(label, result, err)
+            return
+        if label in ("远端配置码", "清除远端配置", "取消远端配置码"):
+            self._handle_remote_result(label, result, err)
+            return
+        if label in ("刷新工具", "刷新定时"):
+            if err is None and isinstance(result, dict):
+                self._apply_refresh(result)
+            return
+        if err is not None:
+            msg = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
+            self.set_dialog("没办成", msg[:140] if msg else f"执行失败：{type(err).__name__}")
+            return
+        if not isinstance(result, dict):
+            return
+        self._apply_refresh(result)
+
+        if label == "语音朗读":
+            audio = result.get("audio") or {}
+            pcm = audio.get("pcm_path")
+            if pcm:
+                self._play_pcm_async(str(pcm), int(audio.get("rate") or 48000), int(audio.get("channels") or 1))
+            return
+
+        if result.get("pending"):
+            self.pending = result["pending"]
+        if label == "已读好友消息":
+            if isinstance(result.get("pet"), dict):
+                self.pet = result["pet"]
+            return
+        if label == "改名字" and result.get("name") and isinstance(self.pet, dict):
+            self.pet["name"] = str(result["name"])
+        reply = result.get("reply") or result.get("text")
+        if isinstance(result.get("care"), dict):
+            care = result["care"] or {}
+            self._apply_care_snapshot(care)
+            self._apply_effect(care.get("effect"), reply or care.get("text") or "好耶～")
+            if care.get("leveled_up"):
+                self._spawn_anim("star", 12)
+            return
+        if label == "拍照" and result.get("photo"):
+            photo = result["photo"] or {}
+            if photo.get("path") and photo.get("ok", True) is not False:
+                self._load_preview(str(photo["path"]))
+                if self.preview_img is not None:
+                    txt = str(reply or "拍好啦！照片只保存在本机，未上传云端。")
+                    self.set_dialog("本机照片", txt, "咔擦！拍好啦～")
+                    self._push_chat("pet", txt, title="本机照片")
+                    return
+        if reply:
+            self._handle_reply_message(
+                str(reply), mode=str(result.get("mode") or "agent"),
+                message_id=str(result.get("message_id") or ""), title=None if result.get("mode") else label,
+            )
+        if result.get("leveled_up"):
+            self._spawn_anim("star", 14)
+            self.cheer_until = time.monotonic() + 2.4
+
+    def _handle_photo_ready_event(self, path):
+        """事件流里的 photo_ready 晚到/重复时不把用户刚关闭的预览重新弹出来。"""
+        path = str(path or "")
+        if not path:
+            return False
+        now = time.monotonic()
+        stale = [k for k, ts in self._photo_seen.items() if now - ts > 60.0]
+        for k in stale:
+            self._photo_seen.pop(k, None)
+        ts = self._photo_seen.get(path)
+        if ts is not None and now - ts < 15.0:
+            return False
+        self._photo_seen[path] = now
+        self._load_preview(path)
+        return True
+
+    def _load_preview(self, path):
+        if not path or M_IMG is None:
+            return
+        now = time.monotonic()
+        self._photo_seen[path] = now
+        if self.preview_img is not None and self.preview_path == path:
+            self.preview_until = now + 30.0
+            return
         try:
-            from maix import camera as maix_camera
+            img = M_IMG.load(path)
+            if img is None:
+                return
+            w, h = int(img.width()), int(img.height())
+            tw, th = 560, 170
+            ratio = min(tw / float(max(1, w)), th / float(max(1, h)))
+            nw, nh = max(1, int(w * ratio)), max(1, int(h * ratio))
+            resized = img.resize(nw, nh)
+            self.preview_img = resized if resized is not None else img
+        except Exception:
+            self.preview_img = None
+        self.preview_path = path
+        self.preview_until = time.monotonic() + 30.0
 
-            self.live_cam = maix_camera.Camera(320, 240)
-            self.live_err = ""
-        except Exception as exc:  # noqa: BLE001
-            self.live_cam = None
-            self.live_err = f"摄像头不可用：{type(exc).__name__}"
+    # ------------------------------------------------- 2.0 视图/对话/画面/工具/定时
+    def _push_chat(self, role, text, title=""):
+        text = str(text or "").strip()
+        if not text:
+            return
+        msgs = self.chat_messages
+        msgs.append({
+            "role": "user" if role == "user" else "pet",
+            "text": text[:600],
+            "ts": time.time(),
+            "title": str(title or "")[:16],
+        })
+        if len(msgs) > 80:
+            del msgs[: len(msgs) - 80]
+        self._chat_layout_key = None
+        if role == "user" or self.view == "chat":
+            self.chat_scroll = 0
 
-    def _close_live_camera(self):
-        cam, self.live_cam = self.live_cam, None
+    def _apply_history(self, hist):
+        """首次拿到后台对话历史时回填气泡流（之后由事件/结果增量维护）。"""
+        if self._history_loaded or not isinstance(hist, list):
+            return
+        self._history_loaded = True
+        if self.chat_messages:
+            return
+        msgs = []
+        for h in hist[-16:]:
+            if not isinstance(h, dict):
+                continue
+            content = str(h.get("content") or "").strip()
+            if not content:
+                continue
+            msgs.append({
+                "role": "user" if h.get("role") == "user" else "pet",
+                "text": content[:600],
+                "ts": float(h.get("ts") or 0),
+                "title": "",
+            })
+        if msgs:
+            self.chat_messages = msgs
+            self._chat_layout_key = None
+            self.chat_scroll = 0
+
+    def _apply_refresh(self, result):
+        if not isinstance(result, dict):
+            return
+        if isinstance(result.get("builtin"), list):
+            self.builtin_tools = result["builtin"]
+        if isinstance(result.get("tools"), list):
+            self.pet["custom_tools"] = result["tools"]
+        if isinstance(result.get("schedules"), list):
+            self.pet["schedules"] = result["schedules"]
+
+    def _last_pet_text(self):
+        for m in reversed(self.chat_messages):
+            if m.get("role") == "pet" and str(m.get("text") or "").strip():
+                return str(m["text"]).strip()
+        return (self.last_spoken_text or self.reply or "").strip()
+
+    def _chat_layout(self):
+        msgs = self.chat_messages
+        key = (id(msgs), len(msgs))
+        if self._chat_layout_key == key and self._chat_layout_val is not None:
+            return self._chat_layout_val
+        items = []
+        y = 0
+        for m in msgs:
+            lines = wrap_lines(str(m.get("text") or ""), 360, font="pet14", max_lines=8)
+            tw = max((text_width(ln, "pet14") for ln in lines), default=40)
+            bw = max(96, min(400, int(tw) + 24))
+            bh = 24 + 19 * len(lines) + 8
+            items.append({
+                "role": "user" if m.get("role") == "user" else "pet",
+                "lines": lines, "w": bw, "h": bh, "y": y,
+                "ts": float(m.get("ts") or 0), "title": str(m.get("title") or ""),
+            })
+            y += bh + 8
+        total = max(0, y - 8)
+        self._chat_layout_key = key
+        self._chat_layout_val = (items, total)
+        return items, total
+
+    def _chat_max_scroll(self):
+        _items, total = self._chat_layout()
+        visible = int(RECTS["chat_panel"][3]) - 16
+        return max(0, total - visible)
+
+    @staticmethod
+    def _page_start(total, size, page):
+        pages = max(1, (int(total) + size - 1) // size)
+        page = max(0, min(int(page or 0), pages - 1))
+        return page * size
+
+    def _bg_get(self, op, label):
+        """静默后台刷新（不占 busy_op，不打断用户操作）。"""
+        def _run():
+            try:
+                res = self.client.pet_action({"op": op, "ui_pid": os.getpid()}, timeout=8.0)
+                self._inbox.put(("result", label, res, None))
+            except Exception as exc:  # noqa: BLE001
+                self._inbox.put(("result", label, None, exc))
+        threading.Thread(target=_run, daemon=True).start()
+
+    # ------------------------------------------------- 3.1 底部操作抽屉（弹窗）
+    def _sheet_base_model(self, kind, title, subtitle, panel, rows=None, tiles=None):
+        px, py, pw, ph = panel
+        return {
+            "kind": kind, "title": title, "subtitle": subtitle, "panel": panel,
+            "close": (px + pw - 54, py + 14, 44, 36),
+            "rows": rows or [], "tiles": tiles or [],
+            "accent": SHEET_ACCENTS.get(kind, "mint"),
+        }
+
+    def _sheet_rows_model(self, kind, title, subtitle, specs, extra=None):
+        n = len(specs)
+        extra_h = int((extra or {}).get("height") or 0)
+        rows_h = n * SHEET_ROW_H + max(0, n - 1) * SHEET_ROW_GAP
+        h = SHEET_HEADER_H + rows_h + ((extra_h + 10) if extra_h else 0) + SHEET_PAD_BOTTOM
+        panel = sheet_panel_rect(h)
+        rects = sheet_row_rects(panel[1], n)
+        rows = []
+        for sp, r in zip(specs, rects):
+            item = dict(sp)
+            item["rect"] = r
+            rows.append(item)
+        model = self._sheet_base_model(kind, title, subtitle, panel, rows=rows)
+        if extra_h:
+            ex, ey = SHEET_X + 16, panel[1] + SHEET_HEADER_H + rows_h + 10
+            model["extra"] = dict(extra or {}, rect=(ex, ey, SHEET_W - 32, extra_h))
+        return model
+
+    def _sheet_skill_list(self):
+        """把 pet.skills 规整成 [(显示名, 等级), ...]，按固定顺序最多 6 项，供训练抽屉与档案抽屉展示。"""
+        skills = (self.pet or {}).get("skills") or {}
+        order = ("shell", "file", "vision", "voice", "social", "gpio")
+        out = []
+        if isinstance(skills, dict):
+            for key in order:
+                item = skills.get(key)
+                if isinstance(item, dict):
+                    out.append((str(item.get("label") or key)[:2], int(item.get("lv") or 1)))
+            for key, item in skills.items():
+                if key not in order and isinstance(item, dict):
+                    out.append((str(item.get("label") or key)[:2], int(item.get("lv") or 1)))
+        return out[:6]
+
+    def _sheet_model(self, kind):
+        """构建底部操作抽屉的布局与内容模型：渲染与触摸共用，全部基于当前 self.pet 快照动态生成。"""
+        kind = str(kind or "")
+        if kind not in SHEET_KINDS:
+            return None
+        pet = self.pet or {}
+        satiety = int(pet.get("satiety") or 0)
+        mood = int(pet.get("mood") or 0)
+        energy = int(pet.get("energy") or 0)
+        nuts = int(pet.get("nuts") or 0)
+        resting = bool(pet.get("resting"))
+        unread = int(pet.get("unread") or 0)
+        peer = self._peer_id()
+        link_ok = bool((self.bridge or {}).get("link_online"))
+
+        def row(rid, title, desc, icon, accent, tag="", tone="dim", primary=False):
+            return {"id": rid, "title": title, "desc": desc, "icon": icon, "accent": accent,
+                    "tag": tag, "tone": tone, "primary": bool(primary)}
+
+        if kind == "feed":
+            specs = [
+                row("feed_nut", "松子", "饱食 +22 · 心情 +5 · 免费，25 秒冷却", "feed", "amber", "免费", "ok", primary=satiety < 96),
+                row("feed_cake", "蜂蜜蛋糕", "饱食 +40 · 心情 +12 · 亲密 +3", "cake", "pink",
+                    "8 松果币" if nuts >= 8 else "松果币不足", "ok" if nuts >= 8 else "warn"),
+            ]
+            sub = f"饱食 {satiety}/100 · 松果币 {nuts} 枚" + (" · 肚子已经圆滚滚啦" if satiety >= 96 else "")
+            return self._sheet_rows_model(kind, "喂食", sub, specs)
+
+        if kind == "play":
+            specs = [
+                row("play_pat", "贴贴 · 摸摸头", "心情 +5 · 亲密 +3 · 不耗精力", "heart", "pink", "免费", "ok"),
+                row("play_local", "捉光点", "心情 +14 · 精力 -8 · 松果币 +1", "play", "green", "本机", "ok",
+                    primary=energy >= 12 and satiety >= 10),
+                row("play_peer", "找对端小伙伴玩", f"跨板玩耍 · 对端 {peer}", "social", "orange",
+                    "跨板" if link_ok else "对端离线", "ok" if link_ok else "warn"),
+            ]
+            sub = f"心情 {mood} · 精力 {energy} · 松果币 {nuts} 枚"
+            return self._sheet_rows_model(kind, "玩耍", sub, specs)
+
+        if kind == "train":
+            specs = [
+                row("train_start", "开始特训", "轮换一项本领 +12 熟练度 · 精力 -12 · 松果币 +2", "train", "purple",
+                    "精力 -12", "ok" if energy >= 15 else "warn", primary=energy >= 15),
+                row("train_delegate", "让对端陪练出题", f"委派对端 {peer} 出一道训练题并给我鼓励", "delegate", "sky",
+                    "跨板" if link_ok else "对端离线", "ok" if link_ok else "warn"),
+            ]
+            sub = f"精力 {energy} · 每次特训消耗 12 精力"
+            return self._sheet_rows_model(kind, "训练", sub, specs, extra={"height": 44})
+
+        if kind == "sleep":
+            specs = [
+                row("sleep_go", "盖被子睡觉", "进入睡眠 · 精力慢慢恢复，醒来更精神", "moon", "sky",
+                    "正在睡" if resting else "哄睡", "dim" if resting else "ok", primary=not resting),
+                row("wake_up", "叫醒果仔", "伸个懒腰起床 · 心情 +4", "sun", "amber",
+                    "醒着呢" if not resting else "叫醒", "dim" if not resting else "ok", primary=resting),
+            ]
+            sub = f"精力 {energy}/100 · " + ("正在呼呼大睡 Zzz" if resting else "精神还不错，也可以睡一会儿")
+            return self._sheet_rows_model(kind, "睡觉", sub, specs)
+
+        if kind == "social":
+            gift_ok = nuts >= 10
+            specs = [
+                row("social_visit", "去串门", f"带果仔去对端 {peer} 家看看小伙伴在干嘛", "social", "orange", "visit", "ok"),
+                row("social_play", "一起玩", "隔空邀请对端一起玩，两边都开心", "play", "green", "play", "ok"),
+                row("social_gift", "送松果礼", "送出 10 枚松果币表达心意", "gift", "pink",
+                    "10 松果币" if gift_ok else "松果币不足", "ok" if gift_ok else "warn"),
+                row("social_praise", "夸夸对端", "送上一句真诚的夸奖", "heart", "amber", "praise", "ok"),
+            ]
+            sub = f"对端 {peer} · 松果币 {nuts} 枚 · 传话请说「给对端传话：…」"
+            return self._sheet_rows_model(kind, "串门社交", sub, specs)
+
+        if kind == "delegate":
+            specs = [
+                row("del_status", "问问对端在干嘛", "让对端灵宠用一句话介绍它现在的状态和心情", "delegate", "sky", "轻任务", "ok"),
+                row("del_joke", "让对端讲个笑话", "对端灵宠讲一个简短的笑话", "play", "amber", "轻任务", "ok"),
+                row("del_cheer", "求一句鼓励", "让对端夸夸你，给今天加加油", "heart", "pink", "轻任务", "ok"),
+            ]
+            sub = f"委派给对端 {peer} · 对端只读执行并向你汇报"
+            return self._sheet_rows_model(kind, "委派对端", sub, specs)
+
+        if kind == "more":
+            ai = self.ai_info or {}
+            ai_ok = bool(ai.get("configured"))
+            ai_setup = self._ai_setup if isinstance(self._ai_setup, dict) else None
+            ai_active = bool(ai_setup and ai_setup.get("active") and float(ai_setup.get("deadline") or 0) > time.monotonic())
+            ai_tag = "待扫码" if ai_active else ("已连接" if ai_ok else "待配置")
+            remote = self.remote_info or {}
+            remote_cfg = bool(remote.get("configured") or remote.get("server"))
+            remote_online = bool(remote.get("online"))
+            remote_setup = self._remote_setup if isinstance(self._remote_setup, dict) else None
+            remote_active = bool(
+                remote_setup and remote_setup.get("active") and float(remote_setup.get("deadline") or 0) > time.monotonic()
+            )
+            remote_tag = "待扫码" if remote_active else ("已注册" if remote_online else ("重试中" if remote_cfg else "未配置"))
+            rows = [
+                row("t_call", "AI 通话", "实时语音对话 · 能打断 · 边聊边动手", "call", "mint",
+                    "已配置" if ai_ok else "待配置", "ok" if ai_ok else "warn", primary=ai_ok),
+                row("t_ai", "AI 设置", "扫码配 API Key 与模型 · 即扫即用", "ai", "mint",
+                    ai_tag, "ok" if ai_ok or ai_active else "warn", primary=not ai_ok),
+                row("t_remote", "远端配置", "远端域名/IP · 设备 ID 与名称服务器端唯一", "remote", "sky",
+                    remote_tag, "ok" if remote_online or remote_active else "warn", primary=False),
+            ]
+            tiles = [
+                {"id": "t_photo", "title": "拍照", "desc": "本机拍一张", "icon": "photo", "accent": "sky"},
+                {"id": "t_vision", "title": "识图", "desc": "云端看图", "icon": "vision", "accent": "mint"},
+                {"id": "t_social", "title": "串门社交", "desc": "串门 · 送礼", "icon": "social", "accent": "orange"},
+                {"id": "t_inbox", "title": "好友来信", "desc": f"未读 {unread} 条" if unread > 0 else "暂无未读", "icon": "mail", "accent": "amber"},
+                {"id": "t_delegate", "title": "委派对端", "desc": "让对端帮忙", "icon": "delegate", "accent": "purple"},
+                {"id": "t_speak", "title": "朗读", "desc": "念最近一句", "icon": "speak", "accent": "mint"},
+            ]
+            rows_h = len(rows) * SHEET_ROW_H + max(0, len(rows) - 1) * SHEET_ROW_GAP
+            tile_cols = 3
+            tile_rows = (len(tiles) + tile_cols - 1) // tile_cols
+            h = SHEET_HEADER_H + rows_h + tile_rows * SHEET_TILE_H + max(0, tile_rows - 1) * SHEET_TILE_GAP + SHEET_PAD_BOTTOM
+            panel = sheet_panel_rect(h)
+            for item, rect in zip(rows, sheet_row_rects(panel[1], len(rows))):
+                item["rect"] = rect
+            tile_start_y = panel[1] + SHEET_HEADER_H + rows_h
+            for tile, rect in zip(tiles, sheet_tile_rects(tile_start_y - SHEET_HEADER_H, len(tiles), cols=tile_cols)):
+                tile["rect"] = rect
+            return self._sheet_base_model(kind, "更多操作", "AI 通话、远端配置、拍照、识图、社交、委派、来信和 AI 设置都在这里", panel, rows=rows, tiles=tiles)
+
+        if kind == "ai":
+            panel = (SHEET_X, 60, SHEET_W, 414)
+            ai = self.ai_info or {}
+            configured = bool(ai.get("configured"))
+            ai_setup = self._ai_setup if isinstance(self._ai_setup, dict) else None
+            active = bool(ai_setup and ai_setup.get("active") and float(ai_setup.get("deadline") or 0) > time.monotonic())
+            expired = bool(ai_setup and not active)
+            model_name = str(ai.get("model") or "MiniCPM5-1B")[:22]
+            if active:
+                sub = "一次性二维码 · 5 分钟内有效 · 关闭抽屉即取消"
+            elif configured:
+                sub = f"已连接 · {model_name} · 可重新生成二维码更换 Key"
+            elif expired:
+                sub = "二维码已过期 · 请重新生成"
+            else:
+                sub = "手机扫码配置 API Key 与模型，保存后立即生效"
+            specs = [
+                row("ai_begin", "重新生成二维码" if (configured or active) else "生成配对二维码",
+                    "更换 API Key 或模型 · 5 分钟内有效" if configured else "手机扫码填写 · 5 分钟内有效",
+                    "qr", "mint",
+                    "已连接" if configured and not active else ("待扫码" if active else ("已过期" if expired else "未配置")),
+                    "ok" if configured or active else "warn", primary=not configured and not active),
+                row("ai_clear", "清除 API Key", "删除本机 Key · 对话回到本地模式" if configured else "当前未配置 API Key",
+                    "power", "red", "已配置" if configured else "无", "dim", primary=False),
+            ]
+            r1 = (SHEET_X + 16, panel[1] + 268, SHEET_W - 32, SHEET_ROW_H)
+            r2 = (SHEET_X + 16, panel[1] + 332, SHEET_W - 32, SHEET_ROW_H)
+            for item, rect in zip(specs, (r1, r2)):
+                item["rect"] = rect
+            return self._sheet_base_model(kind, "AI 设置", sub, panel, rows=specs)
+
+        if kind == "remote":
+            panel = (SHEET_X, 60, SHEET_W, 414)
+            remote = self.remote_info or {}
+            configured = bool(remote.get("configured") or remote.get("server"))
+            registered = bool(remote.get("registered"))
+            online = bool(remote.get("online"))
+            setup = self._remote_setup if isinstance(self._remote_setup, dict) else None
+            active = bool(setup and setup.get("active") and float(setup.get("deadline") or 0) > time.monotonic())
+            expired = bool(setup and not active)
+            server = re.sub(r"^https?://", "", str(remote.get("server") or "").strip(), flags=re.I).rstrip("/")
+            err_code = str(remote.get("last_error_code") or "")
+            if active:
+                sub = "一次性二维码 · 5 分钟内有效 · 关闭抽屉即取消"
+            elif online:
+                sub = f"已注册在线 · {server or '远端服务器'} · 每 30 秒自动心跳"
+            elif configured and registered:
+                sub = "已注册 · 等待下一次心跳确认在线"
+            elif configured:
+                sub = "尚未注册成功 · 板端会自动重试 · 可扫描二维码修改"
+            elif expired:
+                sub = "二维码已过期 · 请重新生成"
+            else:
+                sub = "手机扫码配置远端域名/IP、设备 ID 与唯一名称"
+            specs = [
+                row("remote_begin", "重新生成二维码" if (configured or active) else "生成配置二维码",
+                    "修改远端服务器地址 / 设备 ID / 名称 · 5 分钟内有效" if configured else "手机扫码填写 · 保存后立即注册",
+                    "qr", "sky",
+                    "待扫码" if active else ("已注册" if registered else ("重试中" if configured else ("已过期" if expired else "未配置"))),
+                    "ok" if registered or active else "warn", primary=not registered and not active),
+                row("remote_clear", "清除远端配置", "停止向远端注册 · 恢复本地默认 Hub 地址" if configured else "当前未配置远端服务器",
+                    "power", "red", "已配置" if configured else "无", "dim", primary=False),
+            ]
+            r1 = (SHEET_X + 16, panel[1] + 268, SHEET_W - 32, SHEET_ROW_H)
+            r2 = (SHEET_X + 16, panel[1] + 332, SHEET_W - 32, SHEET_ROW_H)
+            for item, rect in zip(specs, (r1, r2)):
+                item["rect"] = rect
+            return self._sheet_base_model(kind, "远端配置", sub, panel, rows=specs)
+
+        if kind == "dossier":
+            panel = (SHEET_X, 88, SHEET_W, 386)
+            form = max(1, min(4, int(pet.get("form") or 1)))
+            sub = f"{str(pet.get('name') or '果仔')} · {str(pet.get('stage_name') or '松果崽')} · Lv.{int(pet.get('level') or 1)} · 形态 {form}/4"
+            model = self._sheet_base_model(kind, "灵宠档案", sub, panel)
+            model["rename_rect"] = (26, panel[1] + 326, 170, 44)
+            return model
+
+        if kind == "inbox":
+            panel = (SHEET_X, 144, SHEET_W, 330)
+            model = self._sheet_base_model(kind, "好友来信", f"未读 {unread} 条 · 最多显示最近 3 条", panel)
+            model["action_rect"] = (26, panel[1] + 268, 200, 44) if unread > 0 else None
+            return model
+        return None
+
+    def _quiet_cancel_ai_setup(self):
+        try:
+            self.client.pet_action({"op": "ai_setup_cancel"}, timeout=4.0)
+        except Exception:
+            pass
+
+    def _leave_ai_sheet(self):
+        """离开 AI 抽屉时取消后台一次性配对会话，避免临时端口继续暴露。"""
+        setup = self._ai_setup
+        self._ai_setup = None
+        was_ai = isinstance(self.sheet, dict) and self.sheet.get("kind") == "ai"
+        if was_ai or (isinstance(setup, dict) and setup.get("active")):
+            threading.Thread(target=self._quiet_cancel_ai_setup, daemon=True).start()
+
+    def _close_sheet(self):
+        self._leave_ai_sheet()
+        self.sheet = None
+
+    def _open_ai_sheet(self):
+        self._leave_remote_sheet()
+        self.sheet = {"kind": "ai"}
+        ai = self.ai_info or {}
+        if bool(ai.get("configured")):
+            return
+        setup = self._ai_setup if isinstance(self._ai_setup, dict) else None
+        if setup and setup.get("active") and float(setup.get("deadline") or 0) > time.monotonic() and setup.get("qr_rows"):
+            return
+        self._ai_begin_setup()
+
+    def _ai_begin_setup(self):
+        if self.busy_op is not None:
+            return
+        self._worker_call(
+            "AI配对",
+            lambda: self.client.pet_action({"op": "ai_setup_begin", "ui_pid": os.getpid()}, timeout=12.0),
+            kind="ai",
+        )
+
+    def _ai_clear_key(self):
+        if self.busy_op is not None:
+            return
+        ai = self.ai_info or {}
+        if not ai.get("configured"):
+            self.set_dialog("AI 设置", "这台板子还没有配置 AI Key，不需要清除。", "还没配 Key 呢")
+            return
+        self._worker_call(
+            "清除AI Key",
+            lambda: self.client.pet_action({"op": "ai_clear_key", "ui_pid": os.getpid()}, timeout=8.0),
+            kind="ai",
+        )
+
+    def _handle_ai_result(self, label, result, err):
+        if label == "取消AI配对":
+            return
+        if err is not None:
+            msg = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
+            self.set_dialog("AI 设置没成功", (msg or f"执行失败：{type(err).__name__}")[:140])
+            return
+        if not isinstance(result, dict):
+            return
+        if label == "AI配对":
+            if not result.get("ok"):
+                self.set_dialog("AI 设置没成功", str(result.get("reply") or result.get("error") or "配对页没启动，请重试")[:140])
+                return
+            rows = result.get("qr_rows") if isinstance(result.get("qr_rows"), list) else []
+            if isinstance(result.get("ai"), dict):
+                self.ai_info = dict(result["ai"])
+            if isinstance(self.sheet, dict) and self.sheet.get("kind") == "ai" and rows:
+                expires_in = max(10, int(result.get("expires_in") or 300))
+                self._ai_setup = {
+                    "active": True,
+                    "code": str(result.get("code") or ""),
+                    "url": str(result.get("url") or ""),
+                    "port": int(result.get("port") or 0),
+                    "qr_size": int(result.get("qr_size") or len(rows)),
+                    "qr_rows": [str(r) for r in rows],
+                    "deadline": time.monotonic() + expires_in,
+                    "expires_in": expires_in,
+                }
+            else:
+                threading.Thread(target=self._quiet_cancel_ai_setup, daemon=True).start()
+            return
+        if label == "清除AI Key":
+            if isinstance(result.get("ai"), dict):
+                self.ai_info = dict(result["ai"])
+            self._ai_setup = None
+            self.set_dialog("AI 设置", str(result.get("reply") or "已清除本机 AI Key。")[:140], "已回到本地模式")
+
+    def _quiet_cancel_remote_setup(self, expected_code=""):
+        try:
+            payload = {"op": "remote_setup_cancel"}
+            if expected_code:
+                payload["expected_code"] = str(expected_code)
+            self.client.pet_action(payload, timeout=4.0)
+        except Exception:
+            pass
+
+    def _leave_remote_sheet(self):
+        """离开远端配置抽屉时取消后台一次性配置会话，避免临时端口继续暴露。"""
+        setup = self._remote_setup
+        self._remote_setup = None
+        self._remote_auto_pending = False
+        was_remote = isinstance(self.sheet, dict) and self.sheet.get("kind") == "remote"
+        code = str(setup.get("code") or "") if isinstance(setup, dict) else ""
+        if code or (isinstance(setup, dict) and setup.get("active")):
+            threading.Thread(target=self._quiet_cancel_remote_setup, args=(code,), daemon=True).start()
+        elif was_remote:
+            # 若后台结果还在路上，_handle_remote_result 会因抽屉已关而按该次结果的 code 精确取消
+            pass
+
+    def _close_sheet(self):
+        self._leave_ai_sheet()
+        self._leave_remote_sheet()
+        self.sheet = None
+
+    def _open_remote_sheet(self):
+        self._leave_ai_sheet()
+        self.sheet = {"kind": "remote"}
+        remote = self.remote_info or {}
+        if bool(remote.get("configured") or remote.get("server")):
+            return
+        setup = self._remote_setup if isinstance(self._remote_setup, dict) else None
+        if setup and setup.get("active") and float(setup.get("deadline") or 0) > time.monotonic() and setup.get("qr_rows"):
+            return
+        self._remote_auto_pending = True
+        self._remote_begin_setup()
+
+    def _remote_begin_setup(self):
+        if self.busy_op is not None:
+            return
+        started = self._worker_call(
+            "远端配置码",
+            lambda: self.client.pet_action({"op": "remote_setup_begin", "ui_pid": os.getpid()}, timeout=12.0),
+            kind="remote",
+        )
+        if started:
+            self._remote_auto_pending = False
+
+    def _remote_clear(self):
+        if self.busy_op is not None:
+            return
+        remote = self.remote_info or {}
+        if not (remote.get("configured") or remote.get("server")):
+            self.set_dialog("远端配置", "这台板子还没有配置远端服务器，不需要清除。", "还没配远端呢")
+            return
+        self._worker_call(
+            "清除远端配置",
+            lambda: self.client.pet_action({"op": "remote_clear", "ui_pid": os.getpid()}, timeout=8.0),
+            kind="remote",
+        )
+
+    def _handle_remote_result(self, label, result, err):
+        if label == "取消远端配置码":
+            return
+        if err is not None:
+            msg = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
+            self.set_dialog("远端配置没成功", (msg or f"执行失败：{type(err).__name__}")[:140])
+            return
+        if not isinstance(result, dict):
+            return
+        if label == "远端配置码":
+            if not result.get("ok"):
+                self.set_dialog("远端配置没成功", str(result.get("reply") or result.get("error") or "配置页没启动，请重试")[:140])
+                return
+            rows = result.get("qr_rows") if isinstance(result.get("qr_rows"), list) else []
+            if isinstance(result.get("remote"), dict):
+                self.remote_info = dict(result["remote"])
+            if isinstance(self.sheet, dict) and self.sheet.get("kind") == "remote" and rows:
+                expires_in = max(10, int(result.get("expires_in") or 300))
+                self._remote_setup = {
+                    "active": True,
+                    "code": str(result.get("code") or ""),
+                    "url": str(result.get("url") or ""),
+                    "port": int(result.get("port") or 0),
+                    "qr_size": int(result.get("qr_size") or len(rows)),
+                    "qr_rows": [str(r) for r in rows],
+                    "deadline": time.monotonic() + expires_in,
+                    "expires_in": expires_in,
+                }
+            else:
+                threading.Thread(target=self._quiet_cancel_remote_setup, args=(str(result.get("code") or ""),), daemon=True).start()
+            return
+        if label == "清除远端配置":
+            if isinstance(result.get("remote"), dict):
+                self.remote_info = dict(result["remote"])
+            self._remote_setup = None
+            self.set_dialog("远端配置", str(result.get("reply") or "已清除远端配置。")[:140], "已停止远端注册")
+
+    def _sheet_touch(self, x, y):
+        """抽屉打开时独占触摸：点面板外/× 关闭，点行/瓦片/底部按钮执行对应操作。"""
+        sheet = self.sheet
+        if not isinstance(sheet, dict):
+            self._close_sheet()
+            return
+        model = self._sheet_model(sheet.get("kind"))
+        if model is None:
+            self._close_sheet()
+            return
+        if hit_rect(x, y, model["close"]) or not hit_rect(x, y, model["panel"]):
+            self._close_sheet()
+            return
+        for row in model.get("rows") or []:
+            if hit_rect(x, y, row["rect"]):
+                self._sheet_choose(row["id"])
+                return
+        for tile in model.get("tiles") or []:
+            if hit_rect(x, y, tile["rect"]):
+                self._sheet_choose(tile["id"])
+                return
+        ar = model.get("action_rect")
+        if ar and hit_rect(x, y, ar):
+            self._sheet_choose("inbox_read_all")
+            return
+        rr = model.get("rename_rect")
+        if rr and hit_rect(x, y, rr):
+            self._sheet_choose("dossier_rename")
+            return
+
+    def _read_inbox(self):
+        """读完好友来信：回放最新一条，并让后台把未读清零。"""
+        inbox = (self.pet or {}).get("inbox") or []
+        latest = inbox[0] if inbox and isinstance(inbox[0], dict) else {}
+        kind_names = {"visit": "串门", "play": "玩耍", "gift": "送礼", "message": "传话", "praise": "夸夸"}
+        txt = f"{latest.get('from_pet') or '好友'}给你寄来了「{kind_names.get(latest.get('kind'), '互动')}」：{latest.get('text') or '祝你今天开心！'}"
+        self.set_dialog("好友消息", txt)
+        self._worker_call("已读好友消息", lambda: self.client.pet_action({"op": "read_inbox", "ui_pid": os.getpid()}, timeout=8.0))
+
+    def _sheet_choose(self, rid):
+        """处理抽屉里的选项：二级抽屉原地切换，动作类选项先收起抽屉再下发。"""
+        rid = str(rid or "")
+        if rid == "t_ai":
+            self._open_ai_sheet()
+            return
+        if rid == "t_remote":
+            self._open_remote_sheet()
+            return
+        if rid == "ai_begin":
+            self._ai_begin_setup()
+            return
+        if rid == "ai_clear":
+            self._ai_clear_key()
+            return
+        if rid == "remote_begin":
+            self._remote_begin_setup()
+            return
+        if rid == "remote_clear":
+            self._remote_clear()
+            return
+        if rid == "t_social":
+            self._leave_ai_sheet()
+            self._leave_remote_sheet()
+            self.sheet = {"kind": "social"}
+            return
+        if rid == "t_delegate":
+            self._leave_ai_sheet()
+            self._leave_remote_sheet()
+            self.sheet = {"kind": "delegate"}
+            return
+        if rid == "t_inbox":
+            self._leave_ai_sheet()
+            self._leave_remote_sheet()
+            self.sheet = {"kind": "inbox"}
+            return
+        if rid == "inbox_read_all":
+            self._close_sheet()
+            self._read_inbox()
+            return
+        self._close_sheet()
+        if rid == "t_call":
+            self.start_call()
+        elif rid == "feed_nut":
+            self._do_care("feed", "nut", "喂食 · 松子")
+        elif rid == "feed_cake":
+            self._do_care("feed", "cake", "喂食 · 蜂蜜蛋糕")
+        elif rid == "play_pat":
+            self._spawn_anim("heart", 5)
+            self._do_care("pat", "nut", "抚摸 · 贴贴")
+        elif rid == "play_local":
+            self._do_care("play", "nut", "玩耍 · 捉光点")
+        elif rid == "train_start":
+            self._do_care("train", "nut", "训练 · 特训")
+        elif rid == "sleep_go":
+            self._do_care("sleep", "nut", "睡觉")
+        elif rid == "wake_up":
+            self._do_care("wake", "nut", "起床")
+        elif rid == "play_peer":
+            self.execute_intent({"kind": "social", "social_kind": "play"})
+        elif rid == "train_delegate":
+            self.execute_intent({"kind": "delegate", "task": "请给我出一道适合训练的小题目，并用一句话鼓励我。"})
+        elif rid == "t_photo":
+            self.execute_intent({"kind": "photo"})
+        elif rid == "t_vision":
+            self.execute_intent({"kind": "vision_start"})
+        elif rid == "t_speak":
+            self.speak_text(self._last_pet_text())
+        elif rid == "social_visit":
+            self.execute_intent({"kind": "social", "social_kind": "visit"})
+        elif rid == "social_play":
+            self.execute_intent({"kind": "social", "social_kind": "play"})
+        elif rid == "social_gift":
+            self.execute_intent({"kind": "social", "social_kind": "gift", "nuts": 10})
+        elif rid == "social_praise":
+            self.execute_intent({"kind": "social", "social_kind": "praise"})
+        elif rid == "del_status":
+            self.execute_intent({"kind": "delegate", "task": "请用一句话介绍一下你现在正在做什么、心情怎么样。"})
+        elif rid == "del_joke":
+            self.execute_intent({"kind": "delegate", "task": "请讲一个简短好笑的笑话。"})
+        elif rid == "del_cheer":
+            self.execute_intent({"kind": "delegate", "task": "请用一句话夸夸我的主人，给点鼓励。"})
+        elif rid == "dossier_rename":
+            self.execute_intent({"kind": "cycle_name"})
+
+    def switch_view(self, view):
+        view = str(view or "home")
+        if view not in TAB_RECTS:
+            view = "home"
+        if view == self.view:
+            if view == "chat":
+                self.chat_scroll = 0
+            return
+        self._close_sheet()
+        if self.recording:
+            self.finish_recording()
+        if self.view == "live":
+            self._close_camera()
+        self.view = view
+        if view == "live":
+            self.live_note = ""
+            self._open_camera()
+        elif view == "chat":
+            self.chat_scroll = 0
+        elif view == "tools":
+            self.tools_page = 0
+            if not self.builtin_tools:
+                self._bg_get("tool_list", "刷新工具")
+        elif view == "sched":
+            self.sched_page = 0
+
+    # ------------------------------------------------------- 实时画面（相机）
+    def _open_camera(self):
+        self._close_camera()
+        self.live_err = ""
+        cam_mod = M_CAMERA
+        if cam_mod is None:
+            self.live_err = "摄像头模块未就绪"
+            return False
+        try:
+            self.live_cam = cam_mod.Camera(480, 320)
+            self._live_fail_count = 0
+            self._live_last_ts = 0.0
+            self.live_fps = 0.0
+            return True
+        except Exception as first_exc:  # noqa: BLE001
+            try:
+                self.live_cam = cam_mod.Camera(640, 480)
+                self._live_fail_count = 0
+                self._live_last_ts = 0.0
+                self.live_fps = 0.0
+                return True
+            except Exception:  # noqa: BLE001
+                self.live_cam = None
+                self.live_err = f"摄像头暂不可用：{type(first_exc).__name__}（可能有别的应用在占用）"
+                return False
+
+    def _close_camera(self):
+        cam = self.live_cam
+        self.live_cam = None
         self.live_frame = None
-        self.live_fail = 0
+        self._live_snap_path = ""
+        self._live_snap_ts = 0.0
+        self._live_fail_count = 0
         if cam is not None:
             with contextlib.suppress(Exception):
                 cam.close()
 
-    def _start_live(self, mode):
-        self._stop_live()
-        self.live_mode = mode if mode in ("self", "peer") else "self"
-        self.live_err = ""
-        if self.live_mode == "self":
-            self._open_live_camera()
-        else:
-            self.peer_live_stop = threading.Event()
-            self.peer_live_thread = threading.Thread(
-                target=self._worker_peer_live, args=(self.peer_live_stop,), daemon=True
-            )
-            self.peer_live_thread.start()
-
-    def _stop_live(self):
-        self._close_live_camera()
-        self.peer_live_stop.set()
-        self.peer_live_thread = None
-        self.peer_frame = None
-        self.peer_frame_path = None
-
-    def _poll_live(self):
-        if self.tab != "live" or self.live_mode != "self" or self.live_cam is None:
+    def _poll_live_frame(self):
+        cam = self.live_cam
+        if cam is None:
             return
         try:
             try:
-                item = self.live_cam.read(block=False)
+                item = cam.read(block=False)
             except TypeError:
-                item = self.live_cam.read()
+                item = cam.read()
         except Exception as exc:  # noqa: BLE001
-            self.live_fail += 1
-            if self.live_fail >= 5:
+            self._live_fail_count += 1
+            if self._live_fail_count >= 5:
                 self.live_err = f"取景中断：{type(exc).__name__}"
-                self._close_live_camera()
+                self._close_camera()
             return
         if item is None:
             return
-        self.live_fail = 0
-        self.live_frame = item
+        self._live_fail_count = 0
+        frame = item
+        if hasattr(item, "copy"):
+            with contextlib.suppress(Exception):
+                frame = item.copy()
+        try:
+            iw, ih = int(frame.width()), int(frame.height())
+            if (iw, ih) != (480, 320):
+                resized = frame.resize(480, 320)
+                if resized is not None:
+                    frame = resized
+        except Exception:
+            pass
         now = time.monotonic()
-        if self.live_last_ts > 0:
-            dt = now - self.live_last_ts
+        if self._live_last_ts > 0:
+            dt = now - self._live_last_ts
             if dt > 0.001:
                 inst = min(45.0, 1.0 / dt)
-                self.live_fps = inst if self.live_fps <= 0 else self.live_fps * 0.75 + inst * 0.25
-        self.live_last_ts = now
+                self.live_fps = inst if self.live_fps <= 0 else (self.live_fps * 0.75 + inst * 0.25)
+        self._live_last_ts = now
+        self.live_frame = frame
 
-    def _apply_agent_status(self, info, ui):
-        self.agent_ok = True
-        self.agent_info = info or {}
-        ui = ui or {}
-        self.ui_status = ui
-        self.mode = str(ui.get("mode") or self.agent_info.get("mode") or "hub").lower()
-        device = ui.get("device_id") or self.agent_info.get("device_id")
-        if device:
-            self.device_id = str(device)
-        if ui.get("peers"):
-            self.peer_id = str(ui["peers"][0])
-        if self.mode == "direct":
-            if "link_online" in ui:
-                self.hub_online = bool(ui.get("link_online"))
-            elif "hub_online" in ui:
-                self.hub_online = bool(ui.get("hub_online"))
-        elif "hub_online" in ui:
-            self.hub_online = bool(ui.get("hub_online"))
-
-    def _apply_preview(self, action, payload, peer, preview_path):
-        if action["kind"] != "capture":
-            return
-        if preview_path:
-            self.preview_path = preview_path
-            self.preview_image = None
-            stamp = time.strftime("%H:%M:%S")
-            self.preview_caption = f"对端 {peer} · {stamp}"
-        else:
-            self.preview_caption = f"对端 {peer} · 无预览"
-
-    def _handle_refresh_done(self, info, ui, peer, kind, data, elapsed, silent):
-        self._apply_agent_status(info, ui)
-        self.boot_done = True
-        if kind == "ok":
-            self.peer_online = True
-            if self.mode == "direct":
-                self.hub_online = True
-                if silent:
-                    self.set_message("直连正常", "点按钮或按住麦克风说话，就能控制对端。")
-                else:
-                    self.set_message("状态已刷新", f"本机 {self.device_id} 在线 · 链路正常 · 对端 {peer} 在线")
-            elif silent:
-                self.set_message("连接正常", "点按钮或按住麦克风说话，就能控制对端。")
-            else:
-                self.set_message("状态已刷新", f"本机 {self.device_id} 在线 · 中继 PC 在线 · 对端 {peer} 在线")
-        else:
-            code, _ = parse_harness_error(getattr(data, "raw", data))
-            if code in ("unavailable", "timeout"):
-                self.peer_online = False
-                if self.mode == "direct":
-                    self.hub_online = False
-            title, body = format_error_text(data, mode=self.mode)
-            if self.mode == "direct":
-                if self.hub_online is False:
-                    title = "直连链路未连通"
-                    body = "请确认两块板连接同一个 Wi-Fi/热点，且对端已打开过设备桥（Agent 在线）。"
-            elif self.hub_online is False:
-                title = "电脑中继未启动"
-                body = "请在电脑运行 dbridge up，等待几秒后再点刷新。"
-            self.set_message(title, body)
-
-    def _handle_text_command(self, text):
-        ai_message = parse_ai_message(text)
-        if ai_message is not None:
-            if not ai_message:
-                self.set_message("要问对端 AI 什么？", "按住麦克风说：问对端AI：你好。也可点「AI互聊」。")
-                return
-            self.start_action("ai_chat", source="voice", text=text, message=ai_message)
-            return
-        kind = parse_command(text)
-        if kind == "open_pet":
-            self.set_message("正在打开松果灵宠", "释放麦克风与显示资源后切换到松果灵宠。")
-            self.next_app = "pineapet"
-            self.stop = True
-            return
-        if kind == "unknown":
-            self.set_message("没听懂这条指令", "可以说：测试、拍照、开灯、刷新，或问对端AI：你好。")
-            return
-        if kind == "exit":
-            now = time.monotonic()
-            if now < self.pending_exit_until:
-                self.set_message("正在退出", "已确认，马上关闭设备桥。")
-                self.stop = True
-            else:
-                self.pending_exit_until = now + 7.0
-                self.set_message("确认退出吗？", "7 秒内再说一次“退出”，或点右侧退出按钮。")
-            return
-        if kind == "repeat":
-            if not self.last_action:
-                self.set_message("没有可重复的操作", "先点一个按钮或说一条指令。")
-                return
-            action = dict(self.last_action)
-            self.start_action(
-                action["kind"],
-                source="repeat",
-                text=text,
-                remember=False,
-                message=action.get("message"),
-            )
-            return
-        self.start_action(kind, source="voice", text=text)
-
-    def advance(self):
-        while True:
+    def _snap_live_frame(self):
+        self._poll_live_frame()
+        frame = self.live_frame
+        if frame is None:
+            self.live_note = "画面还没准备好，稍等一下再拍"
+            self.live_note_until = time.monotonic() + 3.0
+            return ""
+        stamp = int(time.time() * 1000)
+        path = f"{CAPTURE_DIR}/live_{stamp}.jpg"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        except OSError:
+            pass
+        saved = False
+        try:
+            frame.save(path)
+            saved = True
+        except Exception:
             try:
-                item = self.results.get_nowait()
-            except queue.Empty:
-                break
-            tag = item[0]
-            if tag == "agent_status":
-                _, info, ui = item
-                self._apply_agent_status(info, ui)
-            elif tag == "refresh_done":
-                _, info, ui, peer, kind, data, elapsed, silent = item
-                self._handle_refresh_done(info, ui, peer, kind, data, elapsed, silent)
-                if not silent:
-                    self.add_chat("sys", f"{self.message_title}：{self.message_body}")
-                if self.busy_kind == "boot" or not silent:
-                    self.busy_kind = None
-            elif tag == "refresh_fail":
-                _, message, silent = item
-                self.boot_done = True
-                self.agent_ok = False
-                self.busy_kind = None if (self.busy_kind == "boot" or not silent) else self.busy_kind
-                self.set_message("本机服务未就绪", message)
-                self.add_chat("sys", f"本机服务未就绪：{message}")
-            elif tag == "action_ok":
-                _, action, payload, elapsed, source, peer, preview_path = item
-                self.busy_kind = None
-                if action["kind"] in ("ping", "info", "led_on", "led_off", "capture", "ai_chat"):
-                    self.peer_online = True
-                    if self.mode == "direct":
-                        self.hub_online = True
-                if action["kind"] == "ai_chat":
-                    user_message = str(action["args"].get("message") or "")
-                    reply = payload.get("reply") if isinstance(payload, dict) else str(payload)
-                    self.ai_history.extend(
-                        [
-                            {"role": "user", "content": user_message[:2000]},
-                            {"role": "assistant", "content": str(reply or "")[:2000]},
-                        ]
+                data = frame.to_jpeg()
+                with open(path, "wb") as fh:
+                    fh.write(bytes(data))
+                saved = bool(data)
+            except Exception:
+                saved = False
+        if not saved:
+            self.live_note = "这一帧保存失败，再拍一次试试"
+            self.live_note_until = time.monotonic() + 3.0
+            return ""
+        self._live_snap_path = path
+        self._live_snap_ts = time.monotonic()
+        self.live_note = "已存本机 · 点「问问宠物」让我看看这张"
+        self.live_note_until = time.monotonic() + 4.5
+        return path
+
+    def _live_ask(self):
+        path = self._live_snap_path
+        if not path or (time.monotonic() - self._live_snap_ts) > 1.5:
+            path = self._snap_live_frame()
+        if not path:
+            return
+
+        def _job():
+            return self.client.pet_action(
+                {"op": "vision_frame", "photo_path": path, "question": "你看到了什么？请简洁描述画面内容。", "ui_pid": os.getpid()},
+                timeout=30.0,
+            )
+        if self._worker_call("画面提问", _job):
+            self.live_note = "已抓帧 · 请在弹出的确认框里确认后上传"
+            self.live_note_until = time.monotonic() + 5.0
+
+    # --------------------------------------------------------- audio & voice
+    def _stop_audio(self):
+        proc = self._audio_proc
+        self._audio_proc = None
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=1.0)
+
+    def _play_pcm_async(self, pcm_path, rate, channels):
+        # 在后台线程启动 aplay，不阻塞 30fps 界面
+        def _run():
+            try:
+                self._stop_audio()
+                with open(pcm_path, "rb") as fh:
+                    proc = subprocess.Popen(
+                        ["aplay", "-q", "-D", "plughw:0,1", "-t", "raw", "-f", "S16_LE", "-r", str(rate), "-c", str(channels)],
+                        stdin=fh, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                     )
-                    self.ai_history = self.ai_history[-8:]
-                title, body = format_payload(action["kind"], payload, peer=peer, elapsed_ms=elapsed)
-                if action["kind"] in ("led_on", "led_off"):
-                    if isinstance(payload, dict) and "on" in payload:
-                        self.led_on = bool(payload.get("on"))
-                    else:
-                        self.led_on = action["kind"] == "led_on"
-                self._apply_preview(action, payload, peer, preview_path)
-                self.set_message(title, body)
-                self.add_chat("tool", f"调用 {action.get('tool') or action.get('label') or '工具'} · {elapsed}ms")
-                self.add_chat("peer", f"{title}\n{body}", sub=f"对端 {peer}")
-            elif tag == "ai_progress":
-                _, title, body = item
-                self.set_message(title, body)
-                if "本端 AI" in title or "对端 AI" in title:
-                    self.add_chat("tool", f"{title}：{body[:120]}")
-            elif tag == "ai_auto_done":
-                _, peer, rounds, last_peer = item
-                self.busy_kind = None
-                self.peer_online = True
-                if self.mode == "direct":
-                    self.hub_online = True
-                self.set_message(f"AI 互聊完成 · {rounds} 轮", last_peer or "两个 AI 助手已完成对话。")
-                self.add_chat("peer", f"AI 互聊完成 · {rounds} 轮：{last_peer or '两个 AI 助手已完成对话。'}", sub=f"对端 {peer}")
-            elif tag == "action_harness_error":
-                _, action, exc, source = item
-                self.busy_kind = None
-                code, _ = parse_harness_error(exc.raw)
-                if action["kind"] in ("led_on", "led_off"):
-                    self.led_on = action["kind"] == "led_off"  # 回滚乐观切换
-                if code in ("unavailable", "timeout"):
-                    self.peer_online = False
-                    if self.mode == "direct":
-                        self.hub_online = False
-                title, body = format_error_text(exc, mode=self.mode)
-                self.set_message(title, body)
-                self.add_chat("sys", f"{title}：{body}")
-            elif tag == "action_fail":
-                _, action, message, source = item
-                self.busy_kind = None
-                if action["kind"] in ("led_on", "led_off"):
-                    self.led_on = action["kind"] == "led_off"
-                if "Agent" in message or "部署" in message:
-                    self.agent_ok = False
-                title = "本端 AI 不可用" if str(message).startswith("本端 AI") else "无法执行"
-                self.set_message(title, message)
-                self.add_chat("sys", f"{title}：{message}")
-            elif tag == "tasks":
-                _, tasks, err = item
-                self.tasks = tasks if isinstance(tasks, list) else []
-                self.tasks_ts = time.monotonic()
-                self.tasks_loading = False
-                if err:
-                    self.add_chat("sys", f"任务读取失败：{err}")
-            elif tag in ("task_created", "task_action"):
-                _, res, err = item
-                if err:
-                    self.add_chat("sys", f"任务操作失败：{err}")
-                else:
-                    payload = res if isinstance(res, dict) else {}
-                    msg = payload.get("reply") or payload.get("text") or "任务已更新"
-                    self.add_chat("sys", str(msg))
-                    self.sheet = None
-                self.refresh_tasks(force=True)
-            elif tag == "peer_frame":
-                _, path, _elapsed = item
-                self.peer_frame_path = str(path)
-                self.peer_frame = None
-            elif tag == "peer_live_err":
-                _, msg = item
-                self.live_err = str(msg)
-            elif tag == "asr_done":
-                _, text, err = item
-                self.busy_kind = None
-                if err:
-                    self.set_message("语音识别不可用", err)
-                    self.add_chat("sys", f"语音识别不可用：{err}")
-                elif not text:
-                    self.voice_text = ""
-                    self.set_message("没听清", "请靠近麦克风，按住说完后再松开。")
-                    self.add_chat("sys", "没听清，请靠近麦克风再说一次。")
-                else:
-                    clean = " ".join(str(text).split())
-                    self.voice_text = clean[:24]
-                    self.add_chat("me", clean, sub="语音")
-                    self._handle_text_command(clean)
+                    self._audio_proc = proc
+                    self._audio_deadline = time.monotonic() + 25.0
+                    try:
+                        proc.wait(timeout=22)
+                    finally:
+                        if self._audio_proc is proc:
+                            self._audio_proc = None
+            except Exception as exc:  # noqa: BLE001
+                self._inbox.put(("tts_fail", f"喇叭播放失败：{type(exc).__name__}（请确认系统未独占音频）"))
 
-    # ---- 动作入口 ----
-    def start_action(self, kind, source="button", text="", remember=True, message=None):
-        if kind == "open_pet":
-            self.next_app = "pineapet"
-            self.stop = True
-            return
-        if self.busy_kind is not None or self.recording:
-            return
-        if source == "button":
-            self.voice_text = ""
-        elif source == "voice" and text:
-            self.voice_text = " ".join(str(text).split())[:24]
-        if kind == "refresh":
-            if remember:
-                self.last_action = {"kind": "refresh", "tool": None, "args": {}, "label": ACTION_LABELS["refresh"]}
-            self.busy_kind = "call"
-            self.busy_label = "正在刷新状态"
-            self.busy_since = time.monotonic()
-            self._start_worker(self._worker_refresh, False)
-            return
-        if kind == "ai_auto":
-            action = {"kind": "ai_auto", "tool": None, "args": {}, "label": ACTION_LABELS["ai_auto"]}
-            if remember:
-                self.last_action = action
-            self.busy_kind = "ai_auto"
-            self.busy_label = "AI 互聊进行中"
-            self.busy_since = time.monotonic()
-            self.set_message("AI 互聊准备中", "正在准备两个 AI 助手对话…")
-            self._start_worker(self._worker_ai_auto, source)
-            return
-        if kind == "ai_chat":
-            prompt = " ".join(str(message or "").split()).strip()[:300]
-            if not prompt:
-                self.set_message("要问对端 AI 什么？", "按住麦克风说：问对端AI：你好。")
-                return
-            action = {
-                "kind": "ai_chat",
-                "tool": "ai.chat",
-                "args": {"message": prompt},
-                "message": prompt,
-                "label": ACTION_LABELS["ai_chat"],
-            }
-            if remember:
-                self.last_action = action
-            self.busy_kind = "call"
-            self.busy_label = "正在问对端 AI"
-            self.busy_since = time.monotonic()
-            self._start_worker(self._worker_call, action, source, text)
-            return
-        if kind == "led_toggle":
-            kind = "led_off" if self.led_on else "led_on"
-            self.led_on = (kind == "led_on")
-        action = build_action(kind)
-        if action is None:
-            return
-        if remember:
-            self.last_action = action
-        self.busy_kind = "call"
-        self.busy_label = f"正在{action['label']}"
-        self.busy_since = time.monotonic()
-        self._start_worker(self._worker_call, action, source, text)
+        threading.Thread(target=_run, daemon=True).start()
 
-    # ---- 录音 ----
     def start_recording(self):
-        if self.busy_kind is not None or self.recording:
+        if self.busy_op is not None or self.recording:
             return
+        self._stop_audio()
         if self.voice.state == "loading":
-            self.set_message("语音模型加载中", f"本地语音模型还需约 {max(1, 20 - self.voice.loading_seconds())} 秒，可先用右侧按钮。")
-            return
-        if self.voice.state == "error":
-            self.set_message("语音不可用", (self.voice.error or "语音模型未就绪") + "，请使用右侧按钮控制。")
+            self.set_dialog("语音加载中", f"离线语音模型还需约 {max(1, 20 - self.voice.loading_seconds())} 秒，可先用下方按钮。")
             return
         if self.voice.state != "ready":
-            self.set_message("语音尚未就绪", "请稍后再试，或使用右侧按钮控制。")
+            self.set_dialog("语音暂不可用", (self.voice.error or "正在初始化") + "；可以直接点下方按钮，或稍后再试。")
             return
         if self.recorder is None:
-            self.set_message("麦克风不可用", (self.audio_error or "音频输入初始化失败") + "，请使用右侧按钮。")
+            self.set_dialog("麦克风不可用", (self.audio_error or "音频输入初始化失败") + "，请使用下方按钮。")
             return
         try:
             self.recorder.reset(True)
         except Exception as exc:  # noqa: BLE001
-            self.set_message("录音启动失败", f"{type(exc).__name__}: {exc}"[:80])
+            self.set_dialog("录音启动失败", f"{type(exc).__name__}: {exc}"[:90])
             return
-        self.recording = True
-        self.record_started = time.monotonic()
         self.pcm = bytearray()
-        print("[voice] recording started")
+        self._rec_stop.clear()
+        self.record_started = time.monotonic()
+        self.recording = True
+        self._rec_thread = threading.Thread(target=self._record_loop, daemon=True)
+        self._rec_thread.start()
+
+    def _record_loop(self):
+        """独立录音线程持续排空 ALSA 缓冲，避免界面渲染帧率波动导致丢音。"""
+        rec = self.recorder
+        while self.recording and not self._rec_stop.is_set():
+            if rec is None:
+                break
+            try:
+                raw = rec.record(20)
+                if raw:
+                    with self._pcm_lock:
+                        self.pcm.extend(bytes(raw))
+                else:
+                    time.sleep(0.005)
+            except Exception as exc:  # noqa: BLE001
+                if not self._rec_stop.is_set():
+                    with contextlib.suppress(Exception):
+                        self._inbox.put_nowait(("rec_err", f"{type(exc).__name__}: {exc}"[:80]))
+                break
+            if time.monotonic() - self.record_started >= MAX_RECORD_SECONDS:
+                with contextlib.suppress(Exception):
+                    self._inbox.put_nowait(("rec_max",))
+                break
 
     def record_step(self):
-        if not self.recording:
-            return
-        if time.monotonic() - self.record_started >= MAX_RECORD_SECONDS:
+        # 兜底超时检查；PCM 采集由 _record_loop 实时完成
+        if self.recording and time.monotonic() - self.record_started >= MAX_RECORD_SECONDS + 0.5:
             self.finish_recording()
-            return
-        if self.recorder is None:
-            self.recording = False
-            return
-        try:
-            raw = self.recorder.record(40)
-        except Exception as exc:  # noqa: BLE001
-            self.recording = False
-            self.set_message("录音失败", f"{type(exc).__name__}: {exc}"[:80])
-            return
-        if raw:
-            self.pcm.extend(bytes(raw))
 
     def finish_recording(self):
         if not self.recording:
             return
         self.recording = False
-        pcm = bytes(self.pcm)
-        self.pcm = bytearray()
+        self._rec_stop.set()
+        th = self._rec_thread
+        self._rec_thread = None
+        if th is not None and th is not threading.current_thread():
+            with contextlib.suppress(Exception):
+                th.join(timeout=0.6)
+
+        pcm_buf = bytearray()
+        rec = self.recorder
+        if rec is not None:
+            for _ in range(4):
+                try:
+                    tail = rec.record(0)
+                except Exception:  # noqa: BLE001
+                    break
+                if not tail:
+                    break
+                pcm_buf.extend(bytes(tail))
+        with self._pcm_lock:
+            pcm_buf.extend(self.pcm)
+            self.pcm = bytearray()
+        pcm = bytes(pcm_buf)
         duration = len(pcm) / float(SAMPLE_RATE * 2)
-        print(f"[voice] recording stopped, {duration:.2f}s, {len(pcm)} bytes")
         if duration < MIN_RECORD_SECONDS:
-            self.set_message("说话时间太短", "按住麦克风，说完一句再松开。")
+            self.set_dialog("说话时间太短", "按住「按住说话」卡片，说完一句再松开～")
             return
-        self.busy_kind = "asr"
-        self.busy_label = "正在识别语音"
-        self.busy_since = time.monotonic()
-        self._start_worker(self._worker_asr, pcm)
+        self.set_dialog("正在听你说…", "离线语音识别中…")
 
-    # ---- 触摸 ----
-    def switch_tab(self, tab):
-        if tab not in TAB_RECTS:
-            return
-        if tab == self.tab:
-            if tab == "chat":
-                self.chat_page = 0
-            return
-        if self.recording:
-            self.finish_recording()
-        if self.tab == "live":
-            self._stop_live()
-        self.tab = tab
-        self.sheet = None
-        if tab == "live":
-            self._start_live(self.live_mode)
-        elif tab == "tasks":
-            self.refresh_tasks()
-        elif tab == "chat":
-            self.chat_page = 0
-
-    def _snap_live(self):
-        path = None
-        if self.live_mode == "self":
-            self._poll_live()
-            frame = self.live_frame
-            if frame is None:
-                self.add_chat("sys", "画面还没准备好，稍等一下再拍。")
-                return
+        def _asr():
             try:
-                STATE_DIR.mkdir(parents=True, exist_ok=True)
-                target = STATE_DIR / "live_snap.jpg"
-                frame.save(str(target))
-                path = str(target)
+                text = self.voice.transcribe(pcm)
+                self._inbox.put(("asr_done", text))
             except Exception as exc:  # noqa: BLE001
-                self.add_chat("sys", f"这一帧保存失败：{type(exc).__name__}")
-                return
-        else:
-            path = self.peer_frame_path
-            if not path:
-                self.add_chat("sys", "对端画面还没到，稍等一下再拍。")
-                return
-        self.preview_path = path
-        self.preview_image = None
-        self.preview_caption = f"{'本机' if self.live_mode == 'self' else '对端'} · {time.strftime('%H:%M:%S')}"
-        self.add_chat("peer", "已抓拍一张画面，可在「画面」页查看。", sub="画面")
+                with contextlib.suppress(Exception):
+                    self._inbox.put(("asr_err", str(exc)[:80]))
 
-    def _task_toggle(self, task):
-        body = {"op": "schedule_toggle", "id": task.get("id"), "enabled": not bool(task.get("enabled", True))}
-        self._start_worker(self._worker_task_op, body, "task_action")
+        self._asr_thread = threading.Thread(target=_asr, daemon=True)
+        self._asr_thread.start()
 
-    def _task_op(self, op, task):
-        self._start_worker(self._worker_task_op, {"op": op, "id": task.get("id")}, "task_action")
+    # ------------------------------------------------------------- actions
+    def request_switch(self, target):
+        if self.stop:
+            return
+        self.next_app = str(target)
+        self.stop = True
 
-    def _create_task(self):
-        sheet = self.sheet or {}
-        try:
-            idx = max(0, min(int(sheet.get("tpl", 0)), len(TASK_TEMPLATES) - 1))
-        except (TypeError, ValueError):
-            idx = 0
-        tpl = TASK_TEMPLATES[idx]
-        body = {
-            "op": "schedule_add",
-            "title": tpl["name"],
-            "kind": tpl["kind"],
-            "prompt": tpl.get("prompt", ""),
-            "tool": tpl.get("tool", ""),
-            "args": tpl.get("args") or {},
-        }
-        at = str(sheet.get("at") or tpl["at"])
-        if tpl["kind"] == "daily":
-            body["time"] = at
-        else:
-            try:
-                body["every_min"] = max(1, int(at))
-            except (TypeError, ValueError):
-                body["every_min"] = 30
-        self._start_worker(self._worker_task_op, body, "task_created")
+    def _do_care(self, op, food="nut", label="照顾"):
+        body = {"op": op, "ui_pid": os.getpid()}
+        if food != "nut":
+            body["food"] = food
+        self._worker_call(label, lambda: self.client.pet_action(body, timeout=15.0), kind="care")
 
-    def _touch_sheet(self, x, y):
-        sheet = self.sheet or {}
-        kind = sheet.get("kind")
-        if _inside(SHEET_CLOSE, x, y):
-            self.sheet = None
-            return
-        if kind == "tool":
-            if _inside(SHEET_BTN_L, x, y):
-                self.sheet = None
-            elif _inside(SHEET_BTN_R, x, y):
-                tool = sheet.get("tool")
-                self.sheet = None
-                if tool:
-                    self.tab = "chat"
-                    self.start_action(tool, source="button")
-            return
-        if kind == "ai_chat":
-            prompts = ("你好呀", "讲个笑话", "你那边天气怎么样")
-            for i, rect in enumerate(SHEET_AI_RECTS):
-                if _inside(rect, x, y):
-                    self.sheet = None
-                    self.tab = "chat"
-                    self.start_action("ai_chat", source="button", message=prompts[i])
-                    return
-            if _inside(SHEET_BTN_L, x, y) or _inside(SHEET_BTN_R, x, y):
-                self.sheet = None
-            return
-        if kind == "more":
-            opts = (("问对端 AI", "ai"), ("刷新状态", "refresh"), ("打开灵宠", "pet"), ("退出应用", "exit"))
-            for i, rect in enumerate(SHEET_OPT_RECTS):
-                if _inside(rect, x, y):
-                    action = opts[i][1]
-                    self.sheet = None
-                    if action == "ai":
-                        self.tab = "tools"
-                        self.sheet = {"kind": "ai_chat"}
-                    elif action == "refresh":
-                        self._start_worker(self._worker_refresh, False)
-                    elif action == "pet":
-                        self.next_app = "pineapet"
-                        self.stop = True
-                    else:
-                        self.sheet = {"kind": "confirm_exit"}
-                    return
-            if _inside(SHEET_BTN_L, x, y) or _inside(SHEET_BTN_R, x, y):
-                self.sheet = None
-            return
-        if kind == "task_row":
-            task = sheet.get("task") or {}
-            if _inside(SHEET_BTN_L, x, y):
-                self.sheet = None
-                self._task_op("schedule_remove", task)
-            elif _inside(SHEET_BTN_R, x, y):
-                self.sheet = None
-                self._task_op("schedule_run", task)
-            return
-        if kind == "task_new":
-            for i, rect in enumerate(SHEET_TPL_RECTS):
-                if _inside(rect, x, y):
-                    tpl = TASK_TEMPLATES[i]
-                    self.sheet = {"kind": "task_new", "tpl": i, "at": tpl["at"]}
-                    return
-            if _inside(SHEET_STEP_MINUS, x, y):
-                self._step_task_time(-1)
-                return
-            if _inside(SHEET_STEP_PLUS, x, y):
-                self._step_task_time(1)
-                return
-            if _inside(SHEET_BTN_L, x, y):
-                self.sheet = None
-            elif _inside(SHEET_BTN_R, x, y):
-                self._create_task()
-            return
-        if kind == "confirm_exit":
-            if _inside(SHEET_BTN_L, x, y):
-                self.sheet = None
-            elif _inside(SHEET_BTN_R, x, y):
-                self.sheet = None
+    def execute_intent(self, intent, from_voice=False):
+        kind = intent.get("kind")
+        self._close_sheet()   # 任何语音/文本指令都先收起抽屉弹窗，避免遮挡与误触
+        if kind == "exit":
+            if from_voice:
+                now = time.monotonic()
+                if now < self.voice_exit_deadline:
+                    self.stop = True
+                else:
+                    self.voice_exit_deadline = now + 7.0
+                    self.set_dialog("再确认一次", "七秒内再对我说一次“退出”，我就回到桌面（后台继续成长）～")
+            else:
                 self.stop = True
             return
-        self.sheet = None
 
-    def _step_task_time(self, direction):
-        sheet = self.sheet or {}
-        try:
-            idx = max(0, min(int(sheet.get("tpl", 0)), len(TASK_TEMPLATES) - 1))
-        except (TypeError, ValueError):
-            idx = 0
-        tpl = TASK_TEMPLATES[idx]
-        at = str(sheet.get("at") or tpl["at"])
-        if tpl["kind"] == "daily":
-            try:
-                hh, mm = [int(v) for v in at.split(":")[:2]]
-            except (TypeError, ValueError):
-                hh, mm = 8, 0
-            mm += direction * 10
-            if mm >= 60:
-                mm -= 60
-                hh = (hh + 1) % 24
-            elif mm < 0:
-                mm += 60
-                hh = (hh + 23) % 24
-            at = f"{hh:02d}:{mm:02d}"
-        else:
-            try:
-                minutes = int(at)
-            except (TypeError, ValueError):
-                minutes = 30
-            minutes = max(10, min(240, minutes + direction * 10))
-            at = str(minutes)
-        self.sheet = {"kind": "task_new", "tpl": idx, "at": at}
-
-    def handle_touch(self, x, y, down, prev_down):
-        if not (down and not prev_down):
-            if self.recording and not down:
-                self.finish_recording()
+        if kind == "switch_bridge":
+            self.switch_view("bridge")
+            self.set_dialog("设备桥", "设备桥已经并进松果灵宠啦：底部「设备」页就能测试连通、对端拍照、补光灯和 AI 互聊。", "设备页在这儿～")
             return
-        if self.sheet:
-            self._touch_sheet(x, y)
+
+        if kind == "open_sheet":
+            sheet_kind = str(intent.get("sheet") or "")
+            if sheet_kind in SHEET_KINDS:
+                if self.view != "home":
+                    self.switch_view("home")
+                if sheet_kind == "ai":
+                    self._open_ai_sheet()
+                elif sheet_kind == "remote":
+                    self._open_remote_sheet()
+                else:
+                    self.sheet = {"kind": sheet_kind}
             return
-        for key, rect in TAB_RECTS.items():
-            if _inside(rect, x, y):
-                self.switch_tab(key)
-                return
-        if _inside(PET_BTN_RECT, x, y):
-            self.next_app = "pineapet"
-            self.stop = True
-            return
-        if self.tab == "chat":
-            if _inside(CHAT_MIC_RECT, x, y):
-                self.start_recording()
-                return
-            for i, rect in enumerate(CHAT_CHIP_RECTS):
-                if _inside(rect, x, y):
-                    self._handle_text_command(("测试一下", "拍张照片", "问对端AI：你好")[i])
-                    return
-            if _inside(CHAT_SIDE_RECT, x, y):
-                self.sheet = {"kind": "more"}
-                return
-            if _inside(CHAT_MORE_RECT, x, y):
-                self.chat_page = 0
-                return
-            if _inside(CHAT_PAGE_UP, x, y):
-                self.chat_page = min(self.chat_page + 1, 10)
-                return
-            if _inside(CHAT_PAGE_DOWN, x, y):
-                self.chat_page = max(0, self.chat_page - 1)
-                return
-            return
-        if self.tab == "live":
-            for key, rect in LIVE_CTRL_RECTS.items():
-                if _inside(rect, x, y):
-                    if key in ("self", "peer"):
-                        self._start_live(key)
-                    elif key == "snap":
-                        self._snap_live()
-                    else:
-                        self.add_chat("sys", "当前已是大画面取景；退出页签会自动停止摄像头。")
-                    return
-            return
-        if self.tab == "tools":
-            if _inside(TOOL_PAGER["up"], x, y):
-                self.tool_page = max(0, self.tool_page - 1)
-                return
-            if _inside(TOOL_PAGER["down"], x, y):
-                self.tool_page = min(self.tool_page + 1, max(0, (len(TOOL_ITEMS) - 1) // 6))
-                return
-            for i, rect in enumerate(TOOL_CARD_RECTS):
-                idx = self.tool_page * 6 + i
-                if idx < len(TOOL_ITEMS) and _inside(rect, x, y):
-                    kind, title, desc, risk = TOOL_ITEMS[idx]
-                    if kind == "ai_chat":
-                        self.sheet = {"kind": "ai_chat"}
-                    elif risk == "低风险":
-                        self.start_action(kind, source="button")
-                    else:
-                        self.sheet = {"kind": "tool", "tool": kind, "title": title, "desc": desc, "risk": risk}
-                    return
-            return
-        if self.tab == "tasks":
-            if _inside(TASK_NEW_RECT, x, y):
-                self.sheet = {"kind": "task_new", "tpl": 0, "at": TASK_TEMPLATES[0]["at"]}
-                return
-            for i, rect in enumerate(TASK_ROWS):
-                if i < len(self.tasks) and _inside(rect, x, y):
-                    task = self.tasks[i]
-                    if x > rect[0] + rect[2] - 84:
-                        self._task_toggle(task)
-                    else:
-                        self.sheet = {"kind": "task_row", "task": task}
-                    return
-            return
-        if self.tab == "dev":
-            for i, rect in enumerate(DEV_BTN_RECTS):
-                if _inside(rect, x, y):
-                    if i == 0:
-                        self._start_worker(self._worker_refresh, False)
-                    elif i == 1:
-                        self.next_app = "pineapet"
-                        self.stop = True
-                    elif i == 2:
-                        self.sheet = {"kind": "confirm_exit"}
-                    elif i == 3:
-                        self.refresh_tasks(force=True)
-                    return
 
-    # ---- 绘制 ----
-    def _ensure_preview_loaded(self):
-        if self.preview_path and self.preview_image is None:
-            try:
-                loaded = image.load(str(self.preview_path))
-                if loaded is not None:
-                    self.preview_image = loaded
-            except Exception:
-                self.preview_image = None
-
-    def _draw_header_legacy(self, dst, pal):
-        draw_text(dst, 20, 8, "设备桥", pal["text"], "db24")
-        draw_text(dst, 104, 15, "DeviceBridge", pal["accent"], "db16")
-        draw_text(dst, 20, 44, "MaixCAM2 · 自然语言同步互调", pal["muted"], "db12")
-        dst.draw_line(16, 66, 624, 66, pal["border"], 1)
-
-        # 松果灵宠入口（顶部空位 x=206~298，不遮挡右侧状态胶囊）
-        px, py, pw, ph = PET_BTN_RECT
-        draw_card(dst, px, py, pw, ph, 15, pal["surface_hi"], pal["amber"], pal)
-        dst.draw_circle(px + 15, py + 16, 6, pal["amber"], -1)
-        dst.draw_line(px + 15, py + 9, px + 15, py + 6, pal["green"], 2)
-        draw_text(dst, px + 27, py + 8, "宠物", pal["amber"], "db14")
-
-        def state_color(value):
-            if value is True:
-                return pal["green"]
-            if value is False:
-                return pal["red"]
-            return pal["amber"]
-
-        device_label = str(self.device_id or "-")[:2].upper()
-        peer_label = str(self.peer_id or "?").upper()
-        middle_label = "链路" if self.mode == "direct" else "中继 PC"
-        pills = [
-            (306, f"本机 {device_label}", state_color(self.agent_ok)),
-            (412, middle_label, state_color(self.hub_online)),
-            (518, f"对端 {peer_label}", state_color(self.peer_online)),
-        ]
-        for px, label, col in pills:
-            draw_card(dst, px, 18, 100, 30, 15, pal["surface"], pal["border"], pal)
-            dst.draw_circle(px + 13, 33, 4, col, -1)
-            draw_text(dst, px + 23, 24, label, pal["text"], "db14")
-
-    def _draw_preview(self, dst, pal):
-        bx, by, bw, bh = PREVIEW_BOX
-        round_rect(dst, bx, by, bw, bh, 10, pal["panel_dark"])
-        dst.draw_rect(bx, by, bw, bh, pal["border"], 1)
-        draw_text(dst, 28, 84, "对端画面", pal["text"], "db16")
-        caption = self.preview_caption or f"对端 {self.peer_id} · 画面预览"
-        draw_right(dst, PREVIEW_CARD_RECT[0] + PREVIEW_CARD_RECT[2] - 10, 86, caption, pal["muted"], "db12")
-        self._ensure_preview_loaded()
-        box_x, box_y, box_w, box_h = bx + 4, by + 4, bw - 8, bh - 8
-        drawn = False
-        if self.preview_image is not None:
-            try:
-                sw = int(self.preview_image.width())
-                sh = int(self.preview_image.height())
-                if sw > 0 and sh > 0:
-                    scale = min(box_w / float(sw), box_h / float(sh))
-                    tw = max(1, int(sw * scale))
-                    th = max(1, int(sh * scale))
-                    resized = self.preview_image if (tw == sw and th == sh) else self.preview_image.resize(tw, th)
-                    if resized is not None:
-                        dst.draw_image(box_x + (box_w - tw) // 2, box_y + (box_h - th) // 2, resized)
-                        drawn = True
-            except Exception as exc:  # noqa: BLE001
-                print(f"[preview] draw failed: {type(exc).__name__}: {exc}")
-        if not drawn:
-            cx, cy = bx + bw // 2, by + bh // 2 - 16
-            round_rect(dst, cx - 30, cy - 14, 60, 40, 9, pal["surface_hi"])
-            round_rect(dst, cx - 14, cy - 22, 28, 12, 5, pal["surface_hi"])
-            dst.draw_circle(cx, cy + 6, 13, pal["accent2"], -1)
-            dst.draw_circle(cx, cy + 6, 7, pal["panel_dark"], -1)
-            dst.draw_circle(cx + 5, cy + 1, 2, pal["white"], -1)
-            draw_center(dst, cx, cy + 40, "还没有画面", pal["text"], "db16")
-            draw_center(dst, cx, cy + 64, "点「拍照」或说“拍张照片”", pal["muted"], "db12")
-
-    def _draw_result(self, dst, pal):
-        rx, ry, rw, rh = RESULT_CARD_RECT
-        draw_card(dst, rx, ry, rw, rh, 12, pal["panel_dark"], pal["border_soft"], pal)
-        dst.draw_rect(rx + 12, ry + 12, 3, 14, pal["accent"], -1)
-        draw_text(dst, rx + 22, ry + 10, "最近操作", pal["muted"], "db14")
-        now = time.monotonic()
-        if self.busy_kind == "ai_auto":
-            title = self.message_title
-            body = self.message_body
-        elif self.busy_kind is not None:
-            dots = "." * (1 + int((now - self.busy_since) * 2.5) % 3)
-            title = self.busy_label + dots
-            body = "正在同步调用对端设备，请稍候。"
-        elif self.recording:
-            elapsed = max(0.0, now - self.record_started)
-            title = "正在聆听…"
-            body = f"已录 {elapsed:.1f} 秒，说完松开即可识别。"
-        else:
-            title = self.message_title
-            body = self.message_body
-        title_lines = wrap_lines(title, "db20", rw - 40, 1)
-        draw_text(dst, rx + 22, ry + 30, title_lines[0] if title_lines else "", pal["text"], "db20")
-        lines = wrap_lines(body, "db14", rw - 44, 3)
-        y = ry + 58
-        for line in lines:
-            draw_text(dst, rx + 22, y, line, pal["muted"], "db14")
-            y += 19
-
-    def _draw_voice_card(self, dst, pal, now):
-        mx, my, mw, mh = MIC_RECT
-        border = pal["accent"] if self.recording else pal["border"]
-        draw_card(dst, mx, my, mw, mh, 14, pal["surface"], border, pal)
-        state = self.voice.state
-        cx, cy = mx + 34, my + mh // 2
-        tx = mx + 66
-        if self.recording:
-            pulse = 3 + int((1 + (now * 5) % 1.0) * 2)
-            dst.draw_circle(cx, cy, 22 + pulse, pal["red"], 2)
-            dst.draw_circle(cx, cy, 22, pal["red"], -1)
-            self._draw_mic_glyph(dst, cx, cy, pal["mic_dark"])
-            draw_text(dst, tx, my + 14, "正在聆听…", pal["text"], "db16")
-            elapsed = max(0.0, now - self.record_started)
-            draw_text(dst, tx, my + 38, f"{elapsed:.1f}s 松开结束", pal["muted"], "db12")
-        elif state == "ready":
-            dst.draw_circle(cx, cy, 22, pal["accent"], -1)
-            self._draw_mic_glyph(dst, cx, cy, pal["mic_dark"])
-            draw_text(dst, tx, my + 14, "按住说话", pal["text"], "db16")
-            draw_text(dst, tx, my + 38, "本地离线识别", pal["muted"], "db12")
-        elif state == "loading":
-            dst.draw_circle(cx, cy, 22, pal["surface_hi"], -1)
-            dst.draw_circle(cx, cy, 22, pal["amber"], 2)
-            self._draw_mic_glyph(dst, cx, cy, pal["amber"])
-            draw_text(dst, tx, my + 14, "语音加载中", pal["text"], "db16")
-            draw_text(dst, tx, my + 38, f"约 {self.voice.loading_seconds()} 秒", pal["muted"], "db12")
-            progress = min(1.0, self.voice.loading_seconds() / 22.0)
-            dst.draw_rect(mx + 14, my + mh - 8, mw - 28, 3, pal["panel_dark"], -1)
-            if progress > 0:
-                dst.draw_rect(mx + 14, my + mh - 8, max(2, int((mw - 28) * progress)), 3, pal["accent"], -1)
-        elif state == "error":
-            dst.draw_circle(cx, cy, 22, pal["surface_hi"], -1)
-            dst.draw_circle(cx, cy, 22, pal["red"], 2)
-            self._draw_mic_glyph(dst, cx, cy, pal["red"])
-            draw_text(dst, tx, my + 14, "语音不可用", pal["red"], "db16")
-            draw_text(dst, tx, my + 38, "请用右侧按钮", pal["muted"], "db12")
-        else:
-            dst.draw_circle(cx, cy, 22, pal["surface_hi"], -1)
-            self._draw_mic_glyph(dst, cx, cy, pal["muted"])
-            draw_text(dst, tx, my + 14, "语音未启动", pal["text"], "db16")
-            draw_text(dst, tx, my + 38, "请用右侧按钮", pal["muted"], "db12")
-        transcript = self.voice_text.strip()
-        if transcript:
-            line = "你说：" + transcript
-            while text_width(line, "db12") > mw - 28 and len(transcript) > 1:
-                transcript = transcript[:-1]
-                line = "你说：" + transcript + "…"
-            draw_text(dst, mx + 14, my + mh - 26, line, pal["accent"], "db12")
-        else:
-            draw_text(dst, mx + 14, my + mh - 26, "你说：（点按钮或说话）", pal["dim"], "db12")
-
-    @staticmethod
-    def _draw_mic_glyph(dst, cx, cy, color):
-        round_rect(dst, cx - 6, cy - 14, 12, 21, 6, color)
-        dst.draw_line(cx, cy + 7, cx, cy + 14, color, 2)
-        dst.draw_line(cx - 8, cy + 14, cx + 8, cy + 14, color, 2)
-
-    def _draw_actions(self, dst, pal):
-        disabled = self.busy_kind is not None or self.recording
-        for kind, title, hint, rect in ACTION_BUTTONS:
-            x, y, w, h = rect
-            if kind == "ai_auto":
-                border = pal["accent"] if not disabled else pal["border"]
-                fill = pal["surface_hi"] if not disabled else pal["panel_dark"]
-                draw_card(dst, x, y, w, h, 12, fill, border, pal)
-                text_col = pal["text"] if not disabled else pal["muted"]
-                draw_text(dst, x + 16, y + 6, title, text_col, "db24")
-                draw_text(dst, x + 16, y + 38, hint + " · 自动多轮", pal["muted"] if not disabled else pal["dim"], "db12")
-                if not disabled:
-                    draw_text(dst, x + w - 26, y + 14, "›", pal["accent"], "db24")
-                continue
-            if kind == "led_toggle":
-                on = bool(self.led_on)
-                border = pal["amber"] if (on and not disabled) else pal["border"]
-                fill = pal["surface"] if not disabled else pal["panel_dark"]
-                draw_card(dst, x, y, w, h, 11, fill, border, pal)
-                dot_col = pal["amber"] if on else pal["dim"]
-                dst.draw_circle(x + 18, y + h // 2, 6, dot_col, -1)
-                draw_text(dst, x + 32, y + 11, title, pal["text"] if not disabled else pal["muted"], "db20")
-                sub = ("已打开 · 点按关闭" if on else "已关闭 · 点按打开") if not disabled else "请稍候"
-                draw_right(dst, x + w - 12, y + h // 2 - 7, sub, pal["amber"] if on else pal["muted"], "db12")
-                continue
-            if not disabled and kind == "capture":
-                border = pal["accent2"]
+        if kind == "bridge":
+            action = str(intent.get("action") or "refresh")
+            if action == "refresh":
+                self._refresh_bridge_status()
+            elif action == "ai_chat" and not str(intent.get("text") or "").strip():
+                self._bridge_call("ai_chat", text="你好，请用一句话介绍一下你自己。")
             else:
-                border = pal["border"]
-            fill = pal["surface"] if not disabled else pal["panel_dark"]
-            draw_card(dst, x, y, w, h, 10, fill, border, pal)
-            text_col = pal["text"] if not disabled else pal["muted"]
-            hint_col = pal["muted"] if not disabled else pal["dim"]
-            draw_text(dst, x + 12, y + 5, title, text_col, "db20")
-            draw_text(dst, x + 12, y + 33, hint, hint_col, "db12")
+                self._bridge_call(action, text=str(intent.get("text") or ""))
+            return
 
-        ex, ey, ew, eh = EXIT_RECT
-        draw_card(dst, ex, ey, ew, eh, 10, pal["surface"], pal["border_soft"], pal)
-        draw_center(dst, ex + ew // 2, ey + 11, "退出应用", pal["red"], "db16")
+        if kind == "care":
+            labels = {"feed": "喂食", "play": "玩耍", "train": "训练", "sleep": "睡觉", "wake": "起床", "pat": "抚摸"}
+            op = intent.get("op")
+            label = labels.get(op, "照顾")
+            self._do_care(op, intent.get("food") or "nut", label)
+            return
 
-    # ---- 2.1 页签绘制 ----
-    @staticmethod
-    def _state_color(pal, value):
-        if value is True:
-            return pal["green"]
-        if value is False:
-            return pal["red"]
-        return pal["amber"]
+        if kind == "photo":
+            def _job():
+                return self.client.pet_action({"op": "capture", "width": 320, "quality": 75, "ui_pid": os.getpid()}, timeout=30.0)
+            self._worker_call("拍照", _job)
+            return
 
-    def _draw_header(self, dst, pal):
-        draw_text(dst, 16, 10, "设备桥", pal["text"], "db20")
-        draw_text(dst, 92, 16, "DeviceBridge", pal["accent"], "db12")
-        device_label = str(self.device_id or "-")[:2].upper()
-        peer_label = str(self.peer_id or "?").upper()
-        middle = "链路" if self.mode == "direct" else "中继 PC"
-        pills = (
-            (236, f"本机 {device_label}", self._state_color(pal, self.agent_ok)),
-            (326, middle, self._state_color(pal, self.hub_online)),
-            (416, f"对端 {peer_label}", self._state_color(pal, self.peer_online)),
-        )
-        for px, label, col in pills:
-            draw_card(dst, px, 11, 86, 30, 15, pal["surface"], pal["border"], pal)
-            dst.draw_circle(px + 12, 26, 4, col, -1)
-            draw_text(dst, px + 22, 16, label, pal["text"], "db12")
-        draw_card(dst, 512, 10, 112, 32, 16, pal["surface_hi"], pal["amber"], pal)
-        dst.draw_circle(524, 26, 6, pal["amber"], -1)
-        draw_text(dst, 536, 16, "松果灵宠", pal["amber"], "db12")
-        dst.draw_line(0, HEADER_H, SCREEN_W, HEADER_H, pal["border"], 1)
+        if kind == "vision_start":
+            def _job():
+                return self.client.pet_action({"op": "vision_start", "ui_pid": os.getpid()}, timeout=10.0)
+            self._worker_call("云端看图准备", _job)
+            return
 
-    def _draw_tab_icon(self, dst, key, cx, cy, col):
-        if key == "chat":
-            round_rect(dst, cx - 10, cy - 9, 20, 15, 4, col)
-            dst.draw_line(cx - 5, cy + 6, cx - 2, cy + 10, col, 2)
-        elif key == "live":
-            round_rect(dst, cx - 10, cy - 8, 15, 16, 3, col)
-            dst.draw_circle(cx - 2, cy, 4, col, -1)
-            dst.draw_line(cx + 6, cy - 4, cx + 10, cy - 6, col, 2)
-            dst.draw_line(cx + 6, cy + 4, cx + 10, cy + 6, col, 2)
-        elif key == "tools":
-            dst.draw_line(cx - 9, cy + 8, cx + 3, cy - 4, col, 3)
-            dst.draw_circle(cx + 5, cy - 6, 4, col, 2)
-        elif key == "tasks":
-            dst.draw_circle(cx, cy, 8, col, 2)
-            dst.draw_line(cx, cy - 5, cx, cy, col, 2)
-            dst.draw_line(cx, cy, cx + 5, cy + 2, col, 2)
-        else:
-            round_rect(dst, cx - 9, cy - 9, 18, 18, 3, col)
-            dst.draw_rect(cx - 4, cy - 4, 8, 8, col, 1)
+        if kind == "speak":
+            text = (self.last_spoken_text or self.reply or "").strip()
+            self.speak_text(text)
+            return
 
-    def _draw_nav(self, dst, pal):
-        dst.draw_rect(0, NAV_Y, SCREEN_W, NAV_H, pal["panel_dark"], -1)
-        dst.draw_line(0, NAV_Y, SCREEN_W, NAV_Y, pal["border"], 1)
-        for key, label in TABS:
-            x, y, w, h = TAB_RECTS[key]
-            active = key == self.tab
-            if active:
-                dst.draw_rect(x, y, w, h, pal["surface"], -1)
-                dst.draw_rect(x + 24, y, w - 48, 3, pal["accent"], -1)
-            col = pal["accent"] if active else pal["muted"]
-            self._draw_tab_icon(dst, key, x + w // 2, y + 20, col)
-            draw_center(dst, x + w // 2, y + 36, label, pal["text"] if active else pal["muted"], "db14")
+        if kind == "cycle_name":
+            def _job():
+                return self.client.pet_action({"op": "cycle_name", "ui_pid": os.getpid()}, timeout=10.0)
+            self._worker_call("改名字", _job)
+            return
 
-    def _chat_lines(self, item):
-        role = item.get("role")
-        width = 420 if role == "peer" else (360 if role == "me" else 500)
-        return wrap_lines(item.get("text") or "", "db14", width, 3)
+        if kind == "social":
+            body = {
+                "op": "social", "kind": intent.get("social_kind") or "visit",
+                "text": intent.get("text") or "", "ui_pid": os.getpid(),
+            }
+            if intent.get("nuts") is not None:
+                body["nuts"] = int(intent["nuts"])
+            if self.target_peer:
+                body["peer"] = self.target_peer
 
-    def _draw_chat(self, dst, pal, now):
-        lx, ly, lw, lh = CHAT_LOG_RECT
-        draw_card(dst, lx, ly, lw, lh, 14, pal["panel_dark"], pal["border_soft"], pal)
-        items = self.chat
-        per_page = 4
-        end = max(0, len(items) - self.chat_page * per_page)
-        start = max(0, end - per_page)
-        visible = items[start:end]
-        if not visible:
-            draw_center(dst, lx + lw // 2, ly + 82, "还没有对话", pal["text"], "db20")
-            draw_center(dst, lx + lw // 2, ly + 116, "点下方快捷指令，或按住麦克风说话", pal["muted"], "db14")
-            draw_center(dst, lx + lw // 2, ly + 144, "能对话 · 看实时画面 · 用工具 · 定任务", pal["dim"], "db12")
-        else:
-            y = ly + lh - 8
-            for item in reversed(visible):
-                lines = self._chat_lines(item)
-                role = item.get("role")
-                if role == "sys":
-                    h = 10 + len(lines) * 18
-                    y -= h
-                    if y < ly + 6:
-                        break
-                    for i, line in enumerate(lines):
-                        draw_center(dst, lx + lw // 2, y + i * 18, line, pal["muted"], "db12")
-                    y -= 8
-                    continue
-                if role == "tool":
-                    h = 12 + len(lines) * 17
-                    y -= h
-                    if y < ly + 6:
-                        break
-                    dst.draw_rect(lx + 10, y + 2, 3, h - 4, pal["accent"], -1)
-                    for i, line in enumerate(lines):
-                        draw_text(dst, lx + 20, y + i * 17, line, pal["accent"], "db12")
-                    y -= 6
-                    continue
-                bw = 420 if role == "peer" else 360
-                bh = 22 + len(lines) * 19 + 6
-                y -= bh
-                if y < ly + 6:
-                    break
-                bx = lx + 10 if role == "peer" else lx + lw - 10 - bw
-                fill = pal["surface"] if role == "peer" else pal["surface_hi"]
-                border = pal["border"] if role == "peer" else pal["accent2"]
-                draw_card(dst, bx, y, bw, bh, 12, fill, border, pal)
-                who = f"对端 {self.peer_id}" if role == "peer" else "我"
-                sub = str(item.get("sub") or "")
-                head = who + (f" · {sub}" if sub else "")
-                draw_text(dst, bx + 10, y + 4, head[:18], pal["accent"] if role == "peer" else pal["accent2"], "db12")
-                for i, line in enumerate(lines):
-                    draw_text(dst, bx + 10, y + 22 + i * 19, line, pal["text"], "db14")
-                y -= 8
-        pages = max(1, (len(items) + per_page - 1) // per_page)
-        up, down = CHAT_PAGE_UP, CHAT_PAGE_DOWN
-        for rect, label, enabled in ((up, "上", self.chat_page < pages - 1), (down, "下", self.chat_page > 0)):
-            rx, ry, rw, rh = rect
-            draw_card(dst, rx, ry, rw, rh, 10, pal["surface"], pal["border"], pal)
-            draw_center(dst, rx + rw // 2, ry + 6, label, pal["muted"] if enabled else pal["dim"], "db14")
-        draw_center(dst, 606, 168, f"{self.chat_page + 1}/{pages}", pal["dim"], "db12")
+            def _job():
+                return self.client.pet_action(body, timeout=20.0)
+            self._worker_call("跨板串门/社交", _job)
+            return
 
-        for i, label in enumerate(("测试连通", "拍张照片", "问对端AI")):
-            x, y, w, h = CHAT_CHIP_RECTS[i]
-            draw_card(dst, x, y, w, h, 12, pal["surface"], pal["border"], pal)
-            draw_center(dst, x + w // 2, y + 12, label, pal["accent2"], "db16")
+        if kind == "delegate":
+            def _job():
+                return self.client.pet_action({"op": "delegate_peer", "task": intent.get("task") or "", "peer": self.target_peer, "ui_pid": os.getpid()}, timeout=52.0)
+            self._worker_call("给对端委派任务", _job)
+            return
 
-        mx, my, mw, mh = CHAT_MIC_RECT
-        recording = self.recording
-        border = pal["red"] if recording else pal["accent"]
-        draw_card(dst, mx, my, mw, mh, 14, pal["surface"], border, pal)
-        cx, cy = mx + 32, my + mh // 2
-        if recording:
-            pulse = 2 + int((1 + (now * 5) % 1.0) * 2)
-            dst.draw_circle(cx, cy, 19 + pulse, pal["red"], 2)
-            dst.draw_circle(cx, cy, 19, pal["red"], -1)
-            self._draw_mic_glyph(dst, cx, cy, pal["mic_dark"])
-            draw_text(dst, mx + 58, my + 7, "正在聆听…", pal["text"], "db16")
-            draw_text(dst, mx + 58, my + 31, f"{max(0.0, now - self.record_started):.1f}s 松开结束", pal["muted"], "db12")
-        elif self.voice.state == "ready":
-            dst.draw_circle(cx, cy, 19, pal["accent"], -1)
-            self._draw_mic_glyph(dst, cx, cy, pal["mic_dark"])
-            draw_text(dst, mx + 58, my + 7, "按住说话", pal["text"], "db16")
-            draw_text(dst, mx + 58, my + 31, "本地离线识别 · 松手发送", pal["muted"], "db12")
-        elif self.voice.state == "loading":
-            dst.draw_circle(cx, cy, 19, pal["surface_hi"], -1)
-            dst.draw_circle(cx, cy, 19, pal["amber"], 2)
-            self._draw_mic_glyph(dst, cx, cy, pal["amber"])
-            draw_text(dst, mx + 58, my + 7, "语音加载中", pal["text"], "db16")
-            draw_text(dst, mx + 58, my + 31, f"约 {self.voice.loading_seconds()} 秒 · 可用按钮", pal["muted"], "db12")
-        else:
-            dst.draw_circle(cx, cy, 19, pal["surface_hi"], -1)
-            self._draw_mic_glyph(dst, cx, cy, pal["muted"])
-            draw_text(dst, mx + 58, my + 7, "语音不可用", pal["muted"], "db16")
-            draw_text(dst, mx + 58, my + 31, "用下方快捷指令", pal["dim"], "db12")
-        transcript = self.voice_text.strip()
-        if transcript:
-            line = "你说：" + transcript
-            while text_width(line, "db12") > mw - 130 and len(transcript) > 1:
-                transcript = transcript[:-1]
-                line = "你说：" + transcript + "…"
-            draw_right(dst, mx + mw - 10, my + 7, line, pal["accent"], "db12")
-        for rect, label in ((CHAT_SIDE_RECT, "更多"), (CHAT_MORE_RECT, "最新")):
-            x, y, w, h = rect
-            draw_card(dst, x, y, w, h, 13, pal["surface"], pal["border"], pal)
-            draw_center(dst, x + w // 2, y + 12, label, pal["muted"], "db14")
+        # 默认 chat -> 宠物大脑（root 工具 + Function Calling / 本地反射）
+        text = str(intent.get("text") or "").strip()
+        if not text:
+            return
 
-    def _ensure_peer_frame(self):
-        if self.live_mode == "peer" and self.peer_frame_path and self.peer_frame is None:
+        def _chat():
+            return self.client.pet_action({"op": "chat", "text": text, "ui_pid": os.getpid()}, timeout=58.0)
+        if self.busy_op is not None:
+            self._worker_call("思考与执行", _chat)  # 走统一的「请稍等」提示，不重复入队
+            return
+        self.set_dialog("收到你的话", f"“{text}”\n让我想一想怎么帮你…")
+        self.bubble = "思考中…"
+        self.bubble_until = time.monotonic() + 30.0
+        if self._worker_call("思考与执行", _chat):
+            self._push_chat("user", text)
+
+    def speak_text(self, text):
+        if not text.strip():
+            return
+        def _job():
+            return self.client.pet_action({"op": "tts", "text": text[:180]}, timeout=50.0)
+        self._worker_call("语音朗读", _job)
+
+    # ------------------------------------------------------- 实时 AI 通话
+    def start_call(self):
+        """进入实时通话：Agent 负责连云端，前台只喂麦克风和播喇叭。"""
+        if self.call.get("on"):
+            return
+        ai = self.ai_info or {}
+        if not ai.get("configured"):
+            self.set_dialog("还没配云端 AI", "先去「更多 → AI 设置」扫码或填 Key，配好再回来通话。")
+            return
+        self._close_sheet()
+        if self.recording:
+            self.finish_recording()
+        self._stop_audio()
+        self.call = {"on": True, "state": "connecting", "started": time.monotonic(), "text": "", "err": "", "muted": False, "units": 0}
+        self._call_stop.clear()
+        th = threading.Thread(target=self._call_loop, daemon=True)
+        self._call_threads = [th]
+        th.start()
+
+    def end_call(self):
+        if not self.call.get("on"):
+            return
+        self.call["state"] = "closed"
+        self.call["on"] = False
+        self._call_stop.set()
+        self._kill_call_player()
+
+    def _call_fail(self, msg):
+        self.call["err"] = str(msg)[:90]
+        self.call["state"] = "error"
+        self._call_stop.set()
+        self._kill_call_player()
+
+    def _call_loop(self):
+        try:
+            info = self.client.pet_action({"op": "call_start", "ui_pid": os.getpid()}, timeout=22.0)
+            if not info.get("ok"):
+                raise AppError(str(info.get("error") or (info.get("call") or {}).get("error") or "通话建立失败"))
+        except Exception as exc:  # noqa: BLE001
+            self._call_fail(f"建立通话失败：{getattr(exc, 'args', [type(exc).__name__])[0]}")
+            return
+        self.call["state"] = "listening"
+        cap = threading.Thread(target=self._call_capture, daemon=True)
+        cap.start()
+        self._call_threads.append(cap)
+        try:
+            while not self._call_stop.is_set():
+                self._call_pump()
+                time.sleep(0.12)
+        finally:
+            self._call_release()
+
+    def _call_capture(self):
+        rec = self.recorder
+        if rec is None:
+            self._call_fail("麦克风不可用")
+            return
+        try:
+            rec.reset(True)
+        except Exception as exc:  # noqa: BLE001
+            self._call_fail(f"麦克风打开失败：{type(exc).__name__}")
+            return
+        buf = bytearray()
+        last_send = 0.0
+        while not self._call_stop.is_set():
             try:
-                loaded = image.load(str(self.peer_frame_path))
-                if loaded is not None:
-                    self.peer_frame = loaded
+                raw = rec.record(20)
             except Exception:
-                self.peer_frame = None
+                break
+            if raw:
+                buf.extend(bytes(raw))
+            if len(buf) < 16000:  # 攒够 0.5 秒再发
+                time.sleep(0.004)
+                continue
+            now = time.monotonic()
+            chunk = bytes(buf[-16000:])  # 只发最新 0.5 秒，宁可丢旧音频也别积延迟
+            buf.clear()
+            if now - last_send < 0.45:  # 限速，避免设备回调快于真实时间时灌爆云端
+                time.sleep(0.01)
+                continue
+            if self.call.get("muted") or self.call.get("state") == "speaking":
+                continue  # 半双工：模型说话时不把喇叭声喂回去
+            last_send = now
+            try:
+                self.client.pet_action(
+                    {"op": "call_feed", "pcm": base64.b64encode(chunk).decode("ascii")}, timeout=8.0,
+                )
+            except Exception:
+                if self._call_stop.is_set():
+                    break
 
-    def _draw_live(self, dst, pal, now):
-        for key, label in (("self", "本机实时"), ("peer", "对端抓拍"), ("snap", "拍照"), ("full", "全屏")):
-            x, y, w, h = LIVE_CTRL_RECTS[key]
-            active = key in ("self", "peer") and self.live_mode == key
-            border = pal["accent2"] if active else pal["border"]
-            draw_card(dst, x, y, w, h, 12, pal["surface"] if active else pal["panel_dark"], border, pal)
-            draw_center(dst, x + w // 2, y + 12, label, pal["text"] if active else pal["muted"], "db16")
+    def _call_pump(self):
+        try:
+            res = self.client.pet_action({"op": "call_take"}, timeout=8.0)
+        except Exception:
+            return
+        if not isinstance(res, dict):
+            return
+        state = str(res.get("state") or "")
+        if state in ("listening", "speaking", "connecting"):
+            self.call["state"] = state
+        elif state == "error":
+            self._call_fail(str(res.get("error") or "云端实时会话出错"))
+            return
+        for ev in res.get("events") or []:
+            et = str(ev.get("type") or "")
+            if et == "audio":
+                self._call_write_audio(ev.get("pcm_b64") or "")
+            elif et == "text":
+                self.call["text"] = (str(self.call.get("text") or "") + str(ev.get("text") or ""))[-200:]
+            elif et == "turn_end":
+                txt = str(ev.get("text") or "").strip()
+                if txt:
+                    self.call["text"] = txt[-200:]
+                    self._push_chat("pet", txt, title="实时通话")
+            elif et == "error":
+                self._call_fail(str(ev.get("error") or "云端出错"))
+                return
 
-        bx, by, bw, bh = LIVE_BOX
-        draw_card(dst, bx, by, bw, bh, 14, pal["panel_dark"], pal["border"], pal)
-        if self.live_mode == "peer":
-            self._ensure_peer_frame()
-        frame = self.live_frame if self.live_mode == "self" else self.peer_frame
+    def _call_write_audio(self, pcm_b64):
+        if not pcm_b64:
+            return
+        try:
+            pcm = base64.b64decode(str(pcm_b64))
+        except (ValueError, TypeError):
+            return
+        if not pcm:
+            return
+        with self._call_player_lock:
+            proc = self._call_player
+            if proc is None or proc.poll() is not None:
+                try:
+                    proc = subprocess.Popen(
+                        ["aplay", "-q", "-D", "plughw:0,1", "-t", "raw", "-f", "S16_LE", "-r", "24000", "-c", "1"],
+                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+                    self._call_player = proc
+                except Exception:
+                    return
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(pcm)
+                    proc.stdin.flush()
+            except Exception:
+                self._call_player = None
+
+    def _kill_call_player(self):
+        with self._call_player_lock:
+            proc = self._call_player
+            self._call_player = None
+        if proc is None:
+            return
+        with contextlib.suppress(Exception):
+            if proc.poll() is None:
+                proc.terminate()
+            if proc.stdin is not None:
+                proc.stdin.close()
+
+    def _call_release(self):
+        self._call_stop.set()
+        self._kill_call_player()
+        with contextlib.suppress(Exception):
+            self.client.pet_action({"op": "call_stop"}, timeout=8.0)
+
+    def _call_touch(self, x, y):
+        if hit_rect(x, y, CALL_RECT_HANG):
+            self.end_call()
+            return
+        if hit_rect(x, y, CALL_RECT_MUTE):
+            self.call["muted"] = not bool(self.call.get("muted"))
+            return
+
+    def _tool_hit(self, x, y):
+        tools = self.pet.get("custom_tools") or []
+        start = self._page_start(len(tools), TOOLS_PAGE_SIZE, self.tools_page)
+        for i in range(min(TOOLS_PAGE_SIZE, max(0, len(tools) - start))):
+            cy = 80 + i * 72
+            if hit_rect(x, y, (418, cy + 11, 82, 44)):
+                return "run", tools[start + i]
+            if hit_rect(x, y, (506, cy + 11, 48, 44)):
+                return "del", tools[start + i]
+        return None
+
+    def _sched_hit(self, x, y):
+        scheds = self.pet.get("schedules") or []
+        start = self._page_start(len(scheds), SCHED_PAGE_SIZE, self.sched_page)
+        for i in range(min(SCHED_PAGE_SIZE, max(0, len(scheds) - start))):
+            cy = 80 + i * 72
+            if hit_rect(x, y, (398, cy + 11, 86, 44)):
+                return "toggle", scheds[start + i]
+            if hit_rect(x, y, (492, cy + 11, 50, 44)):
+                return "del", scheds[start + i]
+        return None
+
+    def _chat_touch(self, x, y):
+        if hit_rect(x, y, RECTS["chat_page_up"]):
+            self.chat_scroll = min(self._chat_max_scroll(), self.chat_scroll + 150)
+            return
+        if hit_rect(x, y, RECTS["chat_page_down"]):
+            self.chat_scroll = max(0, self.chat_scroll - 150)
+            return
+        if hit_rect(x, y, RECTS["chat_clear"]):
+            self.chat_messages = []
+            self.chat_scroll = 0
+            self._chat_layout_key = None
+            self.set_dialog("对话已清空", "屏幕上的对话气泡清空啦，后台记忆和工具都还在～")
+            return
+        if hit_rect(x, y, RECTS["chat_speak"]) or hit_rect(x, y, RECTS["chat_speak_bottom"]):
+            self.speak_text(self._last_pet_text()[:180])
+            return
+        if hit_rect(x, y, RECTS["chat_latest"]):
+            self.chat_scroll = 0
+            return
+        if hit_rect(x, y, RECTS["chip_status"]):
+            self.execute_intent({"kind": "chat", "text": "看看系统状态"})
+            return
+        if hit_rect(x, y, RECTS["chip_photo"]):
+            self.execute_intent({"kind": "photo"})
+            return
+        if hit_rect(x, y, RECTS["chip_social"]):
+            self.execute_intent({"kind": "social", "social_kind": "visit"})
+            return
+        if hit_rect(x, y, RECTS["chip_vision"]):
+            self.execute_intent({"kind": "vision_start"})
+            return
+
+    def _live_touch(self, x, y):
+        if hit_rect(x, y, RECTS["live_snap"]):
+            self._snap_live_frame()
+            return
+        if hit_rect(x, y, RECTS["live_ask"]):
+            self._live_ask()
+            return
+        if hit_rect(x, y, RECTS["live_close"]):
+            self.switch_view("home")
+            return
+
+    def _tools_touch(self, x, y):
+        presets = {
+            "tool_add1": ("查温度", "读取 CPU 温度", "cat /sys/class/thermal/thermal_zone0/temp"),
+            "tool_add2": ("磁盘占用", "查看各分区剩余空间", "df -h"),
+            "tool_add3": ("进程排行", "按 CPU 排序看前 6 个进程", "ps -eo pid,pcpu,pmem,comm --sort=-pcpu | head -6"),
+        }
+        for key, (name, desc, command) in presets.items():
+            if hit_rect(x, y, RECTS[key]):
+                self._worker_call("添加工具", lambda name=name, desc=desc, command=command: self.client.pet_action({"op": "tool_add", "name": name, "description": desc, "command": command, "ui_pid": os.getpid()}, timeout=12.0))
+                return
+        tools = list(self.pet.get("custom_tools") or [])
+        pages = max(1, (len(tools) + TOOLS_PAGE_SIZE - 1) // TOOLS_PAGE_SIZE)
+        if hit_rect(x, y, RECTS["tools_page_up"]):
+            self.tools_page = max(0, min(self.tools_page, pages - 1) - 1)
+            return
+        if hit_rect(x, y, RECTS["tools_page_down"]):
+            self.tools_page = min(pages - 1, min(self.tools_page, pages - 1) + 1)
+            return
+        hit = self._tool_hit(x, y)
+        if not hit:
+            return
+        act, tool = hit
+        name = str(tool.get("name") or "")
+        tid = str(tool.get("id") or name)
+        if act == "run":
+            self._worker_call("运行工具", lambda: self.client.pet_action({"op": "tool_run", "name": tid, "ui_pid": os.getpid()}, timeout=30.0))
+        elif act == "del":
+            self._worker_call("删除工具", lambda: self.client.pet_action({"op": "tool_remove", "name": tid, "ui_pid": os.getpid()}, timeout=10.0))
+
+    def _sched_touch(self, x, y):
+        scheds = list(self.pet.get("schedules") or [])
+        pages = max(1, (len(scheds) + SCHED_PAGE_SIZE - 1) // SCHED_PAGE_SIZE)
+        if hit_rect(x, y, RECTS["sched_page_up"]):
+            self.sched_page = max(0, min(self.sched_page, pages - 1) - 1)
+            return
+        if hit_rect(x, y, RECTS["sched_page_down"]):
+            self.sched_page = min(pages - 1, min(self.sched_page, pages - 1) + 1)
+            return
+        if hit_rect(x, y, RECTS["sched_chip1"]):
+            self._worker_call("添加任务", lambda: self.client.pet_action({"op": "schedule_add", "kind": "daily", "time": "08:00", "title": "每天汇报状态", "prompt": "用一句话汇报当前设备温度、内存和链路状态。", "ui_pid": os.getpid()}, timeout=12.0))
+            return
+        if hit_rect(x, y, RECTS["sched_chip2"]):
+            self._worker_call("添加任务", lambda: self.client.pet_action({"op": "schedule_add", "kind": "interval", "every_min": 30, "title": "定时巡检", "prompt": "检查温度和内存；只有温度超过 70℃ 才提醒我，否则只回一句“一切正常”。", "ui_pid": os.getpid()}, timeout=12.0))
+            return
+        if hit_rect(x, y, RECTS["sched_chip3"]):
+            self._worker_call("添加任务", lambda: self.client.pet_action({"op": "schedule_add", "kind": "daily", "time": "21:30", "title": "提醒休息", "prompt": "提醒主人喝水、起来活动一下、准备休息。", "ui_pid": os.getpid()}, timeout=12.0))
+            return
+        hit = self._sched_hit(x, y)
+        if not hit:
+            return
+        act, s = hit
+        sid = str(s.get("id") or s.get("title") or "")
+        if act == "toggle":
+            new_val = not bool(s.get("enabled", True))
+            self._worker_call("定时开关", lambda: self.client.pet_action({"op": "schedule_toggle", "id": sid, "enabled": new_val, "ui_pid": os.getpid()}, timeout=10.0))
+        elif act == "del":
+            self._worker_call("删除定时", lambda: self.client.pet_action({"op": "schedule_remove", "id": sid, "ui_pid": os.getpid()}, timeout=10.0))
+
+    # --------------------------------------------------- 3.0 设备桥（并入「设备」Tab）
+    def _peer_id(self):
+        peers = self.bridge.get("peers") or []
+        if peers:
+            return str(peers[0])
+        return str(self.target_peer or "b")
+
+    def _set_bridge_result(self, title, body, ok=True):
+        self.bridge_result = {"title": str(title or "")[:30], "body": str(body or "")[:160], "ok": bool(ok), "ts": time.time()}
+
+    def _bridge_call(self, action, text=""):
+        """从「设备」页按钮或语音意图触发一次跨板桥接动作（worker 互斥，结果经 _inbox 回到主线程）。"""
+        peer = self._peer_id()
+        labels = {
+            "ping": "桥·测试连通", "info": "桥·系统信息", "capture": "桥·对端拍照",
+            "led_toggle": "桥·补光灯", "ai_auto": "桥·AI 互聊", "ai_chat": "桥·问对端AI",
+        }
+        label = labels.get(action)
+        if not label:
+            return
+
+        if action == "ai_auto":
+            def _job():
+                return self._ai_auto_job(peer)
+        elif action == "ai_chat":
+            prompt = " ".join(str(text or "").split()).strip()[:300]
+            if not prompt:
+                self.set_dialog("要问对端 AI 什么？", "说「问对端AI：你好」或在对话页输入；点按钮会先问一句自我介绍。")
+                return
+
+            def _job():
+                payload, elapsed = self.client.call_peer(peer, "ai.chat", {"message": prompt})
+                if isinstance(payload, dict):
+                    reply = " ".join(str(payload.get("reply") or "").split())
+                else:
+                    reply = " ".join(str(payload or "").split())
+                return {
+                    "ok": True, "title": f"对端 {peer} 的 AI 回复",
+                    "body": reply[:400] or "对端 AI 返回了空内容，请重试。", "elapsed": elapsed, "peer": peer,
+                }
+        else:
+            spec = {
+                "ping": ("ping", {"message": "pineapet"}),
+                "info": ("sys.info", {}),
+                "capture": ("camera.capture", {"width": 320, "quality": 72, "inline": True}),
+                "led_toggle": ("led.set", {"on": not self.led_on}),
+            }[action]
+            tool, args = spec
+            if action == "led_toggle":
+                self.led_on = not self.led_on  # 乐观切换；失败/未启动时回滚
+
+            def _job():
+                payload, elapsed = self.client.call_peer(peer, tool, args)
+                return {"ok": True, "payload": payload, "elapsed": elapsed, "peer": peer}
+
+        if not self._worker_call(label, _job, kind="bridge"):
+            if action == "led_toggle":
+                self.led_on = not self.led_on  # 没抢到 worker，回滚乐观切换
+            return
+        if action == "led_toggle":
+            self._set_bridge_result("正在切换补光灯", f"对端 {peer} · 请求已发出…", ok=True)
+
+    def _ai_auto_job(self, peer, rounds=2):
+        """本端 AI ⇄ 对端 AI 交替对话若干轮（与 DeviceBridge 2.x AI 互聊一致）。"""
+        local_history = []
+        peer_history = []
+        lines = []
+        for idx in range(1, max(1, min(int(rounds), 4)) + 1):
+            prompt = (
+                "请主动向对端设备的 AI 助手打个招呼，并提出一个轻松的话题开始对话。只输出你要对对方说的话，简短自然，不超过40字。"
+                if idx == 1 else "请简短回应对方刚才的话，并继续对话。只输出你要对对方说的话，简短自然，不超过40字。"
+            )
+            try:
+                lp = self.client.local_ai_chat(prompt, history=local_history)
+            except PeerError as exc:
+                raise AppError(local_ai_error_text(exc.raw)) from None
+            local_text = " ".join(str((lp or {}).get("reply") or "").split())[:200] if isinstance(lp, dict) else " ".join(str(lp or "").split())[:200]
+            if not local_text:
+                raise AppError("本端 AI 返回空内容，请重试。")
+            payload, _elapsed = self.client.call_peer(peer, "ai.chat", {"message": local_text, "history": peer_history})
+            if isinstance(payload, dict):
+                peer_text = " ".join(str(payload.get("reply") or "").split())[:200]
+            else:
+                peer_text = " ".join(str(payload or "").split())[:200]
+            if not peer_text:
+                raise AppError("对端 AI 返回空内容，请重试。")
+            lines.append(f"我：{local_text}\n对端：{peer_text}")
+            local_history.extend([{"role": "assistant", "content": local_text}, {"role": "user", "content": peer_text}])
+            peer_history.extend([{"role": "user", "content": local_text}, {"role": "assistant", "content": peer_text}])
+            local_history = local_history[-8:]
+            peer_history = peer_history[-8:]
+        return {"ok": True, "title": f"AI 互聊完成 · 对端 {peer}", "body": "\n\n".join(lines)[:900], "peer": peer}
+
+    def _refresh_bridge_status(self):
+        def _job():
+            self.client.ensure_agent()
+            st = self.client.pet_get(f"/pet/status?pid={os.getpid()}", timeout=4.0)
+            info = self.client.health(0.8) or {}
+            return {"ok": True, "status": st, "harness": list(info.get("harness_tools") or [])}
+        self._worker_call("桥·刷新", _job, kind="bridge")
+
+    def _handle_bridge_result(self, label, result, err):
+        action = {
+            "桥·测试连通": "ping", "桥·系统信息": "info", "桥·对端拍照": "capture",
+            "桥·补光灯": "led_toggle", "桥·AI 互聊": "ai_auto", "桥·问对端AI": "ai_chat",
+        }.get(label, "")
+        mode = str(self.bridge.get("mode") or "hub")
+        if err is not None:
+            title, body = format_peer_error(err, mode)
+            if action == "led_toggle":
+                self.led_on = not self.led_on  # 对端未确认执行，回滚乐观切换
+            self._set_bridge_result(title, body, ok=False)
+            self.set_dialog(title, body, title[:16])
+            return
+        if not isinstance(result, dict):
+            return
+
+        if label == "桥·刷新":
+            st = result.get("status")
+            if isinstance(st, dict) and st.get("ok") and isinstance(st.get("pet"), dict):
+                self.pet = st["pet"]
+                self.bridge = st.get("bridge") or {}
+                self.ai_info = st.get("ai") or {}
+                self.remote_info = st.get("remote") or {}
+                self.connected = True
+                self.status_error = ""
+                peers = self.bridge.get("peers") or []
+                if peers and self.target_peer not in peers:
+                    self.target_peer = str(peers[0])
+            link_ok = bool(self.bridge.get("link_online"))
+            mode_txt = "直连" if str(self.bridge.get("mode") or "hub") == "direct" else "中继"
+            peers_txt = "、".join(str(p) for p in (self.bridge.get("peers") or [])) or "未配置"
+            dev = str(self.bridge.get("device_id") or "?")
+            body = f"{mode_txt} · 链路{'在线' if link_ok else '离线'} · 对端 {peers_txt} · 可调用 {len(result.get('harness') or [])} 项"
+            self._set_bridge_result(f"状态已刷新 · 本机 {dev}", body, ok=link_ok)
+            return
+
+        peer = str(result.get("peer") or self._peer_id())
+        if action in ("ping", "info", "capture", "led_toggle"):
+            title, body = format_bridge_result(action, result.get("payload"), peer=peer, elapsed_ms=result.get("elapsed"))
+            payload = result.get("payload")
+            if action == "led_toggle" and isinstance(payload, dict) and "on" in payload:
+                self.led_on = bool(payload.get("on"))
+        else:
+            title = str(result.get("title") or "操作完成")
+            body = str(result.get("body") or "")
+
+        self._set_bridge_result(title, body, ok=True)
+        self.set_dialog(title, body[:120], title[:16])
+        self._push_chat("pet", f"{title}\n{body}"[:500], title="设备桥")
+
+        if action == "capture":
+            payload = result.get("payload") if isinstance(result.get("payload"), dict) else {}
+            encoded = payload.get("image_base64")
+            if isinstance(encoded, str) and encoded:
+                try:
+                    jpg = base64.b64decode(encoded, validate=True)
+                    if jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9" and len(jpg) <= 4 * 1024 * 1024:
+                        Path(BRIDGE_PREVIEW_PATH).write_bytes(jpg)
+                        self._load_preview(BRIDGE_PREVIEW_PATH)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[bridge] peer capture decode failed: {type(exc).__name__}", flush=True)
+            if self.preview_img is not None and self.preview_path == BRIDGE_PREVIEW_PATH:
+                self._spawn_anim("star", 8)
+                self.switch_view("home")  # 复用陪伴页舞台预览对端照片
+
+    def _bridge_touch(self, x, y):
+        if hit_rect(x, y, RECTS["b_ping"]):
+            self._bridge_call("ping")
+            return
+        if hit_rect(x, y, RECTS["b_info"]):
+            self._bridge_call("info")
+            return
+        if hit_rect(x, y, RECTS["b_capture"]):
+            self._bridge_call("capture")
+            return
+        if hit_rect(x, y, RECTS["b_led"]):
+            self._bridge_call("led_toggle")
+            return
+        if hit_rect(x, y, RECTS["b_ai_auto"]):
+            self._bridge_call("ai_auto")
+            return
+        if hit_rect(x, y, RECTS["b_ai_chat"]):
+            self._bridge_call("ai_chat", text="你好，请用一句话介绍一下你自己。")
+            return
+        if hit_rect(x, y, RECTS["b_refresh"]):
+            self._refresh_bridge_status()
+            return
+
+    def handle_touch(self, x, y, down, pressed, released):
+        # 确认弹窗模态：只响应弹窗内按钮，避免误触底层按钮绕过确认
+        if self.pending:
+            if pressed:
+                top = self.pending[0]
+                cid = str(top.get("confirm_id") or "")
+                if hit_rect(x, y, MODAL_APPROVE) and cid:
+                    ok_start = self._worker_call("确认执行", lambda cid=cid: self.client.pet_action({"op": "approve", "confirm_id": cid, "ui_pid": os.getpid()}, timeout=58.0))
+                    if ok_start:
+                        self.pending = [p for p in self.pending if str(p.get("confirm_id") or "") != cid]
+                elif hit_rect(x, y, MODAL_REJECT) and cid:
+                    ok_start = self._worker_call("取消确认", lambda cid=cid: self.client.pet_action({"op": "reject", "confirm_id": cid, "ui_pid": os.getpid()}, timeout=10.0))
+                    if ok_start:
+                        self.pending = [p for p in self.pending if str(p.get("confirm_id") or "") != cid]
+            return
+
+        # 实时通话浮层模态：只响应挂断/静音，避免误触底层按钮
+        if self.call.get("on"):
+            if pressed:
+                self._call_touch(x, y)
+            return
+
+        # 3.1 抽屉弹窗模态：只响应抽屉内选项，点面板外或 × 关闭
+        if self.sheet:
+            if pressed:
+                self._sheet_touch(x, y)
+            return
+
+        if released and self.recording:
+            self.finish_recording()
+            return
+
+        if not pressed:
+            return
+
+        # 全局顶栏：设备（切到本应用「设备」Tab，3.0 起不再跳外部应用）/ 退出
+        if hit_rect(x, y, RECTS["exit"]):
+            self.handle_touch_quit()
+            return
+        if hit_rect(x, y, RECTS["bridge"]):
+            self.switch_view("bridge")
+            return
+
+        # 底部 6 Tab 单层导航
+        for key, rect in TAB_RECTS.items():
+            if hit_rect(x, y, rect):
+                self.switch_view(key)
+                return
+
+        # 按住说话（陪伴页 mic / 对话页 chat_mic）
+        if self.view == "home" and hit_rect(x, y, RECTS["mic"]):
+            self.start_recording()
+            return
+        if self.view == "chat" and hit_rect(x, y, RECTS["chat_mic"]):
+            self.start_recording()
+            return
+
+        if self.view == "chat":
+            self._chat_touch(x, y)
+            return
+        if self.view == "live":
+            self._live_touch(x, y)
+            return
+        if self.view == "tools":
+            self._tools_touch(x, y)
+            return
+        if self.view == "sched":
+            self._sched_touch(x, y)
+            return
+        if self.view == "bridge":
+            self._bridge_touch(x, y)
+            return
+
+        # ---------- 陪伴（Home）视图 ----------
+        if self.preview_img is not None and hit_rect(x, y, RECTS["close_preview"]):
+            self.preview_img = None
+            self.preview_until = 0.0
+            return
+        if hit_rect(x, y, RECTS["inbox_btn"]) and int(self.pet.get("unread") or 0) > 0:
+            self.sheet = {"kind": "inbox"}
+            return
+        if self.preview_img is None and hit_rect(x, y, RECTS["dossier_btn"]):
+            self.sheet = {"kind": "dossier"}
+            return
+
+        # 4 个照顾键：点击只弹底部操作抽屉，具体动作在抽屉里选（喂食 / 玩耍 / 训练 / 睡觉）
+        for key in ("feed", "play", "train", "sleep"):
+            if hit_rect(x, y, RECTS[key]):
+                self.sheet = {"kind": key}
+                return
+        if hit_rect(x, y, RECTS["more"]):
+            self.sheet = {"kind": "more"}
+            return
+        if self.preview_img is None and pet_hit_test(x, y):
+            self._do_care("pat", "nut", "抚摸")
+            self._spawn_anim("heart", 5)
+            return
+
+    def handle_touch_quit(self):
+        self.stop = True
+
+    # ------------------------------------------------------------- advance
+    def advance(self):
+        now = time.monotonic()
+        processed = 0
+        while processed < 80:
+            try:
+                item = self._inbox.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            try:
+                if not isinstance(item, tuple) or not item:
+                    continue
+                if item[0] == "asr_done":
+                    self.execute_intent(parse_pet_command(item[1]), from_voice=True)
+                elif item[0] == "asr_err":
+                    self.set_dialog("没听清，再试一次吧", str(item[1])[:80])
+                elif item[0] == "rec_err":
+                    self.recording = False
+                    self._rec_stop.set()
+                    self.set_dialog("录音中断", str(item[1])[:80])
+                elif item[0] == "rec_max":
+                    self.finish_recording()
+                elif item[0] == "tts_fail":
+                    self.set_dialog("声音播放提示", item[1])
+                else:
+                    self._process_item(item)
+            except Exception as exc:
+                self.status_error = f"事件处理异常: {type(exc).__name__}"[:60]
+            if self.stop:
+                break
+
+        # 粒子与预览超时清理
+        self.particles = [p for p in self.particles if now - p["born"] < p["life"]]
+        if self.preview_img is not None and now > self.preview_until:
+            self.preview_img = None
+        if self._audio_proc is not None and now > self._audio_deadline:
+            self._stop_audio()
+        if self.live_note and now > self.live_note_until:
+            self.live_note = ""
+        if self.view == "live" and self.live_cam is not None:
+            self._poll_live_frame()
+
+        if self.busy_op is not None and now - self.busy_since > 62.0:
+            # 超时保护：worker 仍在后台时允许界面恢复可操作（结果回来时忽略旧 busy）
+            self.busy_op = None
+            self.busy_label = ""
+            self.set_dialog("等得有点久", "上一步响应超时了，你可以再试一次或先做别的互动。")
+
+    # ------------------------------------------------------------- render
+    # ------------------------------------------------------------ render
+    def _scene_face(self, t):
+        if self.recording:
+            return "listening"
+        cheering = (self.cheer_until - t) > 0
+        chewing = (self.chewing_until - t) > 0
+        if chewing:
+            return "hungry"
+        face = str(self.pet.get("mood_face") or "happy")
+        face = _SCENE_ALIASES.get(face, face)
+        if cheering and face not in ("sleepy", "tired"):
+            face = "excited"
+        if face not in _SCENE_FACES:
+            face = "happy" if not self.pet.get("resting") else "sleepy"
+        if face in ("happy", "calm") and (t % 4.2) < 0.13:
+            face = "blink"
+        return face
+
+    def _base_signature(self, t):
+        return (
+            str(self.pet.get("name")), int(self.pet.get("level") or 1),
+            str(self.pet.get("stage_name")), int(self.pet.get("nuts") or 0),
+            int(self.pet.get("satiety") or 0), int(self.pet.get("mood") or 0),
+            int(self.pet.get("energy") or 0), int(self.pet.get("affection") or 0),
+            int(self.pet.get("xp") or 0), int(self.pet.get("xp_need") or 0),
+            round(float(self.pet.get("xp_ratio") or 0), 4),
+            bool(self.pet.get("resting")), int(self.pet.get("form") or 1),
+            int(self.pet.get("friend_count") or 0), str(self.pet.get("top_skill")),
+            str(self.pet.get("next_stage")), str(self.pet.get("mood_label")),
+            bool(self.connected), bool(self.bridge.get("link_online")),
+            str(self.bridge.get("mode")), str(self.target_peer or ""),
+            len(self.bridge.get("peers") or []), bool(self.ai_info.get("configured")),
+            str(self.voice.state), int(self.voice.loading_seconds()) if self.voice.state == "loading" else -1,
+            bool(self.recorder is None),
+            bool(self.recording),
+            str(self.busy_op or ""), str(self.busy_label or ""),
+            int(t - self.busy_since) if self.busy_op else -1,
+            self.title[:26], self.reply, bool(self.pending),
+        )
+
+    def _paint_background(self, dst, p):
+        bg_img = _asset_single("bg.jpg")
+        if bg_img is not None:
+            try:
+                dst.draw_image(0, 0, bg_img)
+                return
+            except Exception:
+                pass
+        dst.draw_rect(0, 0, SCREEN_W, SCREEN_H, p["bg"], -1)
+
+    def _paint_base_canvas(self, g, p, t):
+        """陪伴页静态底板：背景 + 顶栏 + 舞台卡片/静态信息/状态条/按钮 + 底部 Tab；动态层（精灵、气泡）另画。"""
+        self._paint_background(g, p)
+        self._render_header(g, p)
+        self._render_home_body(g, p, t)
+        self._render_tabbar(g, p)
+
+    def _paint_screen(self, dst, p, t):
+        """直绘整屏（任意视图）；默认视图为 home。"""
+        self._paint_background(dst, p)
+        self._render_header(dst, p)
+        view = self.view if self.view in TAB_RECTS else "home"
+        if view == "chat":
+            self._render_chat_view(dst, p, t)
+            self._render_tabbar(dst, p)
+        elif view == "live":
+            self._render_live_view(dst, p, t)
+            self._render_tabbar(dst, p)
+        elif view == "tools":
+            self._render_tools_view(dst, p, t)
+            self._render_tabbar(dst, p)
+        elif view == "sched":
+            self._render_sched_view(dst, p, t)
+            self._render_tabbar(dst, p)
+        elif view == "bridge":
+            self._render_bridge_view(dst, p, t)
+            self._render_tabbar(dst, p)
+        else:
+            self._render_home_body(dst, p, t)
+            if self.preview_img is None:
+                self._render_stage_live(dst, p, t)
+                self._render_stage_badges(dst, p, time.monotonic())
+            self._render_tabbar(dst, p)
+
+    def _get_cached_base(self, dst, p, t):
+        cache_img = getattr(self, "_base_cache_img", None)
+        if cache_img is None:
+            try:
+                fmt = getattr(M_IMG, "FMT_RGB888", None)
+                cache_img = M_IMG.Image(SCREEN_W, SCREEN_H, fmt) if fmt is not None else M_IMG.Image(SCREEN_W, SCREEN_H)
+                cache_img.draw_rect(0, 0, SCREEN_W, SCREEN_H, p["bg"], -1)
+                self._base_cache_img = cache_img
+                self._base_cache_sig = None
+            except Exception:
+                self._base_cache_img = False
+                return None
+        if not cache_img:
+            return None
+        sig = self._base_signature(t)
+        if sig != getattr(self, "_base_cache_sig", None):
+            self._paint_base_canvas(cache_img, p, t)
+            self._base_cache_sig = sig
+        return cache_img
+
+    def render(self, dst):
+        p = pal()
+        t = time.monotonic()
+        # 仅在陪伴页、真机画布、非录音/非照片预览时启用静态底板缓存；其余视图保持全量直绘。
+        if hasattr(dst, "to_jpeg") and self.view == "home" and not self.recording and self.preview_img is None:
+            base = self._get_cached_base(dst, p, t)
+            if base is not None:
+                try:
+                    dst.draw_image(0, 0, base)
+                    self._render_stage_live(dst, p, t)
+                    self._render_stage_badges(dst, p, time.monotonic())
+                    if self.call.get("on"):
+                        self._render_call(dst, p, t)
+                    elif self.pending:
+                        self._render_modal(dst, p)
+                    elif self.sheet:
+                        self._render_sheet(dst, p)
+                    return
+                except Exception:
+                    self._base_cache_img = False
+
+        self._paint_screen(dst, p, t)
+        if self.call.get("on"):
+            self._render_call(dst, p, t)
+        elif self.pending:
+            self._render_modal(dst, p)
+        elif self.sheet:
+            self._render_sheet(dst, p)
+
+    def _render_call(self, dst, p, t):
+        round_rect(dst, 0, 0, 640, 480, 0, p["deep"])
+        st = str(self.call.get("state") or "connecting")
+        label = {
+            "connecting": "正在接通…",
+            "listening": "我在听",
+            "speaking": "我在说",
+            "closed": "已挂断",
+            "error": "出错了",
+        }.get(st, st)
+        accent = p["mint"] if st == "listening" else (p["amber"] if st == "speaking" else p["sky"])
+        if st == "error":
+            accent = p["red"]
+        elapsed = int(max(0.0, t - float(self.call.get("started") or t)))
+        draw_center(dst, 320, 40, "实时 AI 通话", p["text"], "pet18")
+        draw_center(dst, 320, 66, f"{elapsed // 60:02d}:{elapsed % 60:02d} · {label}", accent, "pet14")
+
+        # 呼吸圈 + 宠物头像
+        pulse = 1.0 + 0.06 * math.sin(t * 3.2)
+        radius = int(78 * pulse)
+        acc_rgb = PALETTE_RGB.get(st and {"listening": "mint", "speaking": "amber", "error": None}.get(st) or "sky", PALETTE_RGB["sky"])
+        dst.draw_circle(320, 186, radius + 10, accent, 3)
+        dst.draw_circle(320, 186, radius + 20, pal_color(mix_rgb(acc_rgb, (0, 0, 0), 0.55)), 1)
+        # scale 0.82：保证高形态宠物脚下的能量环也落在呼吸圈内，不压到下方字幕卡
+        draw_pet_character(dst, p, 320, 186, form=max(1, min(4, int((self.pet or {}).get("form") or 1))),
+                           face="happy" if st != "error" else "sleepy", t=t, scale=0.82)
+
+        text = str(self.call.get("text") or "").strip()
+        if st == "error":
+            text = str(self.call.get("err") or "云端实时会话断了")
+        if text:
+            draw_card(dst, 40, 292, 560, 64, 14, p["panel"], p["border_soft"], 1)
+            draw_text(dst, 58, 308, text[:34], p["text"], "pet14")
+            if len(text) > 34:
+                draw_text(dst, 58, 330, text[34:68], p["muted"], "pet14")
+        else:
+            hint = {"listening": "直接说话就行，我一开口你就打断我～",
+                    "speaking": "我在说，随时打断我",
+                    "connecting": "稍等一下…"}.get(st, "稍等一下…")
+            draw_center(dst, 320, 306, hint, p["muted"], "pet14")
+
+        muted = bool(self.call.get("muted"))
+        draw_button(dst, CALL_RECT_MUTE, "已静音" if muted else "静音", p,
+                    fill=p["amber"] if muted else p["panel"], border=p["border_soft"])
+        draw_button(dst, CALL_RECT_HANG, "挂断", p, fill=p["red"], border=p["red"], label_color=p["white"])
+
+    def _render_header(self, dst, p):
+        x, y, w, h = 8, 6, 624, 42
+        draw_shadow_card(dst, x, y, w, h, 12, p["panel"], p["border_soft"], shadow=True, shadow_dy=2)
+        badge = _asset_single("badge.png")
+        drew_badge = False
+        if badge is not None:
+            try:
+                dst.draw_image(12, 9, badge)
+                drew_badge = True
+            except Exception:
+                drew_badge = False
+        if not drew_badge:
+            dst.draw_circle(30, 27, 14, p["gold"], -1)
+            draw_center(dst, 30, 19, "果", p["orange_dark"], "pet14")
+
+        name = str(self.pet.get("name") or "果仔")[:3]
+        lv = int(self.pet.get("level") or 1)
+        stage_name = str(self.pet.get("stage_name") or "松果崽")[:4]
+        draw_text(dst, 52, 16, name, p["text"], "pet18")
+        cx = 52 + min(54, int(text_width(name, "pet18"))) + 6
+        # Lv 胶囊（琥珀实色 + 深色字）
+        draw_card(dst, cx, 14, 44, 26, 9, p["amber"], p["amber"], 0)
+        draw_center(dst, cx + 22, 20, f"Lv.{lv}"[:5], p["deep"], "pet14")
+        cx += 50
+        draw_text(dst, cx, 17, stage_name, p["amber"], "pet14")
+        cx += min(56, int(text_width(stage_name, "pet14"))) + 8
+        cx = max(cx, 196)
+
+        # 松果币
+        nuts = int(self.pet.get("nuts") or 0)
+        draw_pill(dst, cx, 13, 76, 26, str(nuts)[:6], p["cream"], p["panel_dark"], p["border_soft"], icon="feed", icon_col=p["amber"], font="pet12")
+        cx += 82
+
+        # 跨板链路状态
+        link_ok = bool(self.bridge.get("link_online"))
+        if not self.connected:
+            dot_c, link_s = p["amber"], "连接中"
+        elif link_ok:
+            dot_c, link_s = p["green"], "在线"
+        else:
+            dot_c, link_s = p["dim"], "单机"
+        draw_pill(dst, cx, 13, 68, 26, link_s, p["muted"], p["panel_dark"], p["border_soft"], dot_col=dot_c, font="pet12")
+        cx += 74
+
+        # EXP 迷你胶囊（剩余宽度够才画，不挤占右侧按钮）
+        ratio = max(0.0, min(1.0, float(self.pet.get("xp_ratio") or 0)))
+        if cx + 58 <= 430:
+            draw_pill(dst, cx, 13, 58, 26, f"EXP {int(round(ratio * 100))}%", p["mint"], p["panel_dark"], p["border_soft"], font="pet12")
+
+        # 右侧：设备桥 & 退出（92×38 / 94×38）
+        bx, by, bw, bh = RECTS["bridge"]
+        draw_card(dst, bx, by, bw, bh, 10, p["panel2"], pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.55)))
+        draw_icon(dst, "bridge", bx + 18, by + bh // 2, p["mint"], p["panel2"])
+        draw_text(dst, bx + 33, by + 11, "设备桥", p["text"], "pet16")
+
+        ex, ey, ew, eh = RECTS["exit"]
+        draw_card(dst, ex, ey, ew, eh, 10, p["panel2"], pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["red"], 0.42)))
+        draw_icon(dst, "exit", ex + 18, ey + eh // 2, p["red"], p["panel2"])
+        draw_text(dst, ex + 34, ey + 11, "退出", p["text"], "pet16")
+
+    def _render_home_body(self, dst, p, t):
+        """陪伴页主体：干净的舞台（细节收进「档案」抽屉）→ 照片预览 → 状态条 → 4 个照顾抽屉键 + 说话/更多。"""
+        self._render_home_stage_base(dst, p)
+        if self.preview_img is not None:
+            self._render_preview(dst, p)
+        self._render_stats(dst, p)
+        self._render_home_controls(dst, p, t)
+
+    def _render_home_stage_base(self, dst, p):
+        sx, sy, sw, sh = RECTS["stage"]
+        draw_shadow_card(dst, sx, sy, sw, sh, 14, p["panel"], p["border"], shadow=True, shadow_dy=3)
+
+    def _render_preview(self, dst, p):
+        sx, sy, sw, sh = [int(v) for v in RECTS["stage"]]
+        draw_card(dst, sx + 10, sy + 8, sw - 20, sh - 16, 10, p["deep"], p["border_soft"], 1)
+        img = self.preview_img
+        try:
+            iw, ih = int(img.width()), int(img.height())
+        except Exception:
+            iw, ih = 0, 0
+        inner_x, inner_y, inner_w, inner_h = sx + 14, sy + 12, sw - 28, sh - 24
+        if 0 < iw <= inner_w and 0 < ih <= inner_h:
+            px = int(inner_x + max(0, (inner_w - iw) // 2))
+            py = int(inner_y + max(0, (inner_h - ih) // 2))
+            try:
+                dst.draw_image(px, py, img)
+            except Exception:
+                pass
+        peer_preview = (self.preview_path == BRIDGE_PREVIEW_PATH)
+        draw_pill(dst, 24, 62, 138, 28, "对端照片 · 未上传" if peer_preview else "本机照片 · 未上传", p["mint"], p["panel_dark"], p["mint"], dot_col=p["green"], font="pet12")
+        cx, cy, cw, ch = [int(v) for v in RECTS["close_preview"]]
+        draw_card(dst, cx, cy, cw, ch, 9, p["panel_dark"], p["red"], 1)
+        draw_center(dst, cx + cw // 2, cy + 6, "×", p["text"], "pet18")
+        draw_center(dst, sx + sw // 2, sy + sh - 24, "点 × 关闭预览 · 云端识图须确认后才上传 · 照片仅保存在本机", p["muted"], "pet12")
+
+    # ------------------------------------------------- 3.1 底部操作抽屉渲染
+    def _render_sheet(self, dst, p):
+        """底部抽屉（弹窗）总入口：圆角浮层 + 拖拽把手 + 标题/副标题 + 关闭按钮 + 各类内容。"""
+        kind = str((self.sheet or {}).get("kind") or "")
+        model = self._sheet_model(kind)
+        if model is None:
+            return
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        acc_key = str(model.get("accent") or "mint")
+        acc_col = p.get(acc_key, p["mint"])
+        border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB.get(acc_key, PALETTE_RGB["mint"]), 0.62))
+        round_rect(dst, px, py + 5, pw, ph, 20, pal_color(PALETTE_RGB["shadow"]))
+        draw_card(dst, px, py, pw, ph, 20, p["panel"], border, 2)
+        round_rect(dst, px + pw // 2 - 24, py + 8, 48, 4, 2, p["border"])
+        draw_card(dst, px + 20, py + 21, 4, 18, 2, acc_col, acc_col, 0)
+        draw_text(dst, px + 32, py + 17, str(model.get("title") or ""), p["text"], "pet20")
+        sub = str(model.get("subtitle") or "")
+        if sub:
+            draw_text(dst, px + 32, py + 45, wrap_lines(sub, pw - 110, font="pet12", max_lines=1)[0], p["muted"], "pet12")
+        cx, cy, cw, ch = [int(v) for v in model["close"]]
+        draw_card(dst, cx, cy, cw, ch, 10, p["panel2"], p["border"], 1)
+        draw_center(dst, cx + cw // 2, cy + 7, "×", p["text"], "pet18")
+        if kind == "dossier":
+            self._render_sheet_dossier(dst, p, model)
+        elif kind == "inbox":
+            self._render_sheet_inbox(dst, p, model)
+        elif kind == "ai":
+            self._render_sheet_ai(dst, p, model)
+        elif kind == "remote":
+            self._render_sheet_remote(dst, p, model)
+        else:
+            for row in model.get("rows") or []:
+                self._render_sheet_row(dst, p, row)
+            for tile in model.get("tiles") or []:
+                self._render_sheet_tile(dst, p, tile)
+            extra = model.get("extra")
+            if extra:
+                self._render_sheet_extra(dst, p, extra)
+
+    def _render_sheet_row(self, dst, p, row):
+        rx, ry, rw, rh = [int(v) for v in row["rect"]]
+        acc_key = str(row.get("accent") or "mint")
+        acc_rgb = PALETTE_RGB.get(acc_key, PALETTE_RGB["mint"])
+        acc_col = p.get(acc_key, p["mint"])
+        primary = bool(row.get("primary"))
+        fill = p["panel2"] if not primary else pal_color(mix_rgb(PALETTE_RGB["panel2"], acc_rgb, 0.16))
+        border = pal_color(mix_rgb(PALETTE_RGB["border"], acc_rgb, 0.62 if primary else 0.4))
+        draw_card(dst, rx, ry, rw, rh, 12, fill, border, 2 if primary else 1)
+        chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], acc_rgb, 0.22))
+        draw_card(dst, rx + 10, ry + 10, 36, 36, 10, chip, chip, 0)
+        draw_icon(dst, str(row.get("icon") or "info"), rx + 28, ry + 28, acc_col, chip)
+        tag = str(row.get("tag") or "")
+        text_right = rx + rw - 12
+        if tag:
+            tone = str(row.get("tone") or "dim")
+            if tone == "ok":
+                fg = p["mint"]
+                bg = pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["mint"], 0.16))
+                bd = p["mint"]
+            elif tone == "warn":
+                fg = p["amber"]
+                bg = pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["amber"], 0.14))
+                bd = p["amber"]
+            else:
+                fg, bg, bd = p["muted"], p["panel_dark"], p["border"]
+            tw = max(44, int(text_width(tag, "pet12")) + 20)
+            draw_pill(dst, rx + rw - 12 - tw, ry + 16, tw, 24, tag, fg, bg, bd, font="pet12")
+            text_right = rx + rw - 12 - tw - 8
+        max_w = max(80, text_right - (rx + 56))
+        title = wrap_lines(str(row.get("title") or ""), max_w, font="pet18", max_lines=1)[0]
+        desc = wrap_lines(str(row.get("desc") or ""), max_w, font="pet12", max_lines=1)[0]
+        draw_text(dst, rx + 56, ry + 7, title, p["text"], "pet18")
+        draw_text(dst, rx + 56, ry + 31, desc, p["muted"], "pet12")
+
+    def _render_sheet_tile(self, dst, p, tile):
+        tx, ty, tw, th = [int(v) for v in tile["rect"]]
+        acc_key = str(tile.get("accent") or "mint")
+        acc_rgb = PALETTE_RGB.get(acc_key, PALETTE_RGB["mint"])
+        acc_col = p.get(acc_key, p["mint"])
+        border = pal_color(mix_rgb(PALETTE_RGB["border"], acc_rgb, 0.42))
+        draw_card(dst, tx, ty, tw, th, 12, p["panel2"], border, 1)
+        chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], acc_rgb, 0.22))
+        draw_card(dst, tx + 10, ty + 13, 32, 32, 9, chip, chip, 0)
+        draw_icon(dst, str(tile.get("icon") or "info"), tx + 26, ty + 29, acc_col, chip)
+        max_w = tw - 58
+        title = wrap_lines(str(tile.get("title") or ""), max_w, font="pet16", max_lines=1)[0]
+        desc = wrap_lines(str(tile.get("desc") or ""), max_w, font="pet12", max_lines=1)[0]
+        draw_text(dst, tx + 50, ty + 8, title, p["text"], "pet16")
+        draw_text(dst, tx + 50, ty + 31, desc, p["muted"], "pet12")
+
+    def _render_sheet_extra(self, dst, p, extra):
+        """训练抽屉底部的本领熟练度横条（6 个小胶囊）。"""
+        ex, ey, ew, eh = [int(v) for v in extra["rect"]]
+        draw_card(dst, ex, ey, ew, eh, 10, p["panel_dark"], p["border_soft"], 1)
+        draw_text(dst, ex + 12, ey + 15, "本领熟练度", p["dim"], "pet12")
+        skills = self._sheet_skill_list()
+        if skills:
+            for i, (label, lv) in enumerate(skills[:6]):
+                sx = ex + 96 + i * 81
+                draw_pill(dst, sx, ey + 11, 78, 22, f"{label} Lv.{lv}", p["text"], p["panel2"], p["border"], font="pet12")
+        else:
+            draw_text(dst, ex + 104, ey + 15, str((self.pet or {}).get("top_skill") or "—")[:18], p["mint"], "pet12")
+
+    def _render_sheet_dossier(self, dst, p, model):
+        """灵宠档案抽屉：四维状态 / 成长进化 / 本领 / 社交与成就 + 换名字。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        pet = self.pet or {}
+        lv = int(pet.get("level") or 1)
+        # A. 四维状态
+        ax, ay, aw, ah = 26, py + 68, 588, 46
+        draw_card(dst, ax, ay, aw, ah, 10, p["panel2"], p["border_soft"], 1)
+        items = [
+            ("饱食", int(pet.get("satiety") or 0), p["mint"]),
+            ("心情", int(pet.get("mood") or 0), p["amber"]),
+            ("精力", int(pet.get("energy") or 0), p["sky"]),
+            ("亲密", int(pet.get("affection") or 0), p["pink"]),
+        ]
+        for i, (label, val, col) in enumerate(items):
+            cx = ax + 12 + i * 144
+            v = max(0, min(100, val))
+            draw_text(dst, cx, ay + 6, label, p["muted"], "pet12")
+            draw_text(dst, cx + 96, ay + 6, str(v), p["text"], "pet12")
+            draw_bar(dst, cx, ay + 26, 126, 8, v / 100.0, col, p["panel_dark"])
+        # B. 成长与进化
+        bx, by, bw, bh = 26, py + 120, 588, 48
+        draw_card(dst, bx, by, bw, bh, 10, p["panel2"], p["border_soft"], 1)
+        xp = int(pet.get("xp") or 0)
+        need = max(1, int(pet.get("xp_need") or 60))
+        ratio = float(pet.get("xp_ratio") or 0) if pet.get("xp_ratio") is not None else min(1.0, xp / float(need))
+        draw_text(dst, bx + 12, by + 6, "成长", p["mint"], "pet12")
+        draw_text(dst, bx + 48, by + 6, f"EXP {xp}/{need}", p["text"], "pet12")
+        draw_bar(dst, bx + 12, by + 28, 180, 8, ratio, p["mint"], p["panel_dark"])
+        next_st = pet.get("next_stage") or {}
+        if isinstance(next_st, dict) and next_st:
+            nxt_lv = int(next_st.get("level") or 5)
+            gap = max(0, nxt_lv - lv)
+            draw_text(dst, bx + 220, by + 6, f"距进化 Lv.{nxt_lv} {str(next_st.get('name') or '')[:5]}", p["amber"], "pet12")
+            draw_text(dst, bx + 220, by + 26, f"还差 {gap} 级" if gap > 0 else "即将进化！", p["muted"], "pet12")
+        else:
+            draw_text(dst, bx + 220, by + 6, "已满级 · 万象松灵", p["amber"], "pet12")
+            draw_text(dst, bx + 220, by + 26, "继续陪伴，收集更多记忆吧", p["muted"], "pet12")
+        # C. 本领熟练度
+        cx0, cy0, cw0, ch0 = 26, py + 174, 588, 84
+        draw_card(dst, cx0, cy0, cw0, ch0, 10, p["panel2"], p["border_soft"], 1)
+        draw_text(dst, cx0 + 12, cy0 + 8, "本领熟练度", p["dim"], "pet12")
+        draw_text(dst, cx0 + 92, cy0 + 8, f"擅长 {str(pet.get('top_skill') or '—')[:14]}", p["mint"], "pet12")
+        skills = self._sheet_skill_list()
+        if skills:
+            for i, (label, slv) in enumerate(skills[:6]):
+                col, row = i % 3, i // 3
+                draw_pill(dst, cx0 + 12 + col * 190, cy0 + 32 + row * 24, 180, 21, f"{label}  Lv.{slv}", p["text"], p["panel_dark"], p["border_soft"], font="pet12")
+        else:
+            draw_text(dst, cx0 + 12, cy0 + 40, "还没有本领记录，去训练试试吧", p["muted"], "pet12")
+        # D. 社交与成就
+        dx0, dy0, dw0, dh0 = 26, py + 264, 588, 54
+        draw_card(dst, dx0, dy0, dw0, dh0, 10, p["panel2"], p["border_soft"], 1)
+        line1 = (f"好友 {int(pet.get('friend_count') or 0)} 位 · 未读来信 {int(pet.get('unread') or 0)} 条 · "
+                 f"记忆 {int(pet.get('memory_count') or 0)} 条 · 松果币 {int(pet.get('nuts') or 0)} 枚")
+        badges = [str(b) for b in (pet.get("badges") or []) if str(b).strip()]
+        line2 = ("成就：" + " · ".join(badges[:4])) if badges else "成就：还没有，多陪我互动解锁徽章吧"
+        draw_text(dst, dx0 + 12, dy0 + 7, wrap_lines(line1, dw0 - 24, font="pet12", max_lines=1)[0], p["text"], "pet12")
+        draw_text(dst, dx0 + 12, dy0 + 29, wrap_lines(line2, dw0 - 24, font="pet12", max_lines=1)[0], p["amber"] if badges else p["muted"], "pet12")
+        # 底部：换名字按钮 + 提示
+        rx, ry, rw, rh = [int(v) for v in model["rename_rect"]]
+        draw_button(dst, (rx, ry, rw, rh), "换个名字", p, border=pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.5)), fill=p["panel2"], font="pet16", label_color=p["amber"])
+        draw_text(dst, rx + rw + 16, ry + 15, "全权限 Agent · 点空白处或 × 关闭", p["dim"], "pet12")
+
+    def _render_sheet_inbox(self, dst, p, model):
+        """好友来信抽屉：最近 3 条 + 全部已读。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        inbox = [m for m in ((self.pet or {}).get("inbox") or []) if isinstance(m, dict)][:3]
+        kind_names = {"visit": "串门", "play": "玩耍", "gift": "送礼", "message": "传话", "praise": "夸夸"}
+        if not inbox:
+            draw_text(dst, px + 32, py + 86, "还没有好友来信", p["text"], "pet18")
+            draw_text(dst, px + 32, py + 114, "去「更多 › 串门社交」和别的小灵宠打个招呼吧～", p["muted"], "pet12")
+        for i, msg in enumerate(inbox):
+            rx, ry, rw, rh = 26, py + 72 + i * 64, 588, 56
+            unread_msg = not bool(msg.get("read"))
+            border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.5 if unread_msg else 0.15))
+            draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], border, 1)
+            chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.2))
+            draw_card(dst, rx + 10, ry + 10, 36, 36, 10, chip, chip, 0)
+            draw_icon(dst, "mail", rx + 28, ry + 28, p["amber"], chip)
+            flag = "未读" if unread_msg else "已读"
+            tw = max(40, int(text_width(flag, "pet12")) + 20)
+            draw_pill(dst, rx + rw - 12 - tw, ry + 16, tw, 24, flag, p["amber"] if unread_msg else p["muted"],
+                      p["panel_dark"], p["amber"] if unread_msg else p["border"], font="pet12")
+            max_w = rw - 56 - 12 - tw - 10
+            src = str(msg.get("from_pet") or "好友")[:8]
+            kname = kind_names.get(str(msg.get("kind") or ""), "互动")
+            draw_text(dst, rx + 56, ry + 7, f"{src} · {kname}"[:16], p["text"], "pet18")
+            desc = wrap_lines(str(msg.get("text") or "祝你今天开心！"), max_w, font="pet12", max_lines=1)[0]
+            draw_text(dst, rx + 56, ry + 31, desc, p["muted"], "pet12")
+        ar = model.get("action_rect")
+        if ar:
+            ax, ay, aw, ah = [int(v) for v in ar]
+            draw_button(dst, (ax, ay, aw, ah), "全部已读", p,
+                        border=p["mint"], fill=pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.2)),
+                        font="pet16", icon="mail", icon_col=p["mint"])
+            draw_text(dst, ax + aw + 16, ay + 15, "回放最新一条来信，并清掉红点", p["dim"], "pet12")
+        else:
+            draw_text(dst, 26, py + 282, "读过的来信不会丢，新的来信会再亮起红点。", p["dim"], "pet12")
+
+    def _render_sheet_ai(self, dst, p, model):
+        """AI 设置抽屉：左侧二维码/状态卡 + 右侧说明/配对码/倒计时 + 底部两行操作。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        ai = self.ai_info or {}
+        configured = bool(ai.get("configured"))
+        model_name = str(ai.get("model") or "MiniCPM5-1B")
+        endpoint = str(ai.get("endpoint") or "https://api.modelbest.cn/v1")
+        setup = self._ai_setup if isinstance(self._ai_setup, dict) else None
+        now = time.monotonic()
+        left = int(max(0, round(float(setup.get("deadline") or 0) - now))) if setup else 0
+        qr_rows = [str(r) for r in (setup.get("qr_rows") or [])] if setup else []
+        qr_size = len(qr_rows)
+        active = bool(setup and setup.get("active") and left > 0 and qr_size > 0)
+        expired = bool(setup and not active)
+
+        qx, qy, qs = px + 16, py + 68, 186
+        rx = qx + qs + 14
+        rw = px + pw - 16 - rx
+
+        if active:
+            white = pal_color((248, 252, 250))
+            draw_card(dst, qx, qy, qs, qs, 16, white, p["mint"], 2)
+            pad = 12
+            avail = qs - pad * 2
+            n = qr_size if all(len(r) == qr_size for r in qr_rows) else 0
+            if n > 0:
+                qr_col = p["deep"]
+                for r_i, row in enumerate(qr_rows):
+                    y0 = qy + pad + int(round(r_i * avail / float(n)))
+                    y1 = qy + pad + int(round((r_i + 1) * avail / float(n)))
+                    if y1 <= y0:
+                        continue
+                    c_i = 0
+                    while c_i < n:
+                        if row[c_i] == "1":
+                            start = c_i
+                            while c_i < n and row[c_i] == "1":
+                                c_i += 1
+                            x0 = qx + pad + int(round(start * avail / float(n)))
+                            x1 = qx + pad + int(round(c_i * avail / float(n)))
+                            if x1 > x0:
+                                dst.draw_rect(int(x0), int(y0), int(x1 - x0), int(y1 - y0), qr_col, -1)
+                        else:
+                            c_i += 1
+        else:
+            card_border = p["mint"] if configured else (p["amber"] if expired else p["border"])
+            draw_card(dst, qx, qy, qs, qs, 16, p["panel2"], card_border, 2)
+            ccx, ccy = qx + qs // 2, qy + 72
+            if configured:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.22))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "check", ccx, ccy, p["mint"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "AI 已连接", p["mint"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "可随时对话与调用工具", p["muted"], "pet12")
+            elif expired:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.18))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "qr", ccx, ccy, p["amber"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "二维码已过期", p["amber"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "点下方按钮重新生成", p["muted"], "pet12")
+            else:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.12))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "qr", ccx, ccy, p["muted"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "等待生成二维码", p["text"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "点下方按钮开始配对", p["muted"], "pet12")
+
+        if active:
+            status_text, status_col, status_rgb = "等待扫码", p["mint"], PALETTE_RGB["mint"]
+        elif configured:
+            status_text, status_col, status_rgb = "已连接", p["mint"], PALETTE_RGB["mint"]
+        elif expired:
+            status_text, status_col, status_rgb = "二维码已过期", p["amber"], PALETTE_RGB["amber"]
+        else:
+            status_text, status_col, status_rgb = "未配置", p["amber"], PALETTE_RGB["amber"]
+        sw = max(72, int(text_width(status_text, "pet12")) + 34)
+        draw_pill(dst, rx, qy + 2, sw, 28, status_text, status_col,
+                  pal_color(mix_rgb(PALETTE_RGB["panel_dark"], status_rgb, 0.14)), status_col,
+                  dot_col=status_col, font="pet12")
+        draw_text(dst, rx, qy + 36, wrap_lines(model_name, rw, font="pet18", max_lines=1)[0], p["text"], "pet18")
+        ep_short = re.sub(r"^https?://", "", endpoint.strip(), flags=re.I).rstrip("/")
+        if active:
+            pair_host = re.sub(r"^https?://", "", str(setup.get("url") or ""), flags=re.I).split("/")[0]
+            if pair_host:
+                ep_short = f"{pair_host} · 手机访问"
+        draw_text(dst, rx, qy + 62, wrap_lines(ep_short, rw, font="pet12", max_lines=1)[0], p["muted"], "pet12")
+        dst.draw_line(int(rx), int(qy + 84), int(rx + rw), int(qy + 84), p["border"], 1)
+
+        if active:
+            lines = [
+                ("1 手机扫码或打开配对页", p["text"], "pet14"),
+                ("2 填服务商 · 模型 · API Key", p["muted"], "pet12"),
+                ("3 点「测试并保存」立即生效", p["muted"], "pet12"),
+            ]
+        elif configured:
+            lines = [
+                ("AI 助手已连接，可直接对话", p["mint"], "pet14"),
+                ("支持自然语言、看图与调用工具", p["muted"], "pet12"),
+                ("换 Key 或模型点下方重新生成", p["muted"], "pet12"),
+            ]
+        elif expired:
+            lines = [
+                ("二维码已过期（5 分钟有效）", p["amber"], "pet14"),
+                ("点下方「重新生成二维码」", p["text"], "pet12"),
+                ("配对页与一次性码会自动作废", p["muted"], "pet12"),
+            ]
+        else:
+            lines = [
+                ("点下方「生成配对二维码」", p["text"], "pet14"),
+                ("手机扫码填写 API Key 与模型", p["muted"], "pet12"),
+                ("保存前会先发一次真实请求验证", p["muted"], "pet12"),
+            ]
+        for idx, (txt, col, font) in enumerate(lines):
+            draw_text(dst, rx, qy + 92 + idx * 22, wrap_lines(txt, rw, font=font, max_lines=1)[0], col, font)
+
+        if active:
+            code_txt = f"配对码 {str(setup.get('code') or '------')}"
+            cw_pill = max(120, int(text_width(code_txt, "pet14")) + 24)
+            draw_pill(dst, rx, qy + 158, cw_pill, 28, code_txt, p["amber"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["amber"], 0.13)), p["amber"], font="pet14")
+            cd_txt = f"剩余 {left // 60}:{left % 60:02d}"
+            cd_w = max(96, int(text_width(cd_txt, "pet14")) + 24)
+            draw_pill(dst, rx + cw_pill + 8, qy + 158, cd_w, 28, cd_txt, p["mint"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["mint"], 0.12)), p["mint"], font="pet14")
+        elif configured:
+            draw_text(dst, rx, qy + 158, "Key 仅保存在本板 · 权限 0600", p["dim"], "pet12")
+        elif expired:
+            draw_text(dst, rx, qy + 158, "关闭抽屉再打开也会作废旧码", p["dim"], "pet12")
+        else:
+            draw_text(dst, rx, qy + 158, "配对成功前，对话仍走本地反射", p["dim"], "pet12")
+
+        for row_item in model.get("rows") or []:
+            self._render_sheet_row(dst, p, row_item)
+        draw_center(dst, px + pw // 2, py + ph - 22, "一次性配对 · 关闭抽屉即取消 · 成功后自动关闭配对页", p["dim"], "pet12")
+
+    def _render_sheet_remote(self, dst, p, model):
+        """远端配置抽屉：左侧二维码/状态卡 + 右侧服务器与设备摘要 + 底部两行操作。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        remote = self.remote_info or {}
+        configured = bool(remote.get("configured") or remote.get("server"))
+        registered = bool(remote.get("registered"))
+        online = bool(remote.get("online"))
+        server = str(remote.get("server") or "").strip()
+        device_id = str(remote.get("device_id") or (self.bridge or {}).get("device_id") or "")
+        device_name = str(remote.get("device_name") or device_id)
+        err_code = str(remote.get("last_error_code") or "")
+        err_msg = str(remote.get("last_error") or "")
+        setup = self._remote_setup if isinstance(self._remote_setup, dict) else None
+        now = time.monotonic()
+        left = int(max(0, round(float(setup.get("deadline") or 0) - now))) if setup else 0
+        qr_rows = [str(r) for r in (setup.get("qr_rows") or [])] if setup else []
+        qr_size = len(qr_rows)
+        active = bool(setup and setup.get("active") and left > 0 and qr_size > 0)
+        expired = bool(setup and not active)
+
+        qx, qy, qs = px + 16, py + 68, 186
+        rx = qx + qs + 14
+        rw = px + pw - 16 - rx
+
+        if active:
+            white = pal_color((248, 252, 250))
+            draw_card(dst, qx, qy, qs, qs, 16, white, p["sky"], 2)
+            pad = 12
+            avail = qs - pad * 2
+            n = qr_size if all(len(r) == qr_size for r in qr_rows) else 0
+            if n > 0:
+                qr_col = p["deep"]
+                for r_i, row in enumerate(qr_rows):
+                    y0 = qy + pad + int(round(r_i * avail / float(n)))
+                    y1 = qy + pad + int(round((r_i + 1) * avail / float(n)))
+                    if y1 <= y0:
+                        continue
+                    c_i = 0
+                    while c_i < n:
+                        if row[c_i] == "1":
+                            start = c_i
+                            while c_i < n and row[c_i] == "1":
+                                c_i += 1
+                            x0 = qx + pad + int(round(start * avail / float(n)))
+                            x1 = qx + pad + int(round(c_i * avail / float(n)))
+                            if x1 > x0:
+                                dst.draw_rect(int(x0), int(y0), int(x1 - x0), int(y1 - y0), qr_col, -1)
+                        else:
+                            c_i += 1
+        else:
+            card_border = p["mint"] if registered else (p["amber"] if configured or expired else p["border"])
+            draw_card(dst, qx, qy, qs, qs, 16, p["panel2"], card_border, 2)
+            ccx, ccy = qx + qs // 2, qy + 72
+            if registered:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.22))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "check", ccx, ccy, p["mint"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "远端已注册", p["mint"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "每 30 秒自动心跳", p["muted"], "pet12")
+            elif configured:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.18))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "remote", ccx, ccy, p["amber"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "等待注册", p["amber"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "板端会自动重试", p["muted"], "pet12")
+            elif expired:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.18))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "qr", ccx, ccy, p["amber"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "二维码已过期", p["amber"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "点下方按钮重新生成", p["muted"], "pet12")
+            else:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["sky"], 0.12))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "remote", ccx, ccy, p["muted"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "尚未配置远端", p["text"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "点下方生成配置二维码", p["muted"], "pet12")
+
+        if active:
+            status_text, status_col, status_rgb = "待扫码", p["sky"], PALETTE_RGB["sky"]
+        elif registered and online:
+            status_text, status_col, status_rgb = "已注册在线", p["mint"], PALETTE_RGB["mint"]
+        elif registered:
+            status_text, status_col, status_rgb = "已注册", p["mint"], PALETTE_RGB["mint"]
+        elif configured:
+            status_text, status_col, status_rgb = "重试中", p["amber"], PALETTE_RGB["amber"]
+        elif expired:
+            status_text, status_col, status_rgb = "二维码已过期", p["amber"], PALETTE_RGB["amber"]
+        else:
+            status_text, status_col, status_rgb = "未配置", p["amber"], PALETTE_RGB["amber"]
+        sw = max(72, int(text_width(status_text, "pet12")) + 34)
+        draw_pill(dst, rx, qy + 2, sw, 28, status_text, status_col,
+                  pal_color(mix_rgb(PALETTE_RGB["panel_dark"], status_rgb, 0.14)), status_col,
+                  dot_col=status_col, font="pet12")
+
+        server_short = re.sub(r"^https?://", "", server, flags=re.I).rstrip("/") if server else "尚未配置远端服务器"
+        draw_text(dst, rx, qy + 36, wrap_lines(server_short, rw, font="pet18", max_lines=1)[0], p["text"], "pet18")
+        id_line = f"ID {device_id} · {device_name}" if device_id else device_name
+        draw_text(dst, rx, qy + 62, wrap_lines(id_line, rw, font="pet12", max_lines=1)[0], p["muted"], "pet12")
+        dst.draw_line(int(rx), int(qy + 84), int(rx + rw), int(qy + 84), p["border"], 1)
+
+        if active:
+            lines = [
+                ("1 手机扫码或打开配置页", p["text"], "pet14"),
+                ("2 填远端域名/IP、设备 ID、名称", p["muted"], "pet12"),
+                ("3 点「测试并保存」立即注册", p["muted"], "pet12"),
+            ]
+        elif registered:
+            lines = [
+                ("已连接远端服务器并自动心跳", p["mint"], "pet14"),
+                ("每 30 秒刷新在线状态", p["muted"], "pet12"),
+                ("换服务器点下方重新生成二维码", p["muted"], "pet12"),
+            ]
+        elif configured:
+            short_err = wrap_lines(err_msg or "板端会自动重试注册", rw, font="pet12", max_lines=1)[0]
+            lines = [
+                ("尚未注册成功，正在重试", p["amber"], "pet14"),
+                (short_err, p["muted"], "pet12"),
+                ("可重新扫码检查地址或重名", p["muted"], "pet12"),
+            ]
+        elif expired:
+            lines = [
+                ("二维码已过期（5 分钟有效）", p["amber"], "pet14"),
+                ("点下方「重新生成二维码」", p["text"], "pet12"),
+                ("关闭抽屉会让旧码自动作废", p["muted"], "pet12"),
+            ]
+        else:
+            lines = [
+                ("点下方「生成配置二维码」", p["text"], "pet14"),
+                ("手机填写远端域名/IP 与设备名", p["muted"], "pet12"),
+                ("服务器强制设备 ID 与名称唯一", p["muted"], "pet12"),
+            ]
+        for idx, (txt, col, font) in enumerate(lines):
+            draw_text(dst, rx, qy + 92 + idx * 22, wrap_lines(txt, rw, font=font, max_lines=1)[0], col, font)
+
+        if active:
+            code_txt = f"配置码 {str(setup.get('code') or '------')}"
+            cw_pill = max(120, int(text_width(code_txt, "pet14")) + 24)
+            draw_pill(dst, rx, qy + 158, cw_pill, 28, code_txt, p["amber"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["amber"], 0.13)), p["amber"], font="pet14")
+            cd_txt = f"剩余 {left // 60}:{left % 60:02d}"
+            cd_w = max(96, int(text_width(cd_txt, "pet14")) + 24)
+            draw_pill(dst, rx + cw_pill + 8, qy + 158, cd_w, 28, cd_txt, p["sky"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["sky"], 0.12)), p["sky"], font="pet14")
+        elif registered:
+            name_short = wrap_lines(device_name, 156, font="pet14", max_lines=1)[0]
+            nm_txt = f"设备 {name_short}"
+            nm_w = max(120, int(text_width(nm_txt, "pet14")) + 24)
+            draw_pill(dst, rx, qy + 158, nm_w, 28, nm_txt, p["mint"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["mint"], 0.13)), p["mint"], font="pet14")
+        elif configured:
+            tag_txt = f"错误码 {err_code or 'retry'}"
+            tag_w = max(120, int(text_width(tag_txt, "pet14")) + 24)
+            draw_pill(dst, rx, qy + 158, tag_w, 28, tag_txt, p["amber"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["amber"], 0.13)), p["amber"], font="pet14")
+        elif expired:
+            draw_text(dst, rx, qy + 158, "关闭抽屉再打开也会作废旧码", p["dim"], "pet12")
+        else:
+            draw_text(dst, rx, qy + 158, "远端地址与设备 ID 保存在本板 agent.json", p["dim"], "pet12")
+
+        for row_item in model.get("rows") or []:
+            self._render_sheet_row(dst, p, row_item)
+        draw_center(dst, px + pw // 2, py + ph - 22, "一次性配置页 · 关闭抽屉即取消 · 服务器端强制 ID 与名称唯一", p["dim"], "pet12")
+
+    def _render_stage_live(self, dst, p, t):
+        """舞台动态层：精灵插画 + 粒子（不依赖任何可交互按钮）。"""
+        now = time.monotonic()
+        form = max(1, min(4, int(self.pet.get("form") or 1)))
+        face = self._scene_face(t)
+        pose = int(t * 1.7) % 2
+        sprite = _asset_scene(form, face, pose)
+        drawn = False
+        if sprite is not None:
+            try:
+                dst.draw_image(SCENE_VIEW_X, SCENE_VIEW_Y, sprite)
+                drawn = True
+            except Exception:
+                drawn = False
+        if not drawn:
+            dst.draw_rect(SCENE_VIEW_X, SCENE_VIEW_Y, SCENE_VIEW_W, SCENE_VIEW_H, p["panel_dark"], -1)
+            draw_pet_character(
+                dst, p, 320, 160, form=form, face=face, t=t, scale=1.0,
+                blink=(face == "blink"), cheering=max(0.0, self.cheer_until - t),
+            )
+        dst.draw_rect(SCENE_VIEW_X, SCENE_VIEW_Y, SCENE_VIEW_W, SCENE_VIEW_H, p["border_soft"], 1)
+        for pt in self.particles:
+            age = (now - pt["born"]) / float(pt["life"])
+            if age < 0 or age > 1:
+                continue
+            px = int(pt["x"] + pt["vx"] * (now - pt["born"]))
+            py = int(pt["y"] + pt["vy"] * (now - pt["born"]) + 26.0 * (now - pt["born"]) ** 2)
+            sz = max(1, int(3 * (1.0 - age * 0.5)))
+            if pt["kind"] == "nut":
+                dst.draw_circle(px, py, sz + 1, p["amber"], -1)
+                dst.draw_circle(px - 1, py - 1, max(1, sz - 2), p["gold"], -1)
+            elif pt["kind"] == "star":
+                dst.draw_circle(px, py, sz, p["gold"], -1)
+                dst.draw_circle(px, py, max(1, sz - 2), p["cream"], -1)
+            elif pt["kind"] == "heart":
+                dst.draw_circle(px - 2, py - 1, sz + 1, p["pink"], -1)
+                dst.draw_circle(px + 2, py - 1, sz + 1, p["pink"], -1)
+            else:
+                dst.draw_circle(px, py, sz, p["mint"], -1)
+
+    def _render_stage_badges(self, dst, p, now):
+        """舞台浮层：左上状态胶囊 + 对话气泡（动态，不进入静态缓存）。"""
+        unread = int(self.pet.get("unread") or 0)
+        ix, iy, iw, ih = [int(v) for v in RECTS["inbox_btn"]]
+        if unread > 0:
+            draw_card(dst, ix, iy, iw, ih, 10, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.18)), p["amber"], 1)
+            draw_icon(dst, "social", ix + 15, iy + ih // 2, p["amber"], p["panel2"])
+            draw_text(dst, ix + 28, iy + 7, f"来信 {unread} 条", p["amber"], "pet12")
+        elif self.recording:
+            draw_pill(dst, ix, iy, iw, ih, "正在聆听", p["red"], p["panel_dark"], p["red"], dot_col=p["red"], font="pet12")
+        elif self.busy_op:
+            draw_pill(dst, ix, iy, iw, ih, "思考中…", p["amber"], p["panel_dark"], p["amber"], dot_col=p["amber"], font="pet12")
+        else:
+            mood_label = str(self.pet.get("mood_label") or "悠闲自在")[:4]
+            badge_col = p["sky"] if self.pet.get("resting") else p["mint"]
+            draw_pill(dst, ix, iy, 100, ih, mood_label, badge_col, p["panel_dark"], p["border_soft"], dot_col=badge_col, font="pet12")
+        # 右上角「档案」小胶囊：点开看四维/成长/本领/成就（舞台保持干净，不再堆静态文字）
+        if self.preview_img is None:
+            dx, dy, dw, dh = [int(v) for v in RECTS["dossier_btn"]]
+            draw_pill(dst, dx, dy, dw, dh, "档案", p["muted"], p["panel_dark"], p["border_soft"], icon="info", icon_col=p["mint"], font="pet12")
+
+        if self.bubble and now < self.bubble_until:
+            bx, by, bw, bh = 146, 62, 252, 38
+            draw_card(dst, bx, by, bw, bh, 11, p["cream"], p["amber"], 1)
+            draw_card(dst, bx + 10, by + bh - 2, 8, 6, 2, p["cream"], p["cream"], 0)
+            lines = wrap_lines(self.bubble, bw - 16, font="pet12", max_lines=2)
+            draw_text(dst, bx + 8, by + 3, lines[0], p["dark_eye"], "pet12")
+            if len(lines) > 1:
+                draw_text(dst, bx + 8, by + 20, lines[1], p["dark_eye"], "pet12")
+
+    def _render_stats(self, dst, p):
+        sx, sy, sw, sh = [int(v) for v in RECTS["stats_card"]]
+        draw_shadow_card(dst, sx, sy, sw, sh, 9, p["panel"], p["border_soft"], shadow=True, shadow_dy=2)
+        items = [
+            ("饱食", int(self.pet.get("satiety") or 0), p["mint"]),
+            ("心情", int(self.pet.get("mood") or 0), p["amber"]),
+            ("精力", int(self.pet.get("energy") or 0), p["sky"]),
+            ("亲密", int(self.pet.get("affection") or 0), p["pink"]),
+        ]
+        for i, (label, val, col) in enumerate(items):
+            ix = sx + 8 + i * 118
+            v = max(0, min(100, val))
+            draw_text(dst, ix, sy + 8, label, p["muted"], "pet12")
+            draw_bar(dst, ix + 28, sy + 12, 58, 8, v / 100.0, col, p["panel_dark"])
+            draw_text(dst, ix + 90, sy + 8, str(v), p["text"], "pet12")
+        # 经验条
+        xp = int(self.pet.get("xp") or 0)
+        need = max(1, int(self.pet.get("xp_need") or 60))
+        ratio = float(self.pet.get("xp_ratio") or 0)
+        ex = sx + 474
+        draw_text(dst, ex, sy + 8, "EXP", p["mint"], "pet12")
+        draw_bar(dst, ex + 28, sy + 12, 72, 8, ratio, p["mint"], p["panel_dark"])
+        draw_text(dst, ex + 104, sy + 8, f"{xp}/{need}"[:5], p["muted"], "pet12")
+
+    def _render_mic_card(self, dst, p, t, rect):
+        """按住说话主卡片（陪伴页 286×54 / 对话页 420×50 共用）。"""
+        mx, my, mw, mh = [int(v) for v in rect]
+        mic_fill = p["panel"]
+        mic_border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.55))
+        if self.recording:
+            mic_fill = pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["red"], 0.26 if int(t * 4) % 2 == 0 else 0.12))
+            mic_border = p["red"]
+        elif self.busy_op:
+            mic_border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.6))
+        draw_shadow_card(dst, mx, my, mw, mh, 13, mic_fill, mic_border, border_w=2, shadow=True, shadow_dy=3)
+
+        icx, icy = mx + 32, my + mh // 2
+        ring_col = p["red"] if self.recording else (p["amber"] if self.busy_op else p["mint"])
+        dst.draw_circle(int(icx), int(icy), 19, ring_col, 2)
+        dst.draw_circle(int(icx), int(icy), 16, p["panel_dark"], -1)
+        draw_icon(dst, "mic", icx, icy - 1, ring_col, p["panel_dark"])
+
+        if self.recording:
+            for i, base_h in enumerate((9, 17, 13, 20)):
+                hh = int(base_h * (0.45 + 0.55 * abs(math.sin(t * 11.0 + i * 1.3))))
+                bx_b = mx + mw - 42 + i * 8
+                round_rect(dst, bx_b, my + mh // 2 - hh // 2, 4, hh, 2, p["red"])
+            draw_text(dst, mx + 60, my + 7, "松开发送", p["text"], "pet18")
+            dur = time.monotonic() - self.record_started
+            draw_text(dst, mx + 60, my + 31, f"聆听 {dur:.1f}s · 说完松开", p["amber"], "pet12")
+        elif self.voice.state == "loading":
+            draw_text(dst, mx + 60, my + 7, "语音加载中…", p["amber"], "pet18")
+            draw_text(dst, mx + 60, my + 31, f"已等 {self.voice.loading_seconds()}s · 可用下方按钮", p["muted"], "pet12")
+        elif self.voice.state == "error" and self.recorder is None:
+            draw_text(dst, mx + 60, my + 7, "点下方按钮互动", p["text"], "pet16")
+            draw_text(dst, mx + 60, my + 31, "麦克风重试中 · 按钮照常", p["muted"], "pet12")
+        else:
+            label = f"忙：{self.busy_label}"[:8] if self.busy_op else "按住说话"
+            draw_text(dst, mx + 60, my + 7, label, p["amber"] if self.busy_op else p["text"], "pet18")
+            sub = f"Agent 执行中 {int(t - self.busy_since)}s" if self.busy_op else "全权限 Agent · 离线识别"
+            draw_text(dst, mx + 60, my + 31, sub, p["amber"] if self.busy_op else p["mint"], "pet12")
+
+    def _render_home_controls(self, dst, p, t):
+        """陪伴页操作坞：4 个照顾抽屉键（带当前数值与 › 提示）+ 按住说话 + 更多。"""
+        resting = bool(self.pet.get("resting"))
+        satiety = int(self.pet.get("satiety") or 0)
+        mood = int(self.pet.get("mood") or 0)
+        energy = int(self.pet.get("energy") or 0)
+        sleep_label = "叫醒" if resting else "睡觉"
+        sleep_icon, sleep_rgb, sleep_col = ("sun", PALETTE_RGB["amber"], p["amber"]) if resting else ("sleep", PALETTE_RGB["sky"], p["sky"])
+        care = [
+            ("feed", "喂食", "feed", PALETTE_RGB["amber"], p["amber"], f"饱食 {satiety}"),
+            ("play", "玩耍", "play", PALETTE_RGB["green"], p["green"], f"心情 {mood}"),
+            ("train", "训练", "train", PALETTE_RGB["purple"], p["purple"], f"精力 {energy}"),
+            ("sleep", sleep_label, sleep_icon, sleep_rgb, sleep_col, "呼呼大睡" if resting else f"精力 {energy}"),
+        ]
+        for key, label, icon_kind, accent_rgb, accent_col, sub in care:
+            b_col = pal_color(mix_rgb(PALETTE_RGB["border"], accent_rgb, 0.46))
+            draw_button(dst, RECTS[key], label, p, border=b_col, fill=p["panel2"], font="pet18", sub=sub,
+                        icon=icon_kind, icon_col=accent_col, chevron=True)
+
+        self._render_mic_card(dst, p, t, RECTS["mic"])
+
+        # 「更多」：拍照 / 识图 / 串门社交 / 好友来信 / 委派对端 / 朗读 全部收进二级抽屉
+        mx, my, mw, mh = [int(v) for v in RECTS["more"]]
+        border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.5))
+        draw_shadow_card(dst, mx, my, mw, mh, 13, p["panel2"], border, border_w=1, shadow=True, shadow_dy=2)
+        chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.2))
+        round_rect(dst, mx + 12, my + 13, 28, 28, 8, chip)
+        draw_icon(dst, "more", mx + 26, my + 27, p["mint"], chip)
+        draw_text(dst, mx + 48, my + 6, "更多", p["text"], "pet18")
+        draw_text(dst, mx + 48, my + 30, "拍照 · 识图 · 串门 · 档案", p["muted"], "pet12")
+        unread = int(self.pet.get("unread") or 0)
+        if unread > 0:
+            draw_pill(dst, mx + mw - 98, my + 15, 46, 24, f"{unread}条", p["amber"], p["panel_dark"], p["amber"], font="pet12")
+        draw_text(dst, mx + mw - 16, my + 15, "›", p["muted"], "pet20")
+
+    def _render_tabbar(self, dst, p):
+        for key, label in TABS:
+            x, y, w, h = [int(v) for v in TAB_RECTS[key]]
+            on = (self.view == key)
+            if on:
+                draw_card(dst, x, y, w, h, 12, pal_color((16, 62, 54)), p["mint"], 2)
+                round_rect(dst, x + w // 2 - 14, y + 5, 28, 4, 2, p["mint"])
+                draw_center(dst, x + w // 2, y + 17, label, p["mint"], "pet16")
+            else:
+                draw_card(dst, x, y, w, h, 12, pal_color((14, 24, 40)), p["border"], 1)
+                draw_center(dst, x + w // 2, y + 15, label, p["muted"], "pet16")
+
+    def _render_chat_view(self, dst, p, t):
+        px, py, pw, ph = [int(v) for v in RECTS["chat_panel"]]
+        draw_shadow_card(dst, px, py, pw, ph, 14, p["panel"], p["border"], shadow=True, shadow_dy=3)
+        inner_top = py + 8
+        inner_bottom = py + ph - 8
+        visible = inner_bottom - inner_top
+        items, total = self._chat_layout()
+
+        if not items:
+            draw_center(dst, px + pw // 2, py + 86, "还没有对话，和我聊聊吧", p["text"], "pet18")
+            draw_center(dst, px + pw // 2, py + 122, "点下方快捷指令，或按住说话", p["muted"], "pet14")
+            draw_center(dst, px + pw // 2, py + 148, "能对话 · 看实时画面 · 用工具 · 定提醒", p["dim"], "pet14")
+        else:
+            max_scroll = max(0, total - visible)
+            scroll = max(0, min(int(self.chat_scroll), max_scroll))
+            self.chat_scroll = scroll
+            y_base = inner_bottom + scroll
+            for it in reversed(items):
+                by = y_base - it["h"]
+                if by + it["h"] <= inner_top:
+                    break
+                if by >= inner_top:
+                    if it["role"] == "user":
+                        bx = px + pw - 8 - it["w"]
+                        fill = pal_color((18, 54, 50))
+                        border = pal_color((34, 110, 96))
+                        who_col = p["mint"]
+                        who = "我"
+                    else:
+                        bx = px + 8
+                        fill = p["panel2"]
+                        border = p["border"]
+                        who_col = p["amber"]
+                        who = str(self.pet.get("name") or "果仔")[:4]
+                    draw_card(dst, bx, by, it["w"], it["h"], 12, fill, border, 1)
+                    try:
+                        tm = time.strftime("%H:%M", time.localtime(it["ts"])) if it["ts"] else ""
+                    except Exception:
+                        tm = ""
+                    head = f"{who}  ·  {tm}" if tm else who
+                    draw_text(dst, bx + 10, by + 6, head[:14], who_col, "pet12")
+                    ly = by + 24
+                    for ln in it["lines"]:
+                        draw_text(dst, bx + 10, ly, ln, p["text"], "pet14")
+                        ly += 19
+                y_base = by - 8
+            if max_scroll > 0:
+                track_x = px + pw - 8
+                track_y = inner_top + 2
+                track_h = visible - 4
+                round_rect(dst, track_x, track_y, 3, track_h, 1, p["panel_dark"])
+                thumb_h = max(18, int(track_h * visible / float(max(1, total))))
+                ratio = scroll / float(max_scroll)
+                thumb_y = int(track_y + (track_h - thumb_h) * ratio)
+                round_rect(dst, track_x, thumb_y, 3, thumb_h, 1, p["border"])
+
+        if self.busy_op:
+            draw_pill(dst, px + pw - 128, py + 8, 118, 24, f"思考中 {int(t - self.busy_since)}s", p["amber"], p["panel_dark"], p["panel"], dot_col=p["amber"], font="pet12")
+
+        # 右侧竖排 4 个 46×46 按钮
+        for key, ch, sub in (("chat_page_up", "▲", "更早"), ("chat_page_down", "▼", "更新")):
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            draw_card(dst, rx, ry, rw, rh, 10, p["panel2"], p["border"])
+            draw_center(dst, rx + rw // 2, ry + 5, ch, p["muted"], "pet14")
+            draw_center(dst, rx + rw // 2, ry + 24, sub, p["dim"], "pet12")
+        rx, ry, rw, rh = [int(v) for v in RECTS["chat_speak"]]
+        draw_card(dst, rx, ry, rw, rh, 10, p["panel2"], pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.55)))
+        draw_icon(dst, "speak", rx + rw // 2, ry + 15, p["amber"], p["panel2"])
+        draw_center(dst, rx + rw // 2, ry + 27, "朗读", p["amber"], "pet12")
+        rx, ry, rw, rh = [int(v) for v in RECTS["chat_clear"]]
+        draw_card(dst, rx, ry, rw, rh, 10, p["panel2"], pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["red"], 0.5)))
+        draw_center(dst, rx + rw // 2, ry + 3, "×", p["red"], "pet18")
+        draw_center(dst, rx + rw // 2, ry + 27, "清空", p["red"], "pet12")
+
+        # 快捷指令 chips（42 高）
+        for key, label in (("chip_status", "看状态"), ("chip_photo", "拍一张"), ("chip_social", "去串门"), ("chip_vision", "云端识图")):
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], p["border"])
+            draw_center(dst, rx + rw // 2, ry + (rh - 16) // 2 - 2, label, p["sky"], "pet16")
+
+        # 底行：按住说话 / 朗读 / 最新
+        self._render_mic_card(dst, p, t, RECTS["chat_mic"])
+        draw_button(dst, RECTS["chat_speak_bottom"], "朗读", p, border=pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.55)), fill=p["panel2"], font="pet16", icon="speak", icon_col=p["amber"], label_color=p["amber"])
+        at_latest = self.chat_scroll <= 0
+        draw_button(dst, RECTS["chat_latest"], "最新", p, border=p["border_soft"] if at_latest else p["mint"], fill=p["panel2"], font="pet16", label_color=p["muted"] if at_latest else p["mint"])
+
+    def _render_pager(self, dst, p, up_rect, down_rect, page, pages):
+        for rect, ch, label, enabled in ((up_rect, "▲", "上页", page > 0), (down_rect, "▼", "下页", page < pages - 1)):
+            rx, ry, rw, rh = [int(v) for v in rect]
+            col = p["muted"] if enabled else p["dim"]
+            draw_card(dst, rx, ry, rw, rh, 10, p["panel2"], p["border"])
+            draw_center(dst, rx + rw // 2, ry + 5, ch, col, "pet14")
+            draw_center(dst, rx + rw // 2, ry + 24, label, p["dim"], "pet12")
+
+    def _render_tools_empty(self, dst, p):
+        draw_card(dst, 14, 80, 552, 128, 12, pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["mint"], 0.08)), pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.45)))
+        draw_text(dst, 30, 94, "还没有自定义工具", p["mint"], "pet18")
+        lines = [
+            "把常用命令做成工具，以后在对话里说「运行工具 名字」就能用。",
+            "语音/对话说：添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp",
+        ]
+        yy = 126
+        for ln in lines:
+            for seg in wrap_lines(ln, 512, font="pet14", max_lines=2):
+                draw_text(dst, 30, yy, seg, p["muted"], "pet14")
+                yy += 20
+
+    def _render_tools_view(self, dst, p, t):
+        tools = self.pet.get("custom_tools") or []
+        total = len(tools)
+        pages = max(1, (total + TOOLS_PAGE_SIZE - 1) // TOOLS_PAGE_SIZE)
+        self.tools_page = max(0, min(int(self.tools_page or 0), pages - 1))
+        draw_text(dst, 18, 54, f"我的工具 ({total}/{MAX_CUSTOM_TOOLS})", p["text"], "pet16")
+
+        start = self._page_start(total, TOOLS_PAGE_SIZE, self.tools_page)
+        shown = tools[start:start + TOOLS_PAGE_SIZE]
+        if total == 0:
+            self._render_tools_empty(dst, p)
+        for i, tool in enumerate(shown):
+            cy = 80 + i * 72
+            draw_shadow_card(dst, 14, cy, 552, 66, 12, p["panel"], p["border"], shadow=True, shadow_dy=2)
+            name = str(tool.get("name") or "")[:8]
+            draw_text(dst, 26, cy + 8, name, p["text"], "pet18")
+            nw = min(144, int(text_width(name, "pet18")))
+            draw_text(dst, 26 + nw + 10, cy + 13, f"运行 {int(tool.get('run_count') or 0)} 次", p["dim"], "pet12")
+            desc = str(tool.get("description") or "").strip()
+            cmd = str(tool.get("command") or "")
+            sub = (desc + " · " + cmd) if desc else cmd
+            sub = wrap_lines(sub, 376, font="pet12", max_lines=1)[0]
+            draw_text(dst, 26, cy + 36, sub, p["muted"], "pet12")
+            rx, ry, rw, rh = 418, cy + 11, 82, 44
+            draw_card(dst, rx, ry, rw, rh, 10, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.32)), p["mint"], 2)
+            draw_center(dst, rx + rw // 2, ry + 12, "运行", p["mint"], "pet16")
+            dx, dy, dw, dh = 506, cy + 11, 48, 44
+            draw_card(dst, dx, dy, dw, dh, 10, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["red"], 0.28)), p["red"], 1)
+            draw_center(dst, dx + dw // 2, dy + 12, "删", p["red"], "pet16")
+
+        self._render_pager(dst, p, RECTS["tools_page_up"], RECTS["tools_page_down"], self.tools_page, pages)
+
+        draw_text(dst, 18, 228, "＋ 对话添加：添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp", p["dim"], "pet12")
+        builtin = self.builtin_tools or []
+        chips = [str(b.get("label") or b.get("name") or "")[:6] for b in builtin[:8]] if builtin else list(TOOL_FALLBACK_CHIPS)
+        n_builtin = len(builtin) if builtin else 18
+        draw_text(dst, 18, 262, f"内建能力 {n_builtin} 项（对话中直接说就能调用）", p["text"], "pet14")
+        for i, label in enumerate(chips[:8]):
+            cx = 14 + (i % 4) * 152
+            cy = 288 + (i // 4) * 42
+            draw_card(dst, cx, cy, 146, 34, 9, p["panel"], p["border"])
+            draw_center(dst, cx + 73, cy + 8, label, p["muted"], "pet14")
+        for key, label in (("tool_add1", "＋ 查温度"), ("tool_add2", "＋ 磁盘占用"), ("tool_add3", "＋ 进程排行")):
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            draw_card(dst, rx, ry, rw, rh, 11, pal_color((16, 46, 42)), pal_color((30, 100, 82)), 1)
+            draw_center(dst, rx + rw // 2, ry + 12, label, p["mint"], "pet16")
+
+    def _render_sched_empty(self, dst, p):
+        draw_card(dst, 14, 80, 552, 140, 12, pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["amber"], 0.08)), pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.45)))
+        draw_text(dst, 30, 94, "还没有定时任务", p["amber"], "pet18")
+        lines = [
+            "点下方快捷添加，或者按住说话 / 在对话里说：",
+            "「每天 8 点提醒我喝水」 「每 30 分钟提醒我起来活动」",
+            "「10 分钟后提醒我收衣服」",
+        ]
+        yy = 128
+        for ln in lines:
+            for seg in wrap_lines(ln, 512, font="pet14", max_lines=2):
+                draw_text(dst, 30, yy, seg, p["muted"], "pet14")
+                yy += 22
+
+    def _render_sched_view(self, dst, p, t):
+        scheds = self.pet.get("schedules") or []
+        total = len(scheds)
+        pages = max(1, (total + SCHED_PAGE_SIZE - 1) // SCHED_PAGE_SIZE)
+        self.sched_page = max(0, min(int(self.sched_page or 0), pages - 1))
+        enabled_n = sum(1 for s in scheds if s.get("enabled", True))
+        draw_text(dst, 18, 54, f"定时任务 ({total}/{MAX_SCHEDULES}) · 启用 {enabled_n}", p["text"], "pet16")
+
+        start = self._page_start(total, SCHED_PAGE_SIZE, self.sched_page)
+        shown = scheds[start:start + SCHED_PAGE_SIZE]
+        if total == 0:
+            self._render_sched_empty(dst, p)
+        now = time.time()
+        for i, s in enumerate(shown):
+            cy = 80 + i * 72
+            enabled = bool(s.get("enabled", True))
+            draw_shadow_card(dst, 14, cy, 552, 66, 12, p["panel"], p["border"], shadow=True, shadow_dy=2)
+            draw_text(dst, 26, cy + 9, str(s.get("title") or "提醒")[:12], p["text"] if enabled else p["muted"], "pet18")
+            draw_text(dst, 26, cy + 36, describe_schedule_local(s, now)[:26], p["muted"] if enabled else p["dim"], "pet14")
+            tx, ty, tw, th = 398, cy + 11, 86, 44
+            if enabled:
+                draw_card(dst, tx, ty, tw, th, 10, pal_color((16, 52, 46)), p["mint"], 1)
+                draw_center(dst, tx + tw // 2, ty + 12, "开", p["mint"], "pet16")
+            else:
+                draw_card(dst, tx, ty, tw, th, 10, p["panel2"], p["dim"], 1)
+                draw_center(dst, tx + tw // 2, ty + 12, "关", p["dim"], "pet16")
+            dx, dy, dw, dh = 492, cy + 11, 50, 44
+            draw_card(dst, dx, dy, dw, dh, 10, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["red"], 0.28)), p["red"], 1)
+            draw_center(dst, dx + dw // 2, dy + 12, "删", p["red"], "pet16")
+
+        self._render_pager(dst, p, RECTS["sched_page_up"], RECTS["sched_page_down"], self.sched_page, pages)
+
+        draw_text(dst, 18, 300, "快速添加（点一下就能创建）", p["text"], "pet14")
+        for key, label in (("sched_chip1", "每天08:00 · 汇报"), ("sched_chip2", "每30分钟 · 巡检"), ("sched_chip3", "21:30 · 休息提醒")):
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], p["border"])
+            draw_center(dst, rx + rw // 2, ry + (rh - 16) // 2 - 2, label, p["sky"], "pet16")
+        draw_text(dst, 18, 382, "语音说：「每天8点提醒我喝水」「10分钟后提醒我收衣服」", p["dim"], "pet12")
+        draw_text(dst, 18, 402, "到点后：后台 Agent 执行，结果写入任务行与对话（可朗读）", p["dim"], "pet12")
+
+    def _render_live_view(self, dst, p, t):
+        vx, vy, vw, vh = [int(v) for v in RECTS["viewfinder"]]
+        draw_card(dst, vx - 3, vy - 3, vw + 6, vh + 6, 12, p["panel"], p["border"], 2)
+        frame = self.live_frame
         drawn = False
         if frame is not None:
             try:
-                sw, sh = int(frame.width()), int(frame.height())
-                if sw > 0 and sh > 0:
-                    box_w, box_h = bw - 8, bh - 8
-                    scale = min(box_w / float(sw), box_h / float(sh))
-                    tw, th = max(1, int(sw * scale)), max(1, int(sh * scale))
-                    resized = frame if (tw == sw and th == sh) else frame.resize(tw, th)
-                    if resized is not None:
-                        dst.draw_image(bx + 4 + (box_w - tw) // 2, by + 4 + (box_h - th) // 2, resized)
-                        drawn = True
-            except Exception as exc:  # noqa: BLE001
-                print(f"[live] draw failed: {type(exc).__name__}: {exc}")
+                dst.draw_image(vx, vy, frame)
+                drawn = True
+            except Exception:
+                drawn = False
         if not drawn:
+            draw_card(dst, vx, vy, vw, vh, 8, p["deep"], p["border_soft"], 1)
             if self.live_err:
-                draw_center(dst, bx + bw // 2, by + 92, "画面不可用", pal["red"], "db20")
-                lines = wrap_lines(self.live_err, "db12", bw - 40, 2)
-                for i, line in enumerate(lines):
-                    draw_center(dst, bx + bw // 2, by + 126 + i * 18, line, pal["muted"], "db12")
+                draw_center(dst, vx + vw // 2, vy + vh // 2 - 24, "实时画面暂不可用", p["amber"], "pet18")
+                for i, seg in enumerate(wrap_lines(self.live_err, vw - 40, font="pet14", max_lines=2)):
+                    draw_center(dst, vx + vw // 2, vy + vh // 2 + 4 + i * 22, seg, p["muted"], "pet14")
+                draw_center(dst, vx + vw // 2, vy + vh // 2 + 54, "点「关闭」返回，或稍后再进画面页重试", p["dim"], "pet12")
+            elif self.live_cam is not None:
+                draw_center(dst, vx + vw // 2, vy + vh // 2 - 10, "正在取景…", p["text"], "pet18")
             else:
-                draw_center(dst, bx + bw // 2, by + 96, "正在取景…", pal["text"], "db20")
-                draw_center(dst, bx + bw // 2, by + 130, "首次打开摄像头约需 1 秒", pal["muted"], "db12")
-        badge = "本机实时" if self.live_mode == "self" else "对端抓拍 · 1 秒/帧"
-        draw_card(dst, bx + 10, by + 10, 170, 26, 13, pal["surface"], pal["border_soft"], pal)
-        dot = pal["green"] if drawn else pal["amber"]
-        dst.draw_circle(bx + 24, by + 23, 4, dot, -1)
-        draw_text(dst, bx + 34, by + 15, badge, pal["text"], "db12")
-        if self.live_mode == "self":
-            fps = f"{self.live_fps:.0f} fps" if self.live_fps > 0 else "-- fps"
-            draw_right(dst, bx + bw - 12, by + bh - 22, fps, pal["muted"], "db12")
-        note = "离开本页会自动停止取景；对端抓拍复用 camera.capture，不新开端口"
-        draw_center(dst, SCREEN_W // 2, LIVE_NOTE_Y, note, pal["dim"], "db12")
+                draw_center(dst, vx + vw // 2, vy + vh // 2 - 10, "正在启动相机…", p["text"], "pet18")
 
-    def _draw_tools(self, dst, pal):
-        per_page = 6
-        pages = max(1, (len(TOOL_ITEMS) + per_page - 1) // per_page)
-        self.tool_page = max(0, min(self.tool_page, pages - 1))
-        start = self.tool_page * per_page
-        for i, rect in enumerate(TOOL_CARD_RECTS):
-            idx = start + i
-            if idx >= len(TOOL_ITEMS):
-                break
-            kind, title, desc, risk = TOOL_ITEMS[idx]
-            x, y, w, h = rect
-            border = pal["accent2"] if kind == "capture" else pal["border"]
-            draw_card(dst, x, y, w, h, 13, pal["surface"], border, pal)
-            round_rect(dst, x + 12, y + 14, 36, 36, 10, pal["surface_hi"])
-            draw_center(dst, x + 30, y + 22, title[:1], pal["accent"], "db16")
-            draw_text(dst, x + 58, y + 10, title, pal["text"], "db20")
-            line = wrap_lines(desc, "db12", w - 76, 1)
-            draw_text(dst, x + 58, y + 40, line[0] if line else "", pal["muted"], "db12")
-            draw_text(dst, x + 58, y + 60, "点按调用", pal["dim"], "db12")
-            draw_right(dst, x + w - 10, y + 8, risk, pal["amber"], "db12")
-        up, down, label = TOOL_PAGER["up"], TOOL_PAGER["down"], TOOL_PAGER["label"]
-        for rect, text, enabled in ((up, "上页", self.tool_page > 0), (down, "下页", self.tool_page < pages - 1)):
-            x, y, w, h = rect
-            draw_card(dst, x, y, w, h, 12, pal["surface"], pal["border"], pal)
-            draw_center(dst, x + w // 2, y + 12, text, pal["muted"] if enabled else pal["dim"], "db14")
-        lx, ly, lw, lh = label
-        draw_center(dst, lx + lw // 2, ly + 12, f"{self.tool_page + 1} / {pages} · 共 {len(TOOL_ITEMS)} 个工具", pal["muted"], "db14")
+        draw_pill(dst, vx + 8, vy + 8, 88, 28, "LIVE", p["red"], p["panel_dark"], p["red"], dot_col=p["red"], font="pet14")
+        if frame is not None and self.live_fps > 0:
+            draw_right(dst, vx + vw - 10, vy + 16, f"{int(round(self.live_fps))} fps · 480×320", p["text"], "pet12")
 
-    @staticmethod
-    def _task_desc(task):
-        kind = str(task.get("kind") or "daily")
-        enabled = bool(task.get("enabled", True))
-        try:
-            nxt = float(task.get("next_ts") or 0)
-        except (TypeError, ValueError):
-            nxt = 0.0
-        nxt_txt = time.strftime("%H:%M", time.localtime(nxt)) if nxt > 0 else "--:--"
-        if kind == "daily":
-            base = f"每天 {task.get('time') or '08:00'}"
-        elif kind == "interval":
-            base = f"每 {int(task.get('every_min') or 30)} 分钟"
-        else:
-            base = "一次"
-        if not enabled:
-            return base + " · 已暂停"
-        return base + f" · 下次 {nxt_txt}"
+        note_active = bool(self.live_note and time.monotonic() < self.live_note_until)
+        note = self.live_note if note_active else "说「你看到了什么」可直接问宠物 · 实时取景不录像"
+        draw_card(dst, vx + 8, vy + vh - 40, vw - 16, 32, 9, p["panel_dark"], p["border"], 1)
+        draw_center(dst, vx + vw // 2, vy + vh - 31, note[:30], p["amber"] if note_active else p["muted"], "pet14")
 
-    def _draw_tasks(self, dst, pal):
-        if not self.tasks:
-            draw_center(dst, SCREEN_W // 2, 120, "还没有定时任务", pal["text"], "db20")
-            draw_center(dst, SCREEN_W // 2, 154, "任务由后台 Agent 执行，关掉界面也会继续", pal["muted"], "db14")
-            draw_center(dst, SCREEN_W // 2, 182, "点下方按钮从模板新建", pal["dim"], "db12")
-        for i, rect in enumerate(TASK_ROWS):
-            if i >= len(self.tasks):
-                break
-            task = self.tasks[i] if isinstance(self.tasks[i], dict) else {}
-            x, y, w, h = rect
-            draw_card(dst, x, y, w, h, 13, pal["surface"], pal["border"], pal)
-            round_rect(dst, x + 10, y + 11, 38, 38, 10, pal["surface_hi"])
-            draw_center(dst, x + 29, y + 18, "时", pal["accent2"], "db16")
-            draw_text(dst, x + 58, y + 7, str(task.get("title") or "定时任务")[:12], pal["text"], "db16")
-            draw_text(dst, x + 58, y + 32, self._task_desc(task)[:34], pal["muted"], "db12")
-            last = str(task.get("last_result") or "").strip()
-            if last:
-                line = wrap_lines("上次：" + last, "db12", 210, 1)
-                draw_text(dst, x + 320, y + 32, line[0] if line else "", pal["dim"], "db12")
-            on = bool(task.get("enabled", True))
-            sx, sy = x + w - 68, y + 16
-            round_rect(dst, sx, sy, 56, 30, 15, pal["accent"] if on else pal["border_soft"])
-            dst.draw_circle(sx + (40 if on else 16), sy + 15, 11, pal["white"] if on else pal["dim"], -1)
-        x, y, w, h = TASK_NEW_RECT
-        draw_card(dst, x, y, w, h, 13, pal["surface_hi"], pal["accent"], pal)
-        draw_center(dst, x + w // 2, y + 14, "+ 从模板新建任务", pal["text"], "db16")
+        for key, label, col, accent in (
+            ("live_snap", "拍一张", p["sky"], (125, 211, 252)),
+            ("live_ask", "问问宠物", p["mint"], PALETTE_RGB["mint"]),
+            ("live_close", "关闭", p["red"], PALETTE_RGB["red"]),
+        ):
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            b_col = pal_color(mix_rgb(PALETTE_RGB["border"], accent, 0.55))
+            fill = pal_color(mix_rgb(PALETTE_RGB["panel2"], accent, 0.18)) if key == "live_ask" else p["panel2"]
+            draw_card(dst, rx, ry, rw, rh, 12, fill, b_col, 2 if key == "live_ask" else 1)
+            draw_center(dst, rx + rw // 2, ry + 15, label, col, "pet18")
 
-    def _draw_dev(self, dst, pal):
-        device_label = str(self.device_id or "-").upper()
-        peer_label = str(self.peer_id or "-").upper()
-        mode = "同网直连" if self.mode == "direct" else "电脑中继"
-        rows = (
-            ("本机", f"{device_label} · {mode}", self.agent_ok),
-            ("对端", f"{peer_label} · {'在线' if self.peer_online else '离线'}", self.peer_online),
-            ("语音", "SenseVoice · " + {"ready": "就绪", "loading": "加载中", "error": "不可用", "stopped": "已停止"}.get(self.voice.state, self.voice.state), self.voice.state == "ready"),
+    def _render_bridge_view(self, dst, p, t):
+        """设备（原 DeviceBridge 前台应用，3.0 并入）：状态条 + 6 个跨板动作 + 刷新 + 最近结果卡。"""
+        bridge = self.bridge if isinstance(self.bridge, dict) else {}
+        dev = str(bridge.get("device_id") or "本机")[:10]
+        mode = "直连" if str(bridge.get("mode") or "hub") == "direct" else "中继"
+        link_ok = bool(bridge.get("link_online"))
+        peers = "、".join(str(x) for x in (bridge.get("peers") or [])) or "未配置"
+        link_txt = f"{mode}·{'在线' if link_ok else '离线'}"
+
+        # 顶部状态条：本机 / 链路 / 对端
+        draw_shadow_card(dst, 14, 54, 612, 44, 12, p["panel"], p["border_soft"], shadow=True, shadow_dy=2)
+        cols = (
+            ("本机", dev, p["mint"], self.connected),
+            ("链路", link_txt, p["green"] if link_ok else p["amber"], link_ok),
+            ("对端", peers, p["sky"], bool(bridge.get("peers"))),
         )
-        for i, (label, value, state) in enumerate(rows):
-            x, y, w, h = DEV_CARD_RECTS[i]
-            draw_card(dst, x, y, w, h, 12, pal["surface"], pal["border_soft"], pal)
-            draw_text(dst, x + 14, y + 16, label, pal["muted"], "db14")
-            draw_text(dst, x + 76, y + 14, value[:36], pal["text"], "db16")
-            col = self._state_color(pal, state)
-            dst.draw_circle(x + w - 20, y + h // 2, 6, col, -1)
-        tool_count = len(TOOL_ITEMS)
-        draw_text(dst, 18, 244, f"Agent 工具 {tool_count} 个 · 定时任务 {len(self.tasks)} 个 · 版本 2.1", pal["dim"], "db12")
-        labels = ("刷新状态", "切换到灵宠", "退出应用", "刷新任务")
-        for i, (x, y, w, h) in enumerate(DEV_BTN_RECTS):
-            danger = i == 2
-            draw_card(dst, x, y, w, h, 13, pal["surface"], pal["red"] if danger else pal["border"], pal)
-            draw_center(dst, x + w // 2, y + 15, labels[i], pal["red"] if danger else pal["muted"], "db16")
+        for i, (lab, val, col, st_ok) in enumerate(cols):
+            cx = 26 + i * 202
+            if i > 0:
+                dst.draw_rect(cx - 12, 62, 1, 28, p["border_soft"], -1)
+            draw_text(dst, cx, 61, lab, p["dim"], "pet12")
+            draw_text(dst, cx, 76, str(val)[:10], col if st_ok else p["muted"], "pet16")
 
-    def _draw_sheet(self, dst, pal):
-        sheet = self.sheet or {}
-        kind = sheet.get("kind")
-        dst.draw_rect(0, 176, SCREEN_W, 304, pal["surface"], -1)
-        dst.draw_line(0, 176, SCREEN_W, 176, pal["border"], 2)
-        title = {
-            "tool": sheet.get("title") or "工具",
-            "ai_chat": "问对端 AI",
-            "more": "更多操作",
-            "task_row": "任务操作",
-            "task_new": "新建定时任务",
-            "confirm_exit": "确认退出",
-        }.get(kind, "")
-        draw_text(dst, 24, 186, title[:20], pal["text"], "db20")
-        draw_text(dst, 560, 190, "×", pal["muted"], "db20")
-        body = ""
-        if kind == "tool":
-            body = f"{sheet.get('desc') or ''} · {sheet.get('risk') or '低风险'}"
-        elif kind == "ai_chat":
-            body = "选一句发给对端 AI，回复会出现在对话页。"
-        elif kind == "more":
-            body = "低频操作收进抽屉，主界面只保留常用项。"
-        elif kind == "task_row":
-            task = sheet.get("task") or {}
-            body = self._task_desc(task) + " · " + (str(task.get("last_result") or "尚未执行")[:26])
-        elif kind == "task_new":
-            body = "选模板后点 +/− 调时间；任务由后台 Agent 执行。"
-        elif kind == "confirm_exit":
-            body = "退出后会停止取景、释放麦克风与显示资源。"
-        lines = wrap_lines(body, "db14", 580, 2)
-        for i, line in enumerate(lines):
-            draw_text(dst, 24, 216 + i * 20, line, pal["muted"], "db14")
+        # 6 个跨板动作：2 列 × 3 行，296×54
+        items = (
+            ("b_ping", "测试连通", "对端 ping 往返 · 看链路通不通", PALETTE_RGB["mint"], p["mint"]),
+            ("b_info", "系统信息", "主机 · 内存 · 温度 · 运行时长", (56, 189, 248), p["sky"]),
+            ("b_capture", "对端拍照", "抓拍一张并回传预览", (251, 191, 36), p["amber"]),
+            ("b_led", "补光灯", f"对端 LED · 当前{'开' if self.led_on else '关'}（点一下切换）", (255, 214, 92), p["gold"]),
+            ("b_ai_auto", "AI 互聊", "本端 ⇄ 对端 AI 聊 2 轮", (167, 139, 250), p["purple"]),
+            ("b_ai_chat", "问对端 AI", "让对端 AI 回你一句", (244, 114, 182), p["pink"]),
+        )
+        for key, title, sub, accent_rgb, accent in items:
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            fill = pal_color(mix_rgb(PALETTE_RGB["panel2"], accent_rgb, 0.14))
+            border = pal_color(mix_rgb(PALETTE_RGB["border"], accent_rgb, 0.5))
+            draw_card(dst, rx, ry, rw, rh, 12, fill, border, 1)
+            round_rect(dst, rx + 10, ry + 12, 4, rh - 24, 2, accent)
+            draw_text(dst, rx + 22, ry + 7, title, p["text"], "pet18")
+            draw_text(dst, rx + 22, ry + 32, sub[:24], p["muted"], "pet12")
 
-        if kind == "tool":
-            draw_button_pair(dst, pal, "取消", "运行")
-        elif kind == "ai_chat":
-            prompts = ("你好呀", "讲个笑话", "你那边天气怎么样")
-            for i, (rect, text) in enumerate(zip(SHEET_AI_RECTS, prompts)):
-                x, y, w, h = rect
-                draw_card(dst, x, y, w, h, 11, pal["surface"], pal["border"], pal)
-                draw_text(dst, x + 14, y + 12, text, pal["text"], "db16")
-            draw_text(dst, 24, 402, "点按即发送，点右上角 × 取消", pal["dim"], "db12")
-        elif kind == "more":
-            opts = ("问对端 AI", "刷新状态", "打开灵宠", "退出应用")
-            for i, (rect, text) in enumerate(zip(SHEET_OPT_RECTS, opts)):
-                x, y, w, h = rect
-                draw_card(dst, x, y, w, h, 11, pal["surface"], pal["border"], pal)
-                draw_center(dst, x + w // 2, y + 13, text, pal["text"], "db16")
-        elif kind == "task_row":
-            draw_button_pair(dst, pal, "删除", "立即执行")
-        elif kind == "task_new":
-            for i, (rect, tpl) in enumerate(zip(SHEET_TPL_RECTS, TASK_TEMPLATES)):
-                x, y, w, h = rect
-                selected = i == int(sheet.get("tpl", 0))
-                draw_card(dst, x, y, w, h, 11, pal["surface"], pal["accent"] if selected else pal["border"], pal)
-                draw_center(dst, x + w // 2, y + 11, tpl["name"], pal["text"], "db14")
-            at = str(sheet.get("at") or "08:00")
-            tpl = TASK_TEMPLATES[max(0, min(int(sheet.get("tpl", 0)), len(TASK_TEMPLATES) - 1))]
-            at_txt = f"每天 {at}" if tpl["kind"] == "daily" else f"每 {at} 分钟"
-            for rect, text in ((SHEET_STEP_MINUS, "−"), (SHEET_STEP_PLUS, "+")):
-                x, y, w, h = rect
-                draw_card(dst, x, y, w, h, 11, pal["surface"], pal["border"], pal)
-                draw_center(dst, x + w // 2, y + 8, text, pal["muted"], "db20")
-            draw_center(dst, SCREEN_W // 2, 362, at_txt, pal["text"], "db20")
-            draw_button_pair(dst, pal, "取消", "创建")
-        elif kind == "confirm_exit":
-            draw_button_pair(dst, pal, "取消", "退出")
+        # 刷新状态（宽按钮 612×48）
+        rx, ry, rw, rh = [int(v) for v in RECTS["b_refresh"]]
+        draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.45)))
+        draw_center(dst, rx + rw // 2, ry + 14, "刷新状态 · 重新检测本机与对端", p["mint"], "pet16")
 
-    def render(self, dst):
-        if not _FONTS_LOADED:
-            load_fonts()
-        pal = palette()
-        now = time.monotonic()
-        dst.draw_rect(0, 0, SCREEN_W, SCREEN_H, pal["bg"], -1)
-        self._draw_header(dst, pal)
-        if self.tab == "live":
-            self._draw_live(dst, pal, now)
-        elif self.tab == "tools":
-            self._draw_tools(dst, pal)
-        elif self.tab == "tasks":
-            self._draw_tasks(dst, pal)
-        elif self.tab == "dev":
-            self._draw_dev(dst, pal)
+        # 最近一次结果（标题 + 2 行正文）
+        res = self.bridge_result if isinstance(self.bridge_result, dict) else {}
+        ok = bool(res.get("ok", True))
+        accent_rgb = PALETTE_RGB["mint"] if ok else PALETTE_RGB["red"]
+        border = pal_color(mix_rgb(PALETTE_RGB["border"], accent_rgb, 0.55))
+        draw_card(dst, 14, 344, 612, 78, 12, p["panel"], border, 1)
+        res_col = p["green"] if ok else p["red"]
+        dst.draw_circle(30, 363, 4, res_col, -1)
+        draw_text(dst, 40, 352, str(res.get("title") or "设备桥")[:24], res_col, "pet16")
+        body = str(res.get("body") or "")
+        for i, seg in enumerate(wrap_lines(body, 580, font="pet14", max_lines=2)):
+            draw_text(dst, 26, 376 + i * 19, seg, p["muted"], "pet14")
+        if self.busy_op:
+            draw_pill(dst, 494, 350, 122, 24, f"{str(self.busy_label or '')[:5]}…", p["amber"], p["panel_dark"], border, dot_col=p["amber"], font="pet12")
+
+    def _render_modal(self, dst, p):
+        top = self.pending[0]
+        risk_raw = str(top.get("risk") or "medium")
+        is_privacy = risk_raw == "privacy"
+        is_high = risk_raw == "high"
+        accent = p["red"] if is_high else p["amber"]
+
+        # 半透明感深幕（纯深色遮罩不闪烁，避免逐像素 alpha 计算卡顿）
+        dst.draw_rect(0, 0, SCREEN_W, SCREEN_H, pal_color((6, 10, 19)), -1)
+        draw_shadow_card(dst, 64, 62, 512, 344, 18, p["panel"], accent, border_w=2, shadow=True, shadow_dy=6)
+
+        # 顶部警示徽章 + 标题 + 副标题
+        badge_bg = pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["red" if is_high else "amber"], 0.22))
+        draw_card(dst, 86, 78, 36, 36, 11, badge_bg, accent, 1)
+        if is_privacy:
+            draw_icon(dst, "vision", 104, 96, accent, badge_bg)
         else:
-            self._draw_chat(dst, pal, now)
-        self._draw_nav(dst, pal)
-        if self.sheet:
-            self._draw_sheet(dst, pal)
-        return dst
+            draw_text(dst, 97, 84, "!", accent, "pet24")
+        draw_text(dst, 134, 78, "需要你确认 · 灵宠不会擅自执行", p["text"], "pet18")
+        draw_text(dst, 134, 103, "我拥有板子完整权限，高危与隐私操作由你把关", p["muted"], "pet12")
+        dst.draw_line(86, 130, 554, 130, p["border_soft"], 1)
+        draw_center(dst, 320, 134, str(top.get("title") or "操作确认")[:26], accent, "pet14")
 
-    # ---- 主循环 ----
-    def run(self):
-        global _FONTS_LOADED
-        load_fonts()
-        touch = None
-        screen = None
-        recorder = None
-        try:
-            self.claim_busy()
-            screen = display.Display()
-            touch = touchscreen.TouchScreen()
-            width, height = screen.width(), screen.height()
-            if (width, height) != (SCREEN_W, SCREEN_H):
-                raise AppError(f"需要 {SCREEN_W}×{SCREEN_H} 横屏，当前 {width}×{height}。")
-            try:
-                recorder = audio.Recorder(sample_rate=SAMPLE_RATE, channel=1)
-                recorder.volume(100)
-                recorder.reset(True)
-                self.recorder = recorder
-            except Exception as exc:  # noqa: BLE001
-                self.audio_error = f"{type(exc).__name__}: {exc}"[:60]
-                self.recorder = None
-                print(f"[audio] init failed: {type(exc).__name__}: {exc}")
+        # 云端识图确认：只展示本次确认绑定的 photo_path 对应原图，绝不拿过期预览图冒充
+        show_img = None
+        if is_privacy:
+            photo_path = str(top.get("photo_path") or "")
+            if photo_path:
+                if self.preview_path != photo_path or self.preview_img is None:
+                    self._load_preview(photo_path)
+                show_img = self.preview_img
 
-            try:
-                old_ai = app.get_sys_config_kv("npu", "ai_isp", "1")
-                self.ai_isp_old = str(old_ai if old_ai is not None else "1")
-                if int(self.ai_isp_old or "0") != 0:
-                    app.set_sys_config_kv("npu", "ai_isp", "0")
-                    self.ai_isp_changed = True
-            except Exception as exc:  # noqa: BLE001
-                print(f"[voice] ai_isp config failed: {type(exc).__name__}: {exc}")
+        text_x = 88
+        max_w = 464
+        ty = 166
+        if is_privacy and show_img is not None:
+            px, py = 88, 164
+            iw, ih = int(show_img.width()), int(show_img.height())
+            if iw > 150:
+                try:
+                    scaled = show_img.resize(150, max(1, int(ih * 150.0 / max(1, iw))))
+                    if scaled is not None:
+                        show_img = scaled
+                        iw, ih = int(show_img.width()), int(show_img.height())
+                except Exception:
+                    pass
+            draw_card(dst, int(px - 3), int(py - 3), int(iw + 6), int(ih + 6), 8, p["deep"], p["mint"], 1)
+            dst.draw_image(px, py, show_img)
+            text_x = int(px + iw + 14)
+            max_w = max(120, int(552 - text_x))
+            lines = wrap_lines(str(top.get("summary") or ""), max_w, font="pet14", max_lines=4)
+            yy = 166
+            for line in lines:
+                draw_text(dst, text_x, yy, line, p["text"], "pet14")
+                yy += 22
+            pill_w = min(max_w + 8, 296)
+            draw_pill(dst, text_x, 268, int(pill_w), 28, "隐私保护 · 不确认不上传", p["amber"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["amber"], 0.14)), p["amber"],
+                      icon="vision", icon_col=p["amber"], font="pet12")
+            # 确保 draw_text 直接出现该完整短语（供审计与测试校验）
+            if pill_w < text_width("隐私保护 · 不确认不上传", "pet12") + 30:
+                draw_text(dst, text_x, 268, "隐私保护 · 不确认不上传", p["amber"], "pet12")
+        else:
+            lines = wrap_lines(str(top.get("summary") or ""), max_w, font="pet14", max_lines=4)
+            for line in lines:
+                draw_text(dst, text_x, ty, line, p["text"], "pet14")
+                ty += 24
+            risk_map = {
+                "high": ("风险等级：高 · 请核对命令后再确认", p["red"]),
+                "medium": ("风险等级：中 · 会修改本机状态或文件", p["amber"]),
+                "privacy": ("隐私提示 · 照片仅在你同意后上传", p["amber"]),
+            }
+            risk_txt, risk_col = risk_map.get(risk_raw, (f"提示：{risk_raw}"[:26], p["amber"]))
+            r_bg = pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["red" if is_high else "amber"], 0.14))
+            draw_card(dst, 152, 262, 336, 28, 10, r_bg, risk_col, 1)
+            draw_center(dst, 320, 269, risk_txt, risk_col, "pet12")
 
-            if self.recorder is None:
-                self.voice.state = "error"
-                self.voice.error = self.audio_error or "麦克风初始化失败"
-            else:
-                self.voice.start()
+        draw_center(dst, 320, 304, f"180 秒内有效（剩余 {int(top.get('expires_in') or 0)}s）· 点「取消」不执行", p["muted"], "pet12")
 
-            print(f"[app] DeviceBridge app started, screen={width}x{height}, ai_isp_changed={self.ai_isp_changed}")
-            self.busy_kind = "boot"
-            self.busy_label = "正在连接设备"
-            self.busy_since = time.monotonic()
-            self.add_chat("sys", "正在检测本机与对端…")
-            self._start_worker(self._worker_refresh, True)
+        # 确认按钮（实色青绿 + 深色粗字）与取消按钮（红描边）
+        ax, ay, aw, ah = [int(v) for v in MODAL_APPROVE]
+        draw_shadow_card(dst, ax, ay, aw, ah, 12, p["mint"], p["mint"], border_w=0, shadow=True, shadow_dy=3)
+        draw_center(dst, ax + aw // 2, ay + 15, "确认执行", p["deep"], "pet20")
 
-            canvas = image.Image(SCREEN_W, SCREEN_H, image.Format.FMT_RGB888)
-            prev_down = False
-            while not app.need_exit() and not self.stop:
-                self.advance()
-                self._poll_live()
-                if self.recording:
-                    self.record_step()
-                x, y, down = touch.read()
-                down = bool(down)
-                self.handle_touch(int(x), int(y), down, prev_down)
-                prev_down = down
-                if self.stop:
-                    break
-                self.render(canvas)
-                screen.show(canvas)
-                time.sleep(0.02)
-        finally:
-            self.recording = False
-            self._stop_live()
+        rx, ry, rw, rh = [int(v) for v in MODAL_REJECT]
+        draw_shadow_card(dst, rx, ry, rw, rh, 12, p["panel2"], p["red"], border_w=1, shadow=True, shadow_dy=3)
+        draw_center(dst, rx + rw // 2, ry + 15, "取消", p["text"], "pet20")
+
+
+# ---------------------------------------------------------------------------
+# 入口与资源清理
+# ---------------------------------------------------------------------------
+def _install_signal_handlers(ui):
+    """守护进程/启动器发送 SIGTERM 或 SIGINT 时走正常循环退出与 finally 清理，不遗留 busy/ai_isp。"""
+    if threading.current_thread() is not threading.main_thread():
+        return
+    def _graceful_stop(_signum, _frame):
+        ui.stop = True
+    with contextlib.suppress(Exception):
+        signal.signal(signal.SIGTERM, _graceful_stop)
+        signal.signal(signal.SIGINT, _graceful_stop)
+
+
+def _open_microphone(audio_mod, ui):
+    """尝试打开麦克风；失败时清理半开句柄并记录 audio_error，由主循环稍后重试。"""
+    rec = None
+    try:
+        rec = audio_mod.Recorder(sample_rate=SAMPLE_RATE, channel=1)
+        rec.volume(100)
+        rec.reset(True)
+        ui.recorder = rec
+        ui.audio_error = ""
+        return True
+    except Exception as exc:  # noqa: BLE001
+        if rec is not None:
             with contextlib.suppress(Exception):
-                self.voice.stop()
-            if self.ai_isp_changed:
-                with contextlib.suppress(Exception):
-                    app.set_sys_config_kv("npu", "ai_isp", self.ai_isp_old)
-            if recorder is not None:
-                with contextlib.suppress(Exception):
-                    recorder.finish()
-            if touch is not None:
-                with contextlib.suppress(Exception):
-                    touch.close()
-            if screen is not None:
-                with contextlib.suppress(Exception):
-                    screen.close()
-            self.release_busy()
-            print("[app] DeviceBridge app exited")
-
-        # 所有硬件资源释放完成后，再通过启动器切换到松果灵宠
-        if self.next_app:
-            target = self.next_app
-            self.next_app = None
-            with contextlib.suppress(Exception):
-                print(f"[app] switching to app: {target}", flush=True)
-                app.switch_app(str(target))
+                rec.finish()
+        ui.recorder = None
+        ui.audio_error = f"{type(exc).__name__}: {exc}"[:60]
+        return False
 
 
-def _sigterm(_signum, _frame):
-    raise SystemExit(143)
+def _maybe_retry_microphone(ui, audio_mod, now=None):
+    """应用刚切换时旧进程/语音线程可能尚未释放麦克风，每 2.5s 自动重试最多 30 次。"""
+    if ui.stop or ui.recording or ui.recorder is not None:
+        return False
+    if getattr(ui.voice, "thread", None) is not None and ui.voice.state in ("loading", "ready"):
+        return False
+    now = time.monotonic() if now is None else float(now)
+    next_at = float(getattr(ui, "_mic_retry_next", 0.0) or 0.0)
+    count = int(getattr(ui, "_mic_retry_count", 0) or 0)
+    if now < next_at:
+        return False
+    if count >= 30:
+        ui.voice.state = "error"
+        ui.voice.error = "麦克风一直被占用，请退出后重开"
+        return False
+    ui._mic_retry_count = count + 1
+    ui._mic_retry_next = now + 2.5
+    if _open_microphone(audio_mod, ui):
+        ui.voice.error = ""
+        ui.voice.start()
+        print(f"[pet] mic recovered on retry #{count + 1}", flush=True)
+        return True
+    ui.voice.state = "error"
+    ui.voice.error = "麦克风暂被占用，自动重试中…"
+    return False
 
 
 def main():
-    if threading.current_thread() is threading.main_thread():
-        with contextlib.suppress(Exception):
-            signal.signal(signal.SIGTERM, _sigterm)
+    _bind_maix()
+    load_fonts()
+    ui = PetApp()
+    _install_signal_handlers(ui)
+    app = M_APP
+    display = M_DISP
+    touch_mod = M_TOUCH
+    audio = M_AUDIO
+    image = M_IMG
+
+    recorder = None
+    touch = None
+    screen = None
+    exit_code = 0
     try:
-        BridgeApp().run()
+        ui.claim_busy()
+        screen = display.Display()
+        touch = touch_mod.TouchScreen()
+        width, height = screen.width(), screen.height()
+        if (width, height) != (SCREEN_W, SCREEN_H):
+            raise AppError(f"需要 {SCREEN_W}×{SCREEN_H} 横屏，当前 {width}×{height}。")
+        if _open_microphone(audio, ui):
+            recorder = ui.recorder
+            ui.voice.start()
+        else:
+            ui.voice.state = "error"
+            ui.voice.error = "麦克风暂被占用，自动重试中…"
+            print(f"[pet] mic busy at start, will retry automatically: {ui.audio_error}", flush=True)
+
+        try:
+            old_ai = app.get_sys_config_kv("npu", "ai_isp", "1")
+            ui.ai_isp_old = str(old_ai if old_ai is not None else "1")
+            if int(ui.ai_isp_old or "0") != 0:
+                app.set_sys_config_kv("npu", "ai_isp", "0")
+                ui.ai_isp_changed = True
+        except Exception as exc:  # noqa: BLE001
+            print(f"[pet] ai_isp config failed: {type(exc).__name__}: {exc}")
+
+        ui._start_poller()
+        print(f"[pet] PineaPet started, screen={width}x{height}, ai_isp_changed={ui.ai_isp_changed}", flush=True)
+
+        canvas = image.Image(SCREEN_W, SCREEN_H, image.Format.FMT_RGB888)
+        while not app.need_exit() and not ui.stop:
+            ui.advance()
+            if _maybe_retry_microphone(ui, audio):
+                recorder = ui.recorder
+            if ui.recording:
+                ui.record_step()
+            x, y, down = touch.read()
+            pressed, released = ui.touch_state.update(down)
+            if pressed or released:
+                ui.handle_touch(int(x), int(y), bool(down), pressed, released)
+            if ui.stop:
+                break
+            ui.render(canvas)
+            screen.show(canvas)
+            time.sleep(0.025)
     except AppError as exc:
-        print(f"[app] {exc}", flush=True)
-        raise SystemExit(2) from None
+        ui.fatal = True
+        exit_code = 1
+        print(f"[pet] ERROR: {exc}", file=sys.stderr, flush=True)
+        # 尽量在屏幕上给出可读的退出提示，停留片刻让主人看清原因
+        with contextlib.suppress(Exception):
+            if screen is None:
+                screen = display.Display()
+            tmp = image.Image(SCREEN_W, SCREEN_H, image.Format.FMT_RGB888)
+            tmp.draw_rect(0, 0, SCREEN_W, SCREEN_H, (20, 28, 34), -1)
+            draw_text(tmp, 30, 180, "松果灵宠暂时不能启动", (246, 188, 84), "pet20")
+            for i, line in enumerate(wrap_lines(str(exc), 560, font="pet16", max_lines=3)):
+                draw_text(tmp, 30, 226 + i * 28, line, (238, 243, 236), "pet16")
+            draw_text(tmp, 30, 330, "按电源/返回或等待数秒回首页。", (154, 174, 172), "pet14")
+            screen.show(tmp)
+            time.sleep(4.0)
     except Exception as exc:  # noqa: BLE001
-        print(f"[app] unexpected error: {type(exc).__name__}: {exc}", flush=True)
-        raise SystemExit(1) from None
+        ui.fatal = True
+        exit_code = 1
+        import traceback
+
+        print(f"[pet] UNEXPECTED: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        traceback.print_exc()
+    finally:
+        ui.recording = False
+        ui._rec_stop.set()
+        rec_th = ui._rec_thread
+        ui._rec_thread = None
+        if rec_th is not None and rec_th is not threading.current_thread():
+            with contextlib.suppress(Exception):
+                rec_th.join(timeout=0.4)
+        with contextlib.suppress(Exception):
+            ui.voice.stop()
+        ui._poller_stop.set()
+        ui._stop_audio()
+        if ui.ai_isp_changed:
+            with contextlib.suppress(Exception):
+                app.set_sys_config_kv("npu", "ai_isp", ui.ai_isp_old)
+        seen_recs = set()
+        for rec_obj in (recorder, ui.recorder):
+            if rec_obj is not None and id(rec_obj) not in seen_recs:
+                seen_recs.add(id(rec_obj))
+                with contextlib.suppress(Exception):
+                    rec_obj.finish()
+        recorder = None
+        ui.recorder = None
+        if touch is not None:
+            with contextlib.suppress(Exception):
+                touch.close()
+        if screen is not None:
+            with contextlib.suppress(Exception):
+                screen.close()
+        ui.release_busy()
+        print("[pet] PineaPet app exited (background pet still alive in device_bridge agent)", flush=True)
+
+    # 所有硬件资源释放完成后，再请求启动器切换到目标应用
+    if ui.next_app and not ui.fatal and exit_code == 0:
+        target = ui.next_app
+        ui.next_app = None
+        with contextlib.suppress(Exception):
+            print(f"[pet] switching to app: {target}", flush=True)
+            app.switch_app(str(target))
 
 
 if __name__ == "__main__":

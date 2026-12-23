@@ -158,6 +158,8 @@ python -B device_bridge/dbridge/cli.py down --config .maixpy/device_bridge.json
 
 ### 后台新增接口与工具
 
+- **实时 AI 通话（3.3 起）**：首页「更多」抽屉第一行「AI 通话」进入全屏通话模态，持续把麦克风 16 kHz 音频按 1 秒 Unit 推给云端 omni 模型（`minicpm-o5-realtime`，FC 双工 v5），模型的话以 24 kHz 语音实时回落播放，可静音/挂断，整轮对话写入「对话」历史。后端接口 `call_start` / `call_feed` / `call_take` / `call_stop` / `call_status`，协议细节、音色参考与半双工限制见 [`docs/realtime-call.md`](docs/realtime-call.md)。
+
 - **跨板签名工具（走 `/call` + HMAC + `allowed_callers` ACL）**：`pet.card`（公开名片，无隐私字段）、`pet.social`（串门/玩耍/送礼/传话/夸夸，身份强制取验签后的 `ctx.caller`，支持 `event_id` 幂等）、`pet.delegate`（跨板宠物任务委派，并发 1，对端默认只读执行）。`build_tools` 通过 `CallContext.agent` 拿到 `pet_engine`，并在 `harness-config` / `peers` 自定义工具中自动生成 `<peer>_pet_card`、`<peer>_pet_social`、`<peer>_pet_delegate` 别名。
 - **localhost 宠物控制接口（仅 `127.0.0.1` / `::1`）**：`GET /pet/status`、`GET /pet/events`、`POST /pet/action`（前台 `pineapet` 使用）；`POST /harness/local/pet_status|pet_care|pet_social` 专供本机 O5 Harness 自定义 HTTP 工具使用（返回纯文本，只开放看状态、照顾和社交，**不开放 shell**），用以下命令生成可合并进 `/root/o5_config.json` 的配置片段：
 
