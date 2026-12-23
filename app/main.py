@@ -336,6 +336,8 @@ def parse_pet_command(raw_text):
         r"^(?:打开|配置|设置)?(?:远端配置|远端设置|远程配置|远端服务器)$", compact
     ):
         return {"kind": "open_sheet", "sheet": "remote"}
+    if re.search(r"(打电话|语音通话|实时通话|实时语音|发起通话|开个通话)", compact) or compact in ("通话", "打给你"):
+        return {"kind": "call"}
 
     # 4. 拍照 / 朗读 / 改名
     if re.search(r"(拍照|拍一张|拍张照|拍张照片|咔嚓|看看周围|看看镜头)", compact):
@@ -2986,6 +2988,10 @@ class PetApp:
                 self._bridge_call("ai_chat", text="你好，请用一句话介绍一下你自己。")
             else:
                 self._bridge_call(action, text=str(intent.get("text") or ""))
+            return
+
+        if kind == "call":
+            self.start_call()
             return
 
         if kind == "care":
