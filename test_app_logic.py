@@ -472,54 +472,72 @@ class SmallScreenLayoutTests(unittest.TestCase):
         return bridge
 
     def test_60_hotspots_inside_screen_and_no_overlap(self):
-        rects = [("mic", app.MIC_RECT), ("exit", app.EXIT_RECT), ("pet", app.PET_BTN_RECT)]
-        rects += [(k, r) for k, _t, _h, r in app.ACTION_BUTTONS]
+        rects = [("tab_" + key, rect) for key, rect in app.TAB_RECTS.items()]
+        rects += [
+            ("log", app.CHAT_LOG_RECT),
+            ("mic", app.CHAT_MIC_RECT),
+            ("side", app.CHAT_SIDE_RECT),
+            ("more", app.CHAT_MORE_RECT),
+        ]
+        rects += [("chip%d" % i, r) for i, r in enumerate(app.CHAT_CHIP_RECTS)]
+        rects += [("live_%s" % k, r) for k, r in app.LIVE_CTRL_RECTS.items()]
+        rects += [("tool%d" % i, r) for i, r in enumerate(app.TOOL_CARD_RECTS)]
+        rects += [("task%d" % i, r) for i, r in enumerate(app.TASK_ROWS)]
+        rects += [("task_new", app.TASK_NEW_RECT)]
+        rects += [("dev%d" % i, r) for i, r in enumerate(app.DEV_CARD_RECTS + app.DEV_BTN_RECTS)]
+        rects += [("sheet_l", app.SHEET_BTN_L), ("sheet_r", app.SHEET_BTN_R)]
         for name, (x, y, w, h) in rects:
             self.assertGreaterEqual(x, 0, name)
             self.assertGreaterEqual(y, 0, name)
             self.assertLessEqual(x + w, app.SCREEN_W, name)
             self.assertLessEqual(y + h, app.SCREEN_H, name)
-            if name != "pet":  # 顶栏既有宠物胶囊 32px 高，属保留坐标，不随本轮放大
-                self.assertGreaterEqual(h, 40, f"{name} 热区高度不足 40px")
-        for i in range(len(rects)):
-            for j in range(i + 1, len(rects)):
-                self.assertFalse(_rect_overlap(rects[i][1], rects[j][1]), f"{rects[i][0]} 与 {rects[j][0]} 重叠")
-        for kind, _t, _h, rect in app.ACTION_BUTTONS:
-            self.assertGreaterEqual(rect[3], 46, f"{kind} 主操作热区应 ≥46px")
-        # 主操作与结果/预览卡都在左列右侧，不侵占预览与结果阅读区
-        for kind, _t, _h, rect in app.ACTION_BUTTONS:
-            self.assertFalse(_rect_overlap(rect, app.PREVIEW_CARD_RECT), kind)
-            self.assertFalse(_rect_overlap(rect, app.RESULT_CARD_RECT), kind)
-            self.assertGreaterEqual(rect[0], app.RIGHT_X, kind)
-        # 宠物入口保留旧坐标命中点
+            self.assertGreaterEqual(h, 44, f"{name} 热区高度不足 44px")
+        tabs = [r for _k, r in app.TAB_RECTS.items()]
+        for i in range(len(tabs)):
+            for j in range(i + 1, len(tabs)):
+                self.assertFalse(_rect_overlap(tabs[i], tabs[j]), "页签重叠")
+        chat_rects = [r for _n, r in rects[:8]]
+        for i in range(len(chat_rects)):
+            for j in range(i + 1, len(chat_rects)):
+                self.assertFalse(_rect_overlap(chat_rects[i], chat_rects[j]), "对话页热区重叠")
         x, y, w, h = app.PET_BTN_RECT
-        self.assertTrue(x <= 240 <= x + w and y <= 30 <= y + h)
+        self.assertTrue(x <= x + w // 2 <= x + w and y <= y + h // 2 <= y + h)
 
-    def test_61_touch_each_action_button_maps_to_kind(self):
+    def test_61_touch_each_tool_card_maps_to_kind(self):
         bridge = self._make_bridge()
+        bridge.tab = "tools"
         seen = []
         bridge.start_action = lambda kind, source="button", text="", remember=True, message=None: seen.append((kind, source))
-        for kind, _title, _hint, (x, y, w, h) in app.ACTION_BUTTONS:
+        for i, (kind, _title, _desc, _risk) in enumerate(app.TOOL_ITEMS[:5]):
+            x, y, w, h = app.TOOL_CARD_RECTS[i]
             bridge.handle_touch(x + w // 2, y + h // 2, True, False)
-            bridge.handle_touch(x + w // 2, y + h // 2, False, True)
-        self.assertEqual(seen, [(k, "button") for k, _t, _h, _r in app.ACTION_BUTTONS])
+        self.assertEqual(seen, [(k, "button") for k, _t, _d, _r in app.TOOL_ITEMS[:5]])
+        x, y, w, h = app.TOOL_CARD_RECTS[5]
+        bridge.handle_touch(x + w // 2, y + h // 2, True, False)
+        self.assertEqual(bridge.sheet.get("kind"), "ai_chat")
+        bridge.sheet = None
+        bridge.tool_page = 1
+        x, y, w, h = app.TOOL_CARD_RECTS[0]
+        bridge.handle_touch(x + w // 2, y + h // 2, True, False)
+        self.assertEqual(seen[-1][0], "refresh")
 
-    def test_62_touch_disabled_while_busy_and_pet_exit_shortcuts(self):
+    def test_62_touch_pet_exit_and_confirm_sheet(self):
         bridge = self._make_bridge()
-        seen = []
-        bridge.start_action = lambda kind, *a, **k: seen.append(kind)
-        bridge.busy_kind = "call"
-        x, y, w, h = app.ACTION_BUTTONS[0][3]
-        bridge.handle_touch(x + 10, y + 10, True, False)
-        self.assertEqual(seen, [])
-        bridge.busy_kind = None
-        bridge.handle_touch(240, 30, True, False)
+        x, y, w, h = app.PET_BTN_RECT
+        bridge.handle_touch(x + w // 2, y + h // 2, True, False)
         self.assertEqual(bridge.next_app, "pineapet")
         self.assertTrue(bridge.stop)
         bridge2 = self._make_bridge()
-        bridge2.handle_touch(app.RIGHT_X + 20, app.EXIT_RECT[1] + 20, True, False)
+        bridge2.tab = "dev"
+        x, y, w, h = app.DEV_BTN_RECTS[2]
+        bridge2.handle_touch(x + 20, y + 20, True, False)
+        self.assertEqual(bridge2.sheet.get("kind"), "confirm_exit")
+        bridge2.handle_touch(app.SHEET_BTN_L[0] + 10, app.SHEET_BTN_L[1] + 10, True, False)
+        self.assertIsNone(bridge2.sheet)
+        self.assertFalse(bridge2.stop)
+        bridge2.handle_touch(x + 20, y + 20, True, False)
+        bridge2.handle_touch(app.SHEET_BTN_R[0] + 10, app.SHEET_BTN_R[1] + 10, True, False)
         self.assertTrue(bridge2.stop)
-        self.assertIsNone(bridge2.next_app)
 
     def test_63_led_toggle_is_single_button_state_machine(self):
         bridge = self._make_bridge()

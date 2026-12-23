@@ -437,7 +437,7 @@ class PetEngine:
             self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
             return {"ok": True, "reply": reply, "message_id": self._last_message_id, "photo_path": str(p), "pending_info": pending, "pending": self.pending_for_ui()}
 
-        if op in ("schedule_list", "schedule_add", "schedule_remove", "schedule_toggle"):
+        if op in ("schedule_list", "schedule_add", "schedule_remove", "schedule_toggle", "schedule_run"):
             if op == "schedule_list":
                 return {"ok": True, "schedules": self.state.public_schedules(), "reply": self._schedules_text()}
             if op == "schedule_add":
@@ -1089,8 +1089,10 @@ class PetEngine:
         try:
             tool = str(sched.get("tool") or "")
             if tool:
-                args = sched.get("args") if isinstance(sched.get("args"), dict) else {}
-                res = self._execute_local_tool_safe(tool, dict(args), origin="owner")
+                args = dict(sched.get("args") or {}) if isinstance(sched.get("args"), dict) else {}
+                if tool == "board_sys" and not args.get("op"):
+                    args["op"] = "info"
+                res = self._execute_local_tool_safe(tool, args, origin="owner")
                 ok = bool(res.get("ok"))
                 text = self._summarize_tool_result(tool, res)
             else:

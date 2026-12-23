@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import os
@@ -142,9 +143,9 @@ class PureLogicTests(unittest.TestCase):
                     self.assertFalse(rects_overlap(pet_main.RECTS[k1], pet_main.RECTS[k2]), f"[{view}] {k1} 与 {k2} 热区重叠")
         self.assertEqual(view_names | containers, set(pet_main.RECTS), "每个 RECTS 热区都应归属于某个视图或容器")
 
-        # 底部 5 Tab：在屏内、两两不重叠、与所有视图热区不重叠、高度 ≥46
+        # 底部 6 Tab（3.0 合并设备桥）：在屏内、两两不重叠、与所有视图热区不重叠、高度 ≥46
         tabs = pet_main.TAB_RECTS
-        self.assertEqual(set(tabs), {"home", "chat", "live", "tools", "sched"})
+        self.assertEqual(set(tabs), {"home", "chat", "live", "tools", "sched", "bridge"})
         for name, (x, y, w, h) in tabs.items():
             self.assertLessEqual(x + w, pet_main.SCREEN_W, name)
             self.assertLessEqual(y + h, pet_main.SCREEN_H, name)
@@ -285,9 +286,18 @@ class UIBehaviorTests(unittest.TestCase):
         self.assertEqual(self.ui.pending, [])
 
     def test_13_switch_bridge_and_exit(self):
+        # 3.0 合并：顶栏「设备桥」不再退出本应用跳外部 App，而是切到本应用「设备」Tab
         self.ui.handle_touch(*center(pet_main.RECTS["bridge"]), True, True, False)
-        self.assertEqual(self.ui.next_app, "device_bridge")
-        self.assertTrue(self.ui.stop)
+        self.assertEqual(self.ui.view, "bridge")
+        self.assertFalse(self.ui.stop)
+        self.assertIsNone(self.ui.next_app)
+
+        # 语音「打开设备桥」同样只切 Tab
+        self.ui.switch_view("home")
+        self.ui.execute_intent(pet_main.parse_pet_command("打开设备桥"))
+        self.assertEqual(self.ui.view, "bridge")
+        self.assertFalse(self.ui.stop)
+        self.assertIsNone(self.ui.next_app)
 
         ui2 = pet_main.PetApp()
         ui2.handle_touch(*center(pet_main.RECTS["exit"]), True, True, False)
@@ -519,7 +529,8 @@ class DeviceBridgeLinkTests(unittest.TestCase):
             def read(self):
                 self._n += 1
                 if self._n == 1:
-                    return (240, 30, True)  # 点在 PET_BTN_RECT 内
+                    px, py, pw, ph = db_app.PET_BTN_RECT
+                    return (px + pw // 2, py + ph // 2, True)  # 点在 PET_BTN_RECT 内
                 return (0, 0, False)
 
             def close(self):
@@ -727,14 +738,21 @@ class RemoteInstallerSimulationTests(unittest.TestCase):
         self.assertFalse(ui._handle_events_pack({"boot_id": "B", "last_seq": 6, "events": [{"seq": 3, "type": "switch_app", "app_id": "device_bridge"}]}))
         self.assertEqual(ui.last_seq, 6)
 
-        # advance 隔离异常事件，且后续 switch_app 正常生效
+        # 3.0：switch_app=device_bridge 不再跳外部应用，而是切到本应用「设备」Tab
         ui._inbox.put(("result", "测试坏项", {"x": 1}, None))
         ui._inbox.put(("events", {"events": [{"seq": 3, "type": "switch_app", "app_id": "device_bridge"}]}))
         with mock.patch.object(ui, "_handle_result", side_effect=RuntimeError("bad item")):
             ui.advance()
         self.assertFalse(ui.fatal)
+        self.assertFalse(ui.stop)
+        self.assertEqual(ui.view, "bridge")
+        self.assertIsNone(ui.next_app)
+
+        # 其他 app_id 的 switch_app 仍走原有外部切换
+        ui._inbox.put(("events", {"events": [{"seq": 4, "type": "switch_app", "app_id": "launcher"}]}))
+        ui.advance()
         self.assertTrue(ui.stop)
-        self.assertEqual(ui.next_app, "device_bridge")
+        self.assertEqual(ui.next_app, "launcher")
 
     def test_22_mic_busy_auto_retries_until_recovered(self):
         from unittest import mock
@@ -1279,9 +1297,11 @@ class SmallScreenAgentUITests(unittest.TestCase):
         self._flush()
         adds = [c for c in self.calls if c.get("op") == "schedule_add"]
         self.assertEqual(len(adds), 3)
-        self.assertEqual((adds[0].get("kind"), adds[0].get("after_min"), adds[0].get("title")), ("once", 1, "喝水"))
-        self.assertEqual((adds[1].get("kind"), adds[1].get("every_min")), ("interval", 30))
-        self.assertEqual((adds[2].get("kind"), adds[2].get("time")), ("daily", "08:00"))
+        self.assertEqual((adds[0].get("kind"), adds[0].get("time"), adds[0].get("title")), ("daily", "08:00", "每天汇报状态"))
+        self.assertTrue(adds[0].get("prompt"))
+        self.assertEqual((adds[1].get("kind"), adds[1].get("every_min"), adds[1].get("title")), ("interval", 30, "定时巡检"))
+        self.assertTrue(adds[1].get("prompt"))
+        self.assertEqual((adds[2].get("kind"), adds[2].get("time"), adds[2].get("title")), ("daily", "21:30", "提醒休息"))
 
         # 后台结果回写 schedules（状态轮询/操作结果即时刷新卡片）
         new_list = [dict(scheds[1], enabled=False)]
@@ -1351,7 +1371,7 @@ class SmallScreenAgentUITests(unittest.TestCase):
             return orig(self, *a, **kw)
 
         with mock.patch.object(pet_main.PetApp, "_get_cached_base", spy):
-            for view in ("home", "chat", "live", "tools", "sched"):
+            for view in ("home", "chat", "live", "tools", "sched", "bridge"):
                 self.ui.view = view
                 self.ui.live_cam = None
                 self.ui.live_frame = None
@@ -1359,7 +1379,248 @@ class SmallScreenAgentUITests(unittest.TestCase):
                 dst.to_jpeg = lambda *a, **kw: b""
                 self.ui.render(dst)
         self.assertEqual(calls, ["home"], "离屏底板缓存只用于陪伴页，其余视图必须直绘")
-        self.assertEqual(self.ui.view, "sched")
+        self.assertEqual(self.ui.view, "bridge")
+
+
+class MergedBridgeTabTests(unittest.TestCase):
+    """3.0 合并：DeviceBridge 并入松果灵宠「设备」Tab 的跨板动作、语音路由、错误格式化与渲染测试。"""
+
+    def setUp(self):
+        self.ui = pet_main.PetApp()
+        self.ui.connected = True
+        self.ui.pet = {
+            "name": "果仔", "level": 2, "form": 1, "mood_face": "happy", "unread": 0, "nuts": 10,
+            "satiety": 50, "mood": 50, "energy": 50, "affection": 50, "xp": 1, "xp_need": 60, "xp_ratio": 0.1,
+        }
+        self.ui.bridge = {"mode": "direct", "link_online": True, "device_id": "a", "peers": ["b"], "simulated": False}
+        self.peer_calls = []
+        self.ai_calls = []
+        self.peer_reply = None
+        self.peer_error = None
+        self.status_payload = {
+            "ok": True,
+            "pet": dict(self.ui.pet, name="栗子", level=5),
+            "bridge": {"mode": "direct", "link_online": True, "device_id": "a", "peers": ["b"]},
+            "ai": {"configured": True},
+            "pending": [],
+        }
+
+        def fake_call_peer(peer, tool, args, timeout=None):
+            self.peer_calls.append((peer, tool, dict(args)))
+            if self.peer_error is not None:
+                raise self.peer_error
+            if self.peer_reply is not None:
+                return self.peer_reply
+            if tool == "ping":
+                return {"device": "b", "reply": "pong"}, 23
+            if tool == "sys.info":
+                return {"device": "b", "hostname": "lichee", "machine": "riscv64", "mem_total_mb": 1024,
+                        "mem_available_mb": 640, "temperature_c": 48.5, "uptime_s": 3720, "python": "3.11"}, 15
+            if tool == "camera.capture":
+                return {"device": "b", "width": 320, "height": 240, "bytes": 1234, "image_base64": ""}, 40
+            if tool == "led.set":
+                return {"device": "b", "on": bool(args.get("on"))}, 9
+            if tool == "ai.chat":
+                return {"reply": "你好呀，我是对端板子上的 AI。"}, 30
+            return {}, 1
+
+        def fake_local_ai(message, history=None, max_tokens=None):
+            self.ai_calls.append((message, list(history or [])))
+            return {"reply": f"本端第 {len(self.ai_calls)} 句"}
+
+        self.ui.client.call_peer = fake_call_peer
+        self.ui.client.local_ai_chat = fake_local_ai
+        self.ui.client.pet_get = lambda path, timeout=3.0: self.status_payload
+        self.ui.client.health = lambda timeout=0.8: {"ok": True, "harness_tools": ["b_ping", "b_sys_info", "b_camera_capture", "b_led_set", "b_ai_chat"]}
+        self.ui.client.ensure_agent = lambda timeout=10.0: {"ok": True}
+
+    def _flush(self, timeout=2.5):
+        t0 = time.monotonic()
+        while self.ui.busy_op is not None and time.monotonic() - t0 < timeout:
+            self.ui.advance()
+            time.sleep(0.01)
+        self.ui.advance()
+
+    def _tap(self, xy):
+        x, y = xy
+        self.ui.handle_touch(x, y, False, True, False)
+        self.ui.handle_touch(x, y, False, False, True)
+
+    def test_60_bridge_tab_ping_info_led_capture_ai_and_refresh(self):
+        from unittest import mock
+
+        self._tap(_center(pet_main.TAB_RECTS["bridge"]))
+        self.assertEqual(self.ui.view, "bridge")
+
+        # 测试连通（ping）
+        self._tap(_center(pet_main.RECTS["b_ping"]))
+        self._flush()
+        self.assertEqual(self.peer_calls[-1], ("b", "ping", {"message": "pineapet"}))
+        self.assertTrue(self.ui.bridge_result["ok"])
+        self.assertIn("对端 b 在线", self.ui.bridge_result["title"])
+        self.assertIn("23 ms", self.ui.bridge_result["body"])
+        self.assertTrue(any(m.get("title") == "设备桥" for m in self.ui.chat_messages))
+
+        # 系统信息（sys.info）
+        self._tap(_center(pet_main.RECTS["b_info"]))
+        self._flush()
+        self.assertEqual(self.peer_calls[-1][:2], ("b", "sys.info"))
+        self.assertIn("系统信息", self.ui.bridge_result["title"])
+        self.assertIn("lichee", self.ui.bridge_result["body"])
+        self.assertIn("48.5℃", self.ui.bridge_result["body"])
+        self.assertIn("1小时2分", self.ui.bridge_result["body"])
+
+        # 补光灯乐观切换：点下即亮，确认后保持
+        self.assertFalse(self.ui.led_on)
+        self._tap(_center(pet_main.RECTS["b_led"]))
+        self.assertTrue(self.ui.led_on)
+        self._flush()
+        self.assertEqual(self.peer_calls[-1], ("b", "led.set", {"on": True}))
+        self.assertTrue(self.ui.led_on)
+        self.assertIn("已打开", self.ui.bridge_result["title"])
+
+        # 对端不可用：回滚乐观切换并显示可读错误
+        self.peer_error = pet_main.PeerError("ERROR[unavailable]: peer unreachable")
+        self._tap(_center(pet_main.RECTS["b_led"]))
+        self.assertFalse(self.ui.led_on)
+        self._flush()
+        self.assertTrue(self.ui.led_on, "对端调用失败必须回滚乐观切换")
+        self.assertFalse(self.ui.bridge_result["ok"])
+        self.assertEqual(self.ui.bridge_result["title"], "对端未连通")
+        self.peer_error = None
+
+        # 对端拍照：回传内联 JPEG → 落盘 → 复用陪伴页预览并切回陪伴页
+        tmp = Path(tempfile.mkdtemp(prefix="pet-bridge-"))
+        try:
+            jpg_path = tmp / "peer.jpg"
+            preview_mock.MockImageModule.Image(32, 24, preview_mock.MockImageModule.Format.FMT_RGB888).save(str(jpg_path))
+            raw = jpg_path.read_bytes()
+            self.peer_reply = ({"device": "b", "width": 320, "height": 240, "bytes": len(raw),
+                                "image_base64": base64.b64encode(raw).decode("ascii")}, 55)
+            target = tmp / "peer_preview.jpg"
+            with mock.patch.object(pet_main, "BRIDGE_PREVIEW_PATH", str(target)):
+                self._tap(_center(pet_main.RECTS["b_capture"]))
+                self._flush()
+                self.assertEqual(self.ui.view, "home", "对端照片回来后应切到陪伴页预览")
+                self.assertEqual(self.ui.preview_path, str(target))
+                self.assertIsNotNone(self.ui.preview_img)
+                self.assertTrue(target.is_file())
+                self.assertIn("拍照成功", self.ui.bridge_result["title"])
+                texts = []
+                orig_draw_text = pet_main.draw_text
+
+                def spy_text(dst, x, y, text, color, font="pet16"):
+                    texts.append(str(text))
+                    return orig_draw_text(dst, x, y, text, color, font)
+
+                with mock.patch.object(pet_main, "draw_text", spy_text):
+                    self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+                self.assertIn("对端照片 · 未上传", texts)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.peer_reply = None
+
+        # 回到设备页：问对端 AI
+        self._tap(_center(pet_main.TAB_RECTS["bridge"]))
+        self.assertEqual(self.ui.view, "bridge")
+        self._tap(_center(pet_main.RECTS["b_ai_chat"]))
+        self._flush()
+        self.assertEqual(self.peer_calls[-1][:2], ("b", "ai.chat"))
+        self.assertIn("介绍一下你自己", self.peer_calls[-1][2]["message"])
+        self.assertIn("对端 b 的 AI 回复", self.ui.bridge_result["title"])
+        self.assertIn("你好呀", self.ui.bridge_result["body"])
+
+        # AI 互聊：本端 AI 与对端 AI 各 2 轮
+        before = len(self.peer_calls)
+        self._tap(_center(pet_main.RECTS["b_ai_auto"]))
+        self._flush()
+        self.assertEqual(len(self.ai_calls), 2)
+        self.assertEqual(len(self.peer_calls) - before, 2)
+        self.assertTrue(all(c[1] == "ai.chat" for c in self.peer_calls[before:]))
+        self.assertIn("AI 互聊完成", self.ui.bridge_result["title"])
+        self.assertIn("本端第 1 句", self.ui.bridge_result["body"])
+
+        # 刷新状态：拉 /pet/status 并回填宠物与链路
+        self._tap(_center(pet_main.RECTS["b_refresh"]))
+        self._flush()
+        self.assertEqual(self.ui.pet["name"], "栗子")
+        self.assertEqual(self.ui.pet["level"], 5)
+        self.assertIn("状态已刷新", self.ui.bridge_result["title"])
+        self.assertIn("可调用 5 项", self.ui.bridge_result["body"])
+
+    def test_61_voice_intents_route_to_bridge_and_stay_in_app(self):
+        cases = [
+            ("测试连通", "ping"),
+            ("链路测试一下", "ping"),
+            ("对端系统信息", "info"),
+            ("看看对端的设备状态", "info"),
+            ("对端拍照", "capture"),
+            ("给对端拍张照片", "capture"),
+            ("打开对端补光灯", "led_toggle"),
+            ("关掉对端的灯", "led_toggle"),
+            ("AI互聊", "ai_auto"),
+            ("让对端AI和我聊天", "ai_auto"),
+        ]
+        for phrase, action in cases:
+            with self.subTest(phrase=phrase):
+                it = pet_main.parse_pet_command(phrase)
+                self.assertEqual((it["kind"], it.get("action")), ("bridge", action), phrase)
+        it = pet_main.parse_pet_command("问对端AI：今天北京天气怎么样")
+        self.assertEqual((it["kind"], it.get("action"), it["text"]), ("bridge", "ai_chat", "今天北京天气怎么样"))
+        it2 = pet_main.parse_pet_command("问问对端的AI助手 你好呀")
+        self.assertEqual((it2["kind"], it2.get("action"), it2["text"]), ("bridge", "ai_chat", "你好呀"))
+        # 不与已有意图混淆
+        self.assertEqual(pet_main.parse_pet_command("设备桥状态怎么样")["kind"], "chat")
+        self.assertEqual(pet_main.parse_pet_command("让对端查一下温度")["kind"], "delegate")
+        self.assertEqual(pet_main.parse_pet_command("拍照")["kind"], "photo")
+
+        # 语音意图通过 execute_intent 触发桥接动作，不退出应用
+        self.ui.execute_intent(pet_main.parse_pet_command("问对端AI：你好"))
+        self._flush()
+        self.assertEqual(self.peer_calls[-1][:2], ("b", "ai.chat"))
+        self.assertEqual(self.peer_calls[-1][2]["message"], "你好")
+        self.ui.execute_intent(pet_main.parse_pet_command("测试连通"))
+        self._flush()
+        self.assertEqual(self.peer_calls[-1][:2], ("b", "ping"))
+        self.assertFalse(self.ui.stop)
+        self.assertIsNone(self.ui.next_app)
+
+    def test_62_peer_error_formatting_and_bridge_view_render(self):
+        from unittest import mock
+
+        self.assertEqual(pet_main.peer_tool_alias("b", "camera.capture"), "b_camera_capture")
+        self.assertEqual(pet_main.format_peer_error(pet_main.PeerError("ERROR[unavailable]: x"), "direct")[0], "对端未连通")
+        self.assertEqual(pet_main.format_peer_error("ERROR[timeout]: x", "direct")[0], "对端响应超时")
+        self.assertEqual(pet_main.format_peer_error("ERROR[unknown_tool]: x", "direct")[0], "对端工具未配置")
+        self.assertEqual(pet_main.format_peer_error("ERROR[ai_auth]: bad", "hub")[0], "AI 服务鉴权失败")
+        t, b = pet_main.format_peer_error(pet_main.AppError("本机 Agent 未配置对端 b 的工具 b_ping"), "direct")
+        self.assertEqual(t, "无法执行")
+        self.assertIn("b_ping", b)
+        self.assertIn("本端 AI 未配置", pet_main.local_ai_error_text("ERROR[ai_config]: no key"))
+        self.assertIn("个人 API Key", pet_main.local_ai_error_text("ERROR[ai_config]: "))
+
+        # 设备页渲染：成功 / 失败 / 忙碌 / 长文本都不崩，且底部 6 个 Tab 全部绘制
+        self.ui.view = "bridge"
+        for res, busy in (
+            ({"title": "对端 b 在线", "body": "同步调用往返正常 · 耗时 23 ms", "ok": True}, None),
+            ({"title": "对端未连通", "body": "请确认两块板在同一 Wi-Fi/热点、对端 Agent 在线，并已运行 direct-setup 同步地址。" * 2, "ok": False}, "桥·AI 互聊"),
+        ):
+            self.ui.bridge_result = res
+            self.ui.busy_op = busy
+            self.ui.busy_label = busy or ""
+            texts = []
+            orig_draw_text = pet_main.draw_text
+
+            def spy_text(dst, x, y, text, color, font="pet16"):
+                texts.append(str(text))
+                return orig_draw_text(dst, x, y, text, color, font)
+
+            with mock.patch.object(pet_main, "draw_text", spy_text):
+                self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+            for label in ("陪伴", "对话", "画面", "工具", "定时", "设备"):
+                self.assertIn(label, texts)
+            self.assertIn(res["title"], texts)
+        self.ui.busy_op = None
 
 
 if __name__ == "__main__":

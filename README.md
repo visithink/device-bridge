@@ -1,4 +1,6 @@
-# DeviceBridge：两台 MaixCAM2 同步互调工具
+# DeviceBridge × 松果灵宠：两台 MaixCAM2 同步互调 + 桌面宠物 Agent
+
+> **2026-12-23 更新 · 已合并为单一应用（PineaPet 3.0）**：原「设备桥」前台应用（`device_bridge`）与「松果灵宠」（`pineapet`）已合并为一个应用 `pineapet`（3.0.0），**一块板首页只保留一个「松果灵宠」图标**，后台仍是同一个 `dbridge` 常驻 Agent。设备桥的全部能力（测试连通 / 系统信息 / 对端拍照 / 补光灯 / AI 互聊 / 问对端 AI / 刷新状态）并入灵宠的第 6 个 Tab「设备」：点顶栏「设备桥」按钮，或说“打开设备桥 / 测试连通 / 对端拍照 / 给对端补光 / 问对端AI：你好”直达，不再需要切换应用。`app/` 目录（DeviceBridge 前台 2.1）保留作历史参考，不再单独安装；玩法、6 Tab 小屏 UI 与真机验收见 [`pineapet/README.md`](pineapet/README.md)。
 
 让两块 MaixCAM2 像调用本地函数一样同步调用对方设备上的工具，支持两种连接方式：
 
@@ -140,11 +142,13 @@ python -B device_bridge/dbridge/cli.py down --config .maixpy/device_bridge.json
 
 「松果灵宠」（应用 id `pineapet`，位于开发包根目录 `pineapet/`）是跑在 `dbridge` 常驻 Agent 之上的桌面宠物 Agent：宠物成长状态、长期记忆、16 个本机 `root` 工具和 LLM Function Calling 循环都放在后台 `PetEngine` 中；前台 `pineapet` 应用只负责绘制界面、触摸和按住说话。详细玩法、进化表、权限矩阵与真机验收清单见 [`pineapet/README.md`](../pineapet/README.md)。
 
-### 双向应用跳转
+### 单一应用内的设备页（3.0 起）
 
-- `device_bridge` → `pineapet`：顶栏「宠物」按钮或语音指令 `open_pet`；`BridgeApp` 在 `run()` 的 `finally` 中关闭麦克风/触摸/屏幕、恢复 `ai_isp`、释放 `busy` 后才调用 `app.switch_app("pineapet")`（官方 `switch_app` 只设置退出标志并由 launcher 接力，必须放在资源释放之后）。
-- `pineapet` → `device_bridge`：宠物界面 `[设备桥]` 按钮或说「设备桥」，同样在 `finally` 释放硬件与 `busy` 后调用 `app.switch_app("device_bridge")`。
-- 注意：`.maixpy/device_bridge.direct.dev.json` 里的 `devices.b.ssh.host` 目前是早期本机模拟遗留的 `127.0.0.1`，接两块实体板前请先改成真实板 B 的局域网 IP（详见 `pineapet/README.md` 第 5 节）。
+- 3.0 起「设备桥」不再是独立应用：在灵宠界面点顶栏 `设备桥` 胶囊按钮（或说“打开设备桥 / 设备页”）即切到第 6 个 Tab「设备」。`app.switch_app("device_bridge")` 事件也会被灵宠自身接住并切到该 Tab，不再退出应用；切到其他应用（如 `launcher`）仍走 `request_switch`。
+- 设备页布局（640×480）：顶部状态条三列 `本机 · 链路 · 对端` → 2×3 动作卡（`测试连通`、`系统信息`、`对端拍照`、`补光灯`、`AI 互聊`、`问对端 AI`）→ 宽按钮 `刷新状态 · 重新检测本机与对端` → 结果卡（绿/红圆点 + 标题 + 两行正文，忙碌时右上角显示进度胶囊）。
+- 动作卡与语音意图：`ping`（“测试连通 / 链路测试 / ping 对端”）、`info`（“对端系统信息 / 设备状态”）、`capture`（“对端拍照 / 给对端拍张照”）——对端照片回传后解码写入 `/tmp/pineapet_peer_preview.jpg`，自动切回「陪伴」页复用舞台预览并标注“对端照片”；`led_toggle`（“对端补光 / 开灯 / 关灯”）乐观翻转、失败（如对端超时）自动回滚；`ai_auto`（“AI 互聊 / 让两个 AI 聊聊”）本端与对端各 2 轮；`ai_chat`（“问对端AI：你好”）转发给对端 AI 并显示回复；`refresh` 重新拉取 `/pet/status` 与 `/health` 的 `harness_tools`。
+- 结果文案与错误分类与旧设备桥一致（`unavailable` 对端未连通 / `timeout` 对端响应超时 / `forbidden` / `unknown_tool` / `ai_config` / `ai_auth` / `ai_timeout` / `rate_limited` 等中文提示），并同步写入「对话」Tab 的“设备桥”消息，可回看。
+- 后台新增的跨板调用路径：`PetClient.call_peer(peer, tool, args)` 先校验本机 Agent 的 `harness_tools` 是否已生成 `<peer>_<tool>` 别名，再请求本机 `POST /harness/<别名>`（由 Agent 走 `/call` + HMAC 直连对端，超时 40s / 13s / 10s）。
 
 ### 后台新增接口与工具
 
@@ -162,9 +166,10 @@ python -B device_bridge/dbridge/cli.py down --config .maixpy/device_bridge.json
 
 ### 一起部署（需先把开发板退回首页）
 
+> 3.0 起只需安装 `dbridge` Agent 与 `pineapet` 一个前台应用（`install-app` 安装的旧 `device_bridge` 可在板端 `/maixapp/apps/` 手动移除归档，再执行 `python3 gen_app_info.py` 刷新首页索引）。板 A 已完成该切换：`/maixapp/apps/pineapet` 为 3.0.0，旧 `device_bridge` 归档在 `/root/devicebridge/app-backups/`。
+
 ```powershell
 python -B device_bridge/dbridge/cli.py deploy --config .maixpy/device_bridge.direct.dev.json --device all
-python -B device_bridge/dbridge/cli.py install-app --config .maixpy/device_bridge.direct.dev.json --device all
 python -B pineapet/tools/install_app.py --config .maixpy/device_bridge.direct.dev.json --device all
 ```
 
@@ -222,7 +227,15 @@ device_bridge/
   test_direct.py      同网直连模式自测：双 Agent 直连互调（8 项）
   test_ai.py          AI 对话互通自测：mock OpenAI 兼容服务、ai.chat、/ai/chat、Key 权限与错误（6 项）
   test_app_logic.py   板端应用纯逻辑自测（自然语言解析、AI 对话、结果格式化、2.0 小屏热区与补光单键，31 项）
+  test_small_screen.py 小屏布局与热区约束自测（640×480 无重叠/触控面积/页签切换，9 项）
   test_pet.py         松果灵宠后台内核、权限/HITL、LLM 循环、定时/工具/画面问答与双 Agent HTTP 互调自测（40 项）
+  pineapet/
+    app/main.py       合并版前台应用 PineaPet 3.0（6 Tab：陪伴/对话/画面/工具/定时/设备，34 项 UI 逻辑自测）
+    app/app.yaml      version 3.0.0（已合并设备桥）
+    test_pet_ui.py    灵宠 UI/交互/设备页单测（34 项）
+    tools/render_preview.py  11 个界面状态预览渲染（含设备页成功/失败态）
+  tools/render_devicebridge_preview.py  旧设备桥 2.x 预览渲染（保留）
+  docs/small-screen-ui/  小屏 UX 规划（PLAN.md、mockup.html、previews/）
 ```
 
 ## 快速开始（电脑中继模式：两块板不同网时使用）
@@ -339,7 +352,16 @@ ssh root@<板A地址> "curl -s -X POST http://127.0.0.1:17800/harness/b_ping -H 
 - AI 错误码：`ai_config`（未配置/无 Key/权限过宽/空 Key）、`ai_auth`（HTTP 401/403）、`ai_timeout`、`ai_error`（HTTP 错误、非 JSON、无 choices、连接失败等）；错误正文不回显 Key。
 - 每次调用写 JSONL 日志：中继模式 Hub 在 `.maixpy/device_bridge_logs/hub.jsonl`，板端始终在 `/root/devicebridge/logs/agent.jsonl`；本机 `/ai/chat` 调用记录 `local_ai_chat` 日志条目（不记录 Key）。
 
-## 自测与已完成的真机验证（2026-12-22）
+## 自测与已完成的真机验证
+
+### PineaPet 3.0 合并版（2026-12-23）
+
+- 单测：`python -B -m unittest test_ai test_app_logic test_direct test_local test_pet test_small_screen` → **107 项 OK**；`cd pineapet && python -B -m unittest test_pet_ui` → **34 项 OK**（含 `MergedBridgeTabTests`：设备页 6 动作 + 刷新 + 拍照回传预览 + 补光乐观翻转/回滚 + 语音桥接意图 + 错误文案 + 6 Tab 渲染）。
+- 板 A（`10.145.25.1`，直连模式，`peers: ["b"]`）实屏 E2E：`live_test_pet3.py` **13/13 PASS**（`run 20261223-160815-live_test_pet3`）——启动 6 Tab / 版本 3.0.0；顶栏按钮与语音“打开设备桥”均切到设备页且不退出；测试连通返回“对端响应超时”（对端 b 离线，属预期降级）；刷新状态显示“状态已刷新 · 本机 a / 直连 · 链路离线 · 对端 b · 可调用 8 项”；补光灯乐观翻转后超时回滚；18 个内建工具、1 个定时任务、对话记录 16 条、实时画面 14.8 fps 且关闭后摄像头释放；退出后 `busy` 已清空。
+- 板 A 部署：`/maixapp/apps/pineapet` 3.0.0（旧 2.0 备份于 `/root/devicebridge/app-backups/pineapet_1798013225_13342`）；旧独立应用 `/maixapp/apps/device_bridge` 已归档到 `/root/devicebridge/app-backups/device_bridge_removed_1798013232`，`app.info` 重建后首页仅剩 `[pineapet]` 一项；测后已 `mode exit` 恢复 `launcher_daemon` + `launcher` 驻留。
+- 尚未完成：板 B 上线后的真实双板成功路径联测（ping / 系统信息 / 对端拍照回传预览 / 补光灯成功 / AI 互聊 / 问对端 AI），当前仅通过单测 mock 与板 A 端离线降级验证。
+
+### 历史验证（2026-12-22，2.x 时期）
 
 - 中继模式单机自测：`python -B device_bridge/test_local.py -v`，13 项全部通过（双向 relay、超时、busy、参数校验、ACL/鉴权、深度/环路、重放/篡改、Harness 代理、trace 日志、隧道命令形状）。
 - 同网直连模式单机自测：`python -B device_bridge/test_direct.py -v`，8 项全部通过（direct-init 配置生成、双 Agent 直连互调、`/ui/status` 链路状态、Harness 本地代理、嵌套 relay 环路/深度、超时、ACL/鉴权/防冒充、离线对端）。

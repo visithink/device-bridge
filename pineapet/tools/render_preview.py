@@ -171,6 +171,35 @@ def build_states(out_dir: Path):
     ui9.view = "sched"
     cases.append(("9_sched", ui9))
 
+    # 10. 3.0 设备页（原 DeviceBridge 并入）：状态条 + 6 个跨板动作 + 刷新 + 结果卡（成功态）
+    ui10 = pet_main.PetApp()
+    ui10.pet = dict(base_pet)
+    ui10.bridge = {"mode": "direct", "link_online": True, "device_id": "a", "peers": ["b"], "simulated": False}
+    ui10.connected = True
+    ui10.view = "bridge"
+    ui10.bridge_result = {
+        "title": "对端 b 在线",
+        "body": "同步调用往返正常 · 耗时 23 ms",
+        "ok": True,
+        "ts": time.time(),
+    }
+    cases.append(("10_bridge_ok", ui10))
+
+    # 11. 设备页失败态：对端未连通 + 补光灯已开
+    ui11 = pet_main.PetApp()
+    ui11.pet = dict(base_pet)
+    ui11.bridge = {"mode": "direct", "link_online": False, "device_id": "a", "peers": ["b"], "simulated": False}
+    ui11.connected = True
+    ui11.view = "bridge"
+    ui11.led_on = True
+    ui11.bridge_result = {
+        "title": "对端未连通",
+        "body": "请确认两块板在同一 Wi-Fi/热点、对端 Agent 在线，并已运行 direct-setup 同步地址。",
+        "ok": False,
+        "ts": time.time(),
+    }
+    cases.append(("11_bridge_fail", ui11))
+
     imgs = []
     for name, u in cases:
         canvas = preview_mock.MockImageObj(640, 480)

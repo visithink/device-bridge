@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""松果灵宠（PineaPet）—— 住在松果派 PineaCAM2 / MaixCAM2 里的桌面宠物 Agent。
+"""松果灵宠（PineaPet）3.0 —— 住在松果派 PineaCAM2 / MaixCam2 里的桌面宠物 Agent（已合并设备桥）。
 
 运行模型：
-- 本文件是前台界面（首页应用 pineapet）：负责动画、触摸、按住说话（SenseVoice 离线识别）、
-  本地照片预览、显式点击的云端识图确认与语音朗读（aplay 播放 VoxCPM2 PCM）。
-- 宠物的大脑、成长数值、root 工具与跨板社交运行在常驻后台 device_bridge Agent（127.0.0.1:17800）。
-  因此主人点「退出」回到桌面后，宠物仍会成长、收好友消息；再打开就继续互动。
+- 本文件是前台界面（首页唯一应用 pineapet）：底部 6 Tab —— 陪伴 / 对话 / 画面 / 工具 / 定时 / 设备。
+  · 陪伴：精灵舞台、成长状态、照顾按钮、按住说话（SenseVoice 离线识别）、本地预览与云端识图确认；
+  · 对话 / 工具 / 定时：气泡流对话、root 工具、定时任务；AI ISP 在退出时还原；
+  · 设备（原 DeviceBridge 前台应用已并入）：对端状态、测试连通、系统信息、对端拍照、补光灯、AI 互聊、问对端 AI。
+- 宠物的大脑、成长数值、root 工具与跨板社交运行在常驻后台 device_bridge Agent（127.0.0.1:17800）；
+  跨板工具经本机 Agent 的 /harness/<alias> 通道调用对端板。因此主人点「退出」回到桌面后，宠物仍会成长、
+  收好友消息；再打开就继续互动。
 - 安全边界：本界面只连 127.0.0.1；摄像头独占标记 busy 只清理自己 PID；AI ISP 在退出时还原；
   切换应用先走完整 finally 释放资源，再由启动器 switch_app 启动目标应用。
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import math
@@ -123,21 +127,34 @@ RECTS = {
     # 工具（Tools）
     "tools_page_up": (576, 82, 46, 46),
     "tools_page_down": (576, 138, 46, 46),
+    "tool_add1": (14, 376, 196, 46),
+    "tool_add2": (216, 376, 196, 46),
+    "tool_add3": (418, 376, 208, 46),
     # 定时（Schedule）
     "sched_page_up": (576, 82, 46, 46),
     "sched_page_down": (576, 138, 46, 46),
     "sched_chip1": (14, 322, 196, 50),
     "sched_chip2": (214, 322, 196, 50),
     "sched_chip3": (414, 322, 212, 50),
+    # 设备（Device Bridge，3.0 并入）：2×3 桥接动作 + 底部刷新
+    "b_ping": (14, 104, 296, 54),
+    "b_info": (330, 104, 296, 54),
+    "b_capture": (14, 164, 296, 54),
+    "b_led": (330, 164, 296, 54),
+    "b_ai_auto": (14, 224, 296, 54),
+    "b_ai_chat": (330, 224, 296, 54),
+    "b_refresh": (14, 288, 612, 48),
 }
 
-TABS = (("home", "陪伴"), ("chat", "对话"), ("live", "画面"), ("tools", "工具"), ("sched", "定时"))
+# 3.0 合并设备桥：底部 6 Tab 单层导航（640 宽 6 等分 100×46，间距 4）
+TABS = (("home", "陪伴"), ("chat", "对话"), ("live", "画面"), ("tools", "工具"), ("sched", "定时"), ("bridge", "设备"))
 TAB_RECTS = {
-    "home": (8, 430, 120, 46),
-    "chat": (132, 430, 120, 46),
-    "live": (256, 430, 128, 46),
-    "tools": (388, 430, 120, 46),
-    "sched": (512, 430, 120, 46),
+    "home": (10, 430, 100, 46),
+    "chat": (114, 430, 100, 46),
+    "live": (218, 430, 100, 46),
+    "tools": (322, 430, 100, 46),
+    "sched": (426, 430, 100, 46),
+    "bridge": (530, 430, 100, 46),
 }
 
 # 每个视图下真正可点的热区（容器底板 stage/chat_panel/viewfinder 不参与互斥校验）
@@ -145,8 +162,9 @@ VIEW_RECTS = {
     "home": ("bridge", "exit", "inbox_btn", "close_preview", "stats_card", "feed", "play", "train", "sleep", "mic", "photo", "vision", "social"),
     "chat": ("bridge", "exit", "chat_page_up", "chat_page_down", "chat_speak", "chat_clear", "chip_status", "chip_photo", "chip_social", "chip_vision", "chat_mic", "chat_speak_bottom", "chat_latest"),
     "live": ("bridge", "exit", "live_snap", "live_ask", "live_close"),
-    "tools": ("bridge", "exit", "tools_page_up", "tools_page_down"),
+    "tools": ("bridge", "exit", "tools_page_up", "tools_page_down", "tool_add1", "tool_add2", "tool_add3"),
     "sched": ("bridge", "exit", "sched_page_up", "sched_page_down", "sched_chip1", "sched_chip2", "sched_chip3"),
+    "bridge": ("bridge", "exit", "b_ping", "b_info", "b_capture", "b_led", "b_ai_auto", "b_ai_chat", "b_refresh"),
 }
 
 TOOLS_PAGE_SIZE = 2
@@ -154,6 +172,8 @@ SCHED_PAGE_SIZE = 3
 MAX_SCHEDULES = 20
 MAX_CUSTOM_TOOLS = 16
 CAPTURE_DIR = "/root/devicebridge/pet/captures"
+BRIDGE_PREVIEW_PATH = "/tmp/pineapet_peer_preview.jpg"
+APP_VERSION = "3.0.0"
 TOOL_FALLBACK_CHIPS = ("终端命令", "文件读写", "进程管理", "系统信息", "本机拍照", "云端识图", "语音朗读", "补光灯")
 
 PET_HIT_RECT = (142, 58, 356, 204)
@@ -205,15 +225,31 @@ def parse_pet_command(raw_text):
     if not compact:
         return {"kind": "chat", "text": ""}
 
-    # 1. 退出与跳转设备桥（明确短语才跳转，避免“设备桥状态”误跳）
+    # 1. 退出与设备桥（3.0 起设备桥已并入本应用「设备」Tab，不再跳外部应用）
     if compact in ("退出", "退出宠物", "关闭宠物", "关闭", "返回首页", "返回桌面") or compact.startswith("退出宠物"):
         return {"kind": "exit"}
     if compact in ("设备桥", "打开设备桥", "回到设备桥", "切换设备桥", "去设备桥", "切到设备桥", "返回设备桥"):
-        return {"kind": "switch_bridge", "target": "device_bridge"}
+        return {"kind": "switch_bridge", "target": "bridge"}
 
-    # 2. 跨板社交
+    # 2. 跨板社交 / 设备桥（跨板联动：对端工具、AI 与补光灯；放在社交与拍照之前避免误判）
     if re.search(r"(云端识图|发给云端|云端看看|拍照识别|拍给云端|云端识别|上传.*识别|发照片给.*看)", compact):
         return {"kind": "vision_start"}
+    if re.search(r"(ai互聊|ai对对碰|双ai互聊|双ai|两个ai|让.{0,4}ai.{0,4}聊|和.{0,4}对端.{0,4}ai.{0,4}聊|跟.{0,4}对端.{0,4}ai.{0,4}聊)", compact, re.I):
+        return {"kind": "bridge", "action": "ai_auto"}
+    if ("对端" in compact or "对面" in compact or "对方" in compact or "另一块板" in compact) and re.search(r"(ai|助手)", compact, re.I) and re.search(r"(问|聊|告诉|说|请)", compact):
+        m = re.search(r"(?:ai|助手)\s*(?:助手)?\s*[：:,，]?\s*(.*)$", t, re.I)
+        msg = (m.group(1).strip(" ,：:") if m else "")
+        return {"kind": "bridge", "action": "ai_chat", "text": msg}
+    if re.search(r"(测试连通|连通测试|连通检测|链路测试|测试对端|ping对端)", compact, re.I) or compact in ("测试一下", "测一下连通"):
+        return {"kind": "bridge", "action": "ping"}
+    if re.search(r"(对端|对面|另一块板|对方).{0,4}(拍照|拍张|拍一张|抓拍|画面|照片)", compact) or re.search(r"给(对端|对面|另一块板|对方).{0,3}拍", compact):
+        return {"kind": "bridge", "action": "capture"}
+    if re.search(r"(对端|对面|另一块板|对方).{0,4}(补光|开灯|关灯|灯光|灯)", compact) or compact in ("补光灯", "开补光灯", "关补光灯", "补光灯切换", "切换补光灯"):
+        return {"kind": "bridge", "action": "led_toggle"}
+    if re.search(r"(对端|对面|另一块板|对方).{0,2}(系统信息|设备信息|系统状态|设备状态|状态|信息|配置)", compact) or compact in ("对端信息", "读取对端信息"):
+        return {"kind": "bridge", "action": "info"}
+    if compact in ("刷新设备桥", "刷新对端", "刷新链路", "刷新状态"):
+        return {"kind": "bridge", "action": "refresh"}
     if re.search(r"(让对端|问问对端|请对端)", compact):
         task = re.sub(r"^(?:请)?(?:让|问问)对端(?:的宠物|小伙伴|小朋友)?[:：,]*", "", t).strip() or t
         return {"kind": "delegate", "task": task}
@@ -257,6 +293,149 @@ def parse_pet_command(raw_text):
 
     # 5. 交给宠物 Agent 大脑（自然语言任务：shell/文件/系统/灯/对端工具等）
     return {"kind": "chat", "text": t}
+
+
+# ---------------------------------------------------------------------------
+# 设备桥（3.0 并入）：对端工具别名 / 结果与错误格式化（纯逻辑，可在电脑上单测）
+# ---------------------------------------------------------------------------
+def peer_tool_alias(peer, tool):
+    """与后台 dbridge 的 harness 别名规则一致：b + ping → b_ping，b_camera_capture。"""
+    return f"{peer}_{tool}".replace(".", "_").replace("-", "_")
+
+
+def humanize_uptime(seconds):
+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or seconds < 0:
+        return "未知"
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}秒"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes}分钟"
+    hours = minutes // 60
+    if hours < 24:
+        return f"{hours}小时{minutes % 60}分"
+    return f"{hours // 24}天{hours % 24}小时"
+
+
+def parse_harness_error(raw):
+    text = str(raw or "").strip()
+    match = re.match(r"^ERROR\[([^\]]+)\]:\s*(.*)$", text, re.S)
+    if not match:
+        return "unknown", text[:120]
+    return match.group(1).strip(), match.group(2).strip()
+
+
+def format_peer_error(raw, mode="hub"):
+    """把 ERROR[code]: msg 或普通异常格式化为 (标题, 正文)。"""
+    if isinstance(raw, Exception) and not hasattr(raw, "raw"):
+        return "无法执行", str(raw)[:90]
+    raw_text = getattr(raw, "raw", None) if hasattr(raw, "raw") else str(raw or "")
+    code, message = parse_harness_error(raw_text)
+    direct = str(mode or "hub").lower() == "direct"
+    if code == "unavailable":
+        if direct:
+            return "对端未连通", "请确认两块板在同一 Wi-Fi/热点、对端 Agent 在线，并已运行 direct-setup 同步地址。"
+        return "对端当前离线", "电脑中继或对端设备未连通，请确认 Hub 已启动、对端板已完成部署。"
+    if code == "timeout":
+        return "对端响应超时", "请稍后重试；若对端刚启动，请等待几秒再试。"
+    if code in ("forbidden", "unauthorized"):
+        return "调用被拒绝", "请重新在电脑端运行 dbridge direct-setup 同步设备配置。"
+    if code == "unknown_tool":
+        return "对端工具未配置", "请重新在电脑端运行 dbridge direct-setup（直连）或 setup（中继）同步工具配置。"
+    if code == "tool_error":
+        return "对端执行失败", (message or "请检查对端设备状态后重试。")[:90]
+    if code == "ai_config":
+        return "AI 服务未配置", (message or "请运行 dbridge set-ai-key 设置个人 API Key 并下发。")[:90]
+    if code == "ai_auth":
+        return "AI 服务鉴权失败", (message or "请检查个人 API Key 的权限或剩余额度。")[:90]
+    if code == "ai_timeout":
+        return "AI 响应超时", "请稍后重试；也可在配置中调大 AI 的 timeout_ms。"
+    if code == "ai_error":
+        return "AI 调用失败", (message or "请检查 AI 服务地址与模型配置。")[:90]
+    if code == "rate_limited":
+        return "请求太快", "请稍等片刻再试。"
+    if code == "unknown" and message and not message.startswith("{"):
+        return "操作失败", message[:90]
+    return "操作失败", f"{code}: {message}"[:90]
+
+
+def local_ai_error_text(raw):
+    """本端 /ai/chat 的 ERROR[...] → 可读中文。"""
+    code, message = parse_harness_error(raw)
+    message = " ".join(str(message or "").split())
+    if code == "ai_config":
+        return ("本端 AI 未配置：" + (message or "请运行 dbridge set-ai-key 设置个人 API Key。"))[:140]
+    if code == "ai_auth":
+        return ("本端 AI 鉴权失败：" + (message or "请检查个人 API Key 权限或额度。"))[:140]
+    if code == "ai_timeout":
+        return "本端 AI 响应超时，请稍后重试或调大 AI timeout_ms。"
+    if code == "busy":
+        return "本端 AI 正忙，请稍后重试。"
+    return ("本端 AI 调用失败：" + (message or code))[:140]
+
+
+def format_bridge_result(action, payload, peer="b", elapsed_ms=None):
+    """把对端工具结果格式化为 (标题, 正文)，与 DeviceBridge 2.x 文案保持一致。"""
+    if not isinstance(payload, dict):
+        return "操作完成", str(payload)[:80]
+    device = str(payload.get("device") or peer)
+    simulated = bool(payload.get("simulated"))
+
+    if action == "ping":
+        title = f"对端 {device} 在线"
+        if elapsed_ms is not None:
+            body = f"同步调用往返正常 · 耗时 {int(elapsed_ms)} ms"
+        else:
+            body = "同步调用往返正常"
+        return title, body
+
+    if action == "info":
+        title = f"对端 {device} 系统信息"
+        host = payload.get("hostname") or "未知主机"
+        machine = payload.get("machine") or ""
+        line1 = f"主机 {host}" + (f" · {machine}" if machine else "")
+        parts2 = []
+        total = payload.get("mem_total_mb")
+        available = payload.get("mem_available_mb")
+        if isinstance(total, (int, float)) and isinstance(available, (int, float)):
+            parts2.append(f"内存 {available:.0f}/{total:.0f}MB")
+        temp = payload.get("temperature_c")
+        if isinstance(temp, (int, float)):
+            parts2.append(f"温度 {temp:.1f}℃")
+        line2 = " · ".join(parts2) if parts2 else "内存与温度信息不可用"
+        parts3 = [f"运行 {humanize_uptime(payload.get('uptime_s'))}"]
+        py = payload.get("python")
+        if py:
+            parts3.append(f"Python {py}")
+        if simulated:
+            parts3.append("模拟设备")
+        return title, "\n".join([line1, line2, " · ".join(parts3)])
+
+    if action == "led_toggle":
+        state = bool(payload.get("on", False))
+        title = f"对端 {device} 的灯已{'打开' if state else '关闭'}"
+        body = "指令已由对端执行" + ("（模拟设备）" if simulated else "")
+        return title, body
+
+    if action == "capture":
+        title = f"对端 {device} 拍照成功"
+        w = payload.get("width")
+        h = payload.get("height")
+        size = payload.get("bytes")
+        parts = []
+        if isinstance(w, int) and isinstance(h, int):
+            parts.append(f"画面 {w}×{h}")
+        if isinstance(size, int):
+            parts.append(f"{size} 字节")
+        if simulated:
+            parts.append("模拟设备")
+        body = " · ".join(parts) if parts else "照片已返回"
+        if not payload.get("image_base64"):
+            body += "\n未收到内联画面，已保存到对端 captures 目录"
+        return title, body
+
+    return "操作完成", json.dumps(payload, ensure_ascii=False)[:100]
 
 
 def text_width(text, font="pet14"):
@@ -347,6 +526,14 @@ class TouchState:
 # ---------------------------------------------------------------------------
 class AppError(Exception):
     pass
+
+
+class PeerError(Exception):
+    """对端 Harness 调用返回的 ERROR[...] / HTTP 错误（带原始文本 raw）。"""
+
+    def __init__(self, raw):
+        super().__init__(str(raw))
+        self.raw = str(raw)
 
 
 class PetClient:
@@ -457,6 +644,105 @@ class PetClient:
         if not isinstance(data, dict):
             raise AppError("本机 Agent 返回格式异常。")
         return data
+
+    # ---- 设备桥（3.0 并入）：跨板 Harness 调用 / 本端 AI 对话 ----
+    def call_peer(self, peer, tool, args, timeout=None):
+        """调用本机 Agent 的 /harness/<peer>_<tool> 同步通道，返回 (payload, elapsed_ms)。"""
+        alias = peer_tool_alias(peer, tool)
+        info = self.health(0.8)
+        if info is not None and isinstance(info.get("harness_tools"), list):
+            aliases = set(info.get("harness_tools") or [])
+            if alias not in aliases:
+                raise AppError(f"本机 Agent 未配置对端 {peer} 的工具 {alias}，请在电脑端重新运行 direct-setup 或 setup。")
+        url = f"{self.base_url}/harness/{urllib.parse.quote(alias, safe='')}"
+        body = json.dumps(args, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json", "Accept": "text/plain"},
+            method="POST",
+        )
+        if timeout is None:
+            timeout = 40.0 if tool == "ai.chat" else (13.0 if tool == "camera.capture" else 10.0)
+        started = time.monotonic()
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                raw = resp.read(8 * 1024 * 1024)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read(4096)
+            text = raw.decode("utf-8", "replace").strip()
+            message = text or f"HTTP {exc.code}"
+            with contextlib.suppress(Exception):
+                parsed = json.loads(text)
+                err = parsed.get("error")
+                if isinstance(err, dict):
+                    message = err.get("message") or err.get("code") or message
+            code = "unknown_tool" if exc.code == 404 else f"http_{exc.code}"
+            raise PeerError(f"ERROR[{code}]: {message}") from None
+        except (socket_timeout_types()):
+            raise AppError("等待对端响应超时，请稍后重试。") from None
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (socket_timeout_types())):
+                raise AppError("等待对端响应超时，请稍后重试。") from None
+            raise AppError("本机 Agent 无法访问，请确认板端 Agent 正在运行。") from None
+        except OSError as exc:
+            raise AppError(f"本机 Agent 访问失败：{exc}") from None
+        elapsed = int((time.monotonic() - started) * 1000)
+        text = raw.decode("utf-8", "replace").strip()
+        if text.startswith("ERROR[") and "]:" in text:
+            raise PeerError(text)
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = text
+        if isinstance(payload, dict) and payload.get("error") and not payload.get("ok"):
+            message = payload.get("error")
+            if isinstance(message, dict):
+                message = message.get("message") or message.get("code") or "error"
+            raise PeerError(f"ERROR[unknown]: {message}")
+        return payload, elapsed
+
+    def local_ai_chat(self, message, history=None, max_tokens=None):
+        """调用本机 Agent 的 /ai/chat（仅 127.0.0.1），返回本端 AI 的结果。"""
+        args = {"message": message}
+        if history:
+            args["history"] = list(history)
+        if max_tokens:
+            args["max_tokens"] = int(max_tokens)
+        url = self.base_url + "/ai/chat"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(args, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with self._opener.open(req, timeout=38.0) as resp:
+                raw = resp.read(1024 * 1024)
+        except urllib.error.HTTPError as exc:
+            text = exc.read(4096).decode("utf-8", "replace").strip()
+            code = "forbidden" if exc.code == 403 else f"http_{exc.code}"
+            raise PeerError(f"ERROR[{code}]: {text or f'HTTP {exc.code}'}") from None
+        except (socket_timeout_types()):
+            raise AppError("本端 AI 响应超时，请稍后重试。") from None
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (socket_timeout_types())):
+                raise AppError("本端 AI 响应超时，请稍后重试。") from None
+            raise AppError("本机 Agent 无法访问，请确认板端 Agent 正在运行。") from None
+        except OSError as exc:
+            raise AppError(f"本机 Agent 访问失败：{exc}") from None
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise AppError("本端 AI 返回了无法解析的响应。") from None
+        if not isinstance(data, dict):
+            raise AppError("本端 AI 返回了无法解析的响应。")
+        if not data.get("ok"):
+            err = data.get("error") if isinstance(data.get("error"), dict) else {}
+            code = str(err.get("code") or "unknown")
+            msg = str(err.get("message") or "local ai failed")
+            raise PeerError(f"ERROR[{code}]: {msg}")
+        return data.get("result")
 
 
 def socket_timeout_types():
@@ -1088,6 +1374,15 @@ class PetApp:
         self._live_snap_path = ""
         self._live_snap_ts = 0.0
 
+        # ---- 3.0 设备桥（并入「设备」Tab）
+        self.led_on = False
+        self.bridge_result = {
+            "title": "设备桥已就绪",
+            "body": "点按钮或说「测试连通 / 对端拍照 / 问对端AI：你好」，直接联动另一块板。",
+            "ok": True,
+            "ts": 0.0,
+        }
+
         self._lock = threading.Lock()
         self._inbox = queue.Queue(maxsize=80)
         self._poller_stop = threading.Event()
@@ -1385,12 +1680,17 @@ class PetApp:
             self._play_pcm_async(pcm_path, rate, channels)
         elif et == "switch_app":
             target = str(evt.get("app_id") or "").strip()
-            if target and target != "pineapet":
+            if target in ("device_bridge", "bridge"):
+                self.switch_view("bridge")   # 3.0：设备桥已并入本应用
+            elif target and target != "pineapet":
                 self.request_switch(target)
         elif et == "back_to_home":
             self.stop = True
 
     def _handle_result(self, label, result, err):
+        if label.startswith("桥·"):
+            self._handle_bridge_result(label, result, err)
+            return
         if label in ("刷新工具", "刷新定时"):
             if err is None and isinstance(result, dict):
                 self._apply_refresh(result)
@@ -1889,8 +2189,18 @@ class PetApp:
             return
 
         if kind == "switch_bridge":
-            self.set_dialog("前往设备桥", "正在收拾好小背包，马上切换到「设备桥」应用～")
-            self.request_switch(intent.get("target") or "device_bridge")
+            self.switch_view("bridge")
+            self.set_dialog("设备桥", "设备桥已经并进松果灵宠啦：底部「设备」页就能测试连通、对端拍照、补光灯和 AI 互聊。", "设备页在这儿～")
+            return
+
+        if kind == "bridge":
+            action = str(intent.get("action") or "refresh")
+            if action == "refresh":
+                self._refresh_bridge_status()
+            elif action == "ai_chat" and not str(intent.get("text") or "").strip():
+                self._bridge_call("ai_chat", text="你好，请用一句话介绍一下你自己。")
+            else:
+                self._bridge_call(action, text=str(intent.get("text") or ""))
             return
 
         if kind == "care":
@@ -2033,6 +2343,15 @@ class PetApp:
             return
 
     def _tools_touch(self, x, y):
+        presets = {
+            "tool_add1": ("查温度", "读取 CPU 温度", "cat /sys/class/thermal/thermal_zone0/temp"),
+            "tool_add2": ("磁盘占用", "查看各分区剩余空间", "df -h"),
+            "tool_add3": ("进程排行", "按 CPU 排序看前 6 个进程", "ps -eo pid,pcpu,pmem,comm --sort=-pcpu | head -6"),
+        }
+        for key, (name, desc, command) in presets.items():
+            if hit_rect(x, y, RECTS[key]):
+                self._worker_call("添加工具", lambda name=name, desc=desc, command=command: self.client.pet_action({"op": "tool_add", "name": name, "description": desc, "command": command, "ui_pid": os.getpid()}, timeout=12.0))
+                return
         tools = list(self.pet.get("custom_tools") or [])
         pages = max(1, (len(tools) + TOOLS_PAGE_SIZE - 1) // TOOLS_PAGE_SIZE)
         if hit_rect(x, y, RECTS["tools_page_up"]):
@@ -2062,13 +2381,13 @@ class PetApp:
             self.sched_page = min(pages - 1, min(self.sched_page, pages - 1) + 1)
             return
         if hit_rect(x, y, RECTS["sched_chip1"]):
-            self._worker_call("添加定时", lambda: self.client.pet_action({"op": "schedule_add", "kind": "once", "after_min": 1, "title": "喝水", "ui_pid": os.getpid()}, timeout=12.0))
+            self._worker_call("添加任务", lambda: self.client.pet_action({"op": "schedule_add", "kind": "daily", "time": "08:00", "title": "每天汇报状态", "prompt": "用一句话汇报当前设备温度、内存和链路状态。", "ui_pid": os.getpid()}, timeout=12.0))
             return
         if hit_rect(x, y, RECTS["sched_chip2"]):
-            self._worker_call("添加定时", lambda: self.client.pet_action({"op": "schedule_add", "kind": "interval", "every_min": 30, "title": "起来活动一下", "ui_pid": os.getpid()}, timeout=12.0))
+            self._worker_call("添加任务", lambda: self.client.pet_action({"op": "schedule_add", "kind": "interval", "every_min": 30, "title": "定时巡检", "prompt": "检查温度和内存；只有温度超过 70℃ 才提醒我，否则只回一句“一切正常”。", "ui_pid": os.getpid()}, timeout=12.0))
             return
         if hit_rect(x, y, RECTS["sched_chip3"]):
-            self._worker_call("添加定时", lambda: self.client.pet_action({"op": "schedule_add", "kind": "daily", "time": "08:00", "title": "早安", "ui_pid": os.getpid()}, timeout=12.0))
+            self._worker_call("添加任务", lambda: self.client.pet_action({"op": "schedule_add", "kind": "daily", "time": "21:30", "title": "提醒休息", "prompt": "提醒主人喝水、起来活动一下、准备休息。", "ui_pid": os.getpid()}, timeout=12.0))
             return
         hit = self._sched_hit(x, y)
         if not hit:
@@ -2080,6 +2399,194 @@ class PetApp:
             self._worker_call("定时开关", lambda: self.client.pet_action({"op": "schedule_toggle", "id": sid, "enabled": new_val, "ui_pid": os.getpid()}, timeout=10.0))
         elif act == "del":
             self._worker_call("删除定时", lambda: self.client.pet_action({"op": "schedule_remove", "id": sid, "ui_pid": os.getpid()}, timeout=10.0))
+
+    # --------------------------------------------------- 3.0 设备桥（并入「设备」Tab）
+    def _peer_id(self):
+        peers = self.bridge.get("peers") or []
+        if peers:
+            return str(peers[0])
+        return str(self.target_peer or "b")
+
+    def _set_bridge_result(self, title, body, ok=True):
+        self.bridge_result = {"title": str(title or "")[:30], "body": str(body or "")[:160], "ok": bool(ok), "ts": time.time()}
+
+    def _bridge_call(self, action, text=""):
+        """从「设备」页按钮或语音意图触发一次跨板桥接动作（worker 互斥，结果经 _inbox 回到主线程）。"""
+        peer = self._peer_id()
+        labels = {
+            "ping": "桥·测试连通", "info": "桥·系统信息", "capture": "桥·对端拍照",
+            "led_toggle": "桥·补光灯", "ai_auto": "桥·AI 互聊", "ai_chat": "桥·问对端AI",
+        }
+        label = labels.get(action)
+        if not label:
+            return
+
+        if action == "ai_auto":
+            def _job():
+                return self._ai_auto_job(peer)
+        elif action == "ai_chat":
+            prompt = " ".join(str(text or "").split()).strip()[:300]
+            if not prompt:
+                self.set_dialog("要问对端 AI 什么？", "说「问对端AI：你好」或在对话页输入；点按钮会先问一句自我介绍。")
+                return
+
+            def _job():
+                payload, elapsed = self.client.call_peer(peer, "ai.chat", {"message": prompt})
+                if isinstance(payload, dict):
+                    reply = " ".join(str(payload.get("reply") or "").split())
+                else:
+                    reply = " ".join(str(payload or "").split())
+                return {
+                    "ok": True, "title": f"对端 {peer} 的 AI 回复",
+                    "body": reply[:400] or "对端 AI 返回了空内容，请重试。", "elapsed": elapsed, "peer": peer,
+                }
+        else:
+            spec = {
+                "ping": ("ping", {"message": "pineapet"}),
+                "info": ("sys.info", {}),
+                "capture": ("camera.capture", {"width": 320, "quality": 72, "inline": True}),
+                "led_toggle": ("led.set", {"on": not self.led_on}),
+            }[action]
+            tool, args = spec
+            if action == "led_toggle":
+                self.led_on = not self.led_on  # 乐观切换；失败/未启动时回滚
+
+            def _job():
+                payload, elapsed = self.client.call_peer(peer, tool, args)
+                return {"ok": True, "payload": payload, "elapsed": elapsed, "peer": peer}
+
+        if not self._worker_call(label, _job, kind="bridge"):
+            if action == "led_toggle":
+                self.led_on = not self.led_on  # 没抢到 worker，回滚乐观切换
+            return
+        if action == "led_toggle":
+            self._set_bridge_result("正在切换补光灯", f"对端 {peer} · 请求已发出…", ok=True)
+
+    def _ai_auto_job(self, peer, rounds=2):
+        """本端 AI ⇄ 对端 AI 交替对话若干轮（与 DeviceBridge 2.x AI 互聊一致）。"""
+        local_history = []
+        peer_history = []
+        lines = []
+        for idx in range(1, max(1, min(int(rounds), 4)) + 1):
+            prompt = (
+                "请主动向对端设备的 AI 助手打个招呼，并提出一个轻松的话题开始对话。只输出你要对对方说的话，简短自然，不超过40字。"
+                if idx == 1 else "请简短回应对方刚才的话，并继续对话。只输出你要对对方说的话，简短自然，不超过40字。"
+            )
+            try:
+                lp = self.client.local_ai_chat(prompt, history=local_history)
+            except PeerError as exc:
+                raise AppError(local_ai_error_text(exc.raw)) from None
+            local_text = " ".join(str((lp or {}).get("reply") or "").split())[:200] if isinstance(lp, dict) else " ".join(str(lp or "").split())[:200]
+            if not local_text:
+                raise AppError("本端 AI 返回空内容，请重试。")
+            payload, _elapsed = self.client.call_peer(peer, "ai.chat", {"message": local_text, "history": peer_history})
+            if isinstance(payload, dict):
+                peer_text = " ".join(str(payload.get("reply") or "").split())[:200]
+            else:
+                peer_text = " ".join(str(payload or "").split())[:200]
+            if not peer_text:
+                raise AppError("对端 AI 返回空内容，请重试。")
+            lines.append(f"我：{local_text}\n对端：{peer_text}")
+            local_history.extend([{"role": "assistant", "content": local_text}, {"role": "user", "content": peer_text}])
+            peer_history.extend([{"role": "user", "content": local_text}, {"role": "assistant", "content": peer_text}])
+            local_history = local_history[-8:]
+            peer_history = peer_history[-8:]
+        return {"ok": True, "title": f"AI 互聊完成 · 对端 {peer}", "body": "\n\n".join(lines)[:900], "peer": peer}
+
+    def _refresh_bridge_status(self):
+        def _job():
+            self.client.ensure_agent()
+            st = self.client.pet_get(f"/pet/status?pid={os.getpid()}", timeout=4.0)
+            info = self.client.health(0.8) or {}
+            return {"ok": True, "status": st, "harness": list(info.get("harness_tools") or [])}
+        self._worker_call("桥·刷新", _job, kind="bridge")
+
+    def _handle_bridge_result(self, label, result, err):
+        action = {
+            "桥·测试连通": "ping", "桥·系统信息": "info", "桥·对端拍照": "capture",
+            "桥·补光灯": "led_toggle", "桥·AI 互聊": "ai_auto", "桥·问对端AI": "ai_chat",
+        }.get(label, "")
+        mode = str(self.bridge.get("mode") or "hub")
+        if err is not None:
+            title, body = format_peer_error(err, mode)
+            if action == "led_toggle":
+                self.led_on = not self.led_on  # 对端未确认执行，回滚乐观切换
+            self._set_bridge_result(title, body, ok=False)
+            self.set_dialog(title, body, title[:16])
+            return
+        if not isinstance(result, dict):
+            return
+
+        if label == "桥·刷新":
+            st = result.get("status")
+            if isinstance(st, dict) and st.get("ok") and isinstance(st.get("pet"), dict):
+                self.pet = st["pet"]
+                self.bridge = st.get("bridge") or {}
+                self.ai_info = st.get("ai") or {}
+                self.connected = True
+                self.status_error = ""
+                peers = self.bridge.get("peers") or []
+                if peers and self.target_peer not in peers:
+                    self.target_peer = str(peers[0])
+            link_ok = bool(self.bridge.get("link_online"))
+            mode_txt = "直连" if str(self.bridge.get("mode") or "hub") == "direct" else "中继"
+            peers_txt = "、".join(str(p) for p in (self.bridge.get("peers") or [])) or "未配置"
+            dev = str(self.bridge.get("device_id") or "?")
+            body = f"{mode_txt} · 链路{'在线' if link_ok else '离线'} · 对端 {peers_txt} · 可调用 {len(result.get('harness') or [])} 项"
+            self._set_bridge_result(f"状态已刷新 · 本机 {dev}", body, ok=link_ok)
+            return
+
+        peer = str(result.get("peer") or self._peer_id())
+        if action in ("ping", "info", "capture", "led_toggle"):
+            title, body = format_bridge_result(action, result.get("payload"), peer=peer, elapsed_ms=result.get("elapsed"))
+            payload = result.get("payload")
+            if action == "led_toggle" and isinstance(payload, dict) and "on" in payload:
+                self.led_on = bool(payload.get("on"))
+        else:
+            title = str(result.get("title") or "操作完成")
+            body = str(result.get("body") or "")
+
+        self._set_bridge_result(title, body, ok=True)
+        self.set_dialog(title, body[:120], title[:16])
+        self._push_chat("pet", f"{title}\n{body}"[:500], title="设备桥")
+
+        if action == "capture":
+            payload = result.get("payload") if isinstance(result.get("payload"), dict) else {}
+            encoded = payload.get("image_base64")
+            if isinstance(encoded, str) and encoded:
+                try:
+                    jpg = base64.b64decode(encoded, validate=True)
+                    if jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9" and len(jpg) <= 4 * 1024 * 1024:
+                        Path(BRIDGE_PREVIEW_PATH).write_bytes(jpg)
+                        self._load_preview(BRIDGE_PREVIEW_PATH)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[bridge] peer capture decode failed: {type(exc).__name__}", flush=True)
+            if self.preview_img is not None and self.preview_path == BRIDGE_PREVIEW_PATH:
+                self._spawn_anim("star", 8)
+                self.switch_view("home")  # 复用陪伴页舞台预览对端照片
+
+    def _bridge_touch(self, x, y):
+        if hit_rect(x, y, RECTS["b_ping"]):
+            self._bridge_call("ping")
+            return
+        if hit_rect(x, y, RECTS["b_info"]):
+            self._bridge_call("info")
+            return
+        if hit_rect(x, y, RECTS["b_capture"]):
+            self._bridge_call("capture")
+            return
+        if hit_rect(x, y, RECTS["b_led"]):
+            self._bridge_call("led_toggle")
+            return
+        if hit_rect(x, y, RECTS["b_ai_auto"]):
+            self._bridge_call("ai_auto")
+            return
+        if hit_rect(x, y, RECTS["b_ai_chat"]):
+            self._bridge_call("ai_chat", text="你好，请用一句话介绍一下你自己。")
+            return
+        if hit_rect(x, y, RECTS["b_refresh"]):
+            self._refresh_bridge_status()
+            return
 
     def handle_touch(self, x, y, down, pressed, released):
         # 确认弹窗模态：只响应弹窗内按钮，避免误触底层按钮绕过确认
@@ -2104,12 +2611,12 @@ class PetApp:
         if not pressed:
             return
 
-        # 全局顶栏：设备桥 / 退出
+        # 全局顶栏：设备（切到本应用「设备」Tab，3.0 起不再跳外部应用）/ 退出
         if hit_rect(x, y, RECTS["exit"]):
             self.handle_touch_quit()
             return
         if hit_rect(x, y, RECTS["bridge"]):
-            self.execute_intent({"kind": "switch_bridge", "target": "device_bridge"})
+            self.switch_view("bridge")
             return
 
         # 底部 5 Tab 单层导航
@@ -2137,6 +2644,9 @@ class PetApp:
             return
         if self.view == "sched":
             self._sched_touch(x, y)
+            return
+        if self.view == "bridge":
+            self._bridge_touch(x, y)
             return
 
         # ---------- 陪伴（Home）视图 ----------
@@ -2298,6 +2808,9 @@ class PetApp:
         elif view == "sched":
             self._render_sched_view(dst, p, t)
             self._render_tabbar(dst, p)
+        elif view == "bridge":
+            self._render_bridge_view(dst, p, t)
+            self._render_tabbar(dst, p)
         else:
             self._render_home_body(dst, p, t)
             if self.preview_img is None:
@@ -2436,7 +2949,8 @@ class PetApp:
                 dst.draw_image(px, py, img)
             except Exception:
                 pass
-        draw_pill(dst, 24, 62, 138, 28, "本机照片 · 未上传", p["mint"], p["panel_dark"], p["mint"], dot_col=p["green"], font="pet12")
+        peer_preview = (self.preview_path == BRIDGE_PREVIEW_PATH)
+        draw_pill(dst, 24, 62, 138, 28, "对端照片 · 未上传" if peer_preview else "本机照片 · 未上传", p["mint"], p["panel_dark"], p["mint"], dot_col=p["green"], font="pet12")
         cx, cy, cw, ch = [int(v) for v in RECTS["close_preview"]]
         draw_card(dst, cx, cy, cw, ch, 9, p["panel_dark"], p["red"], 1)
         draw_center(dst, cx + cw // 2, cy + 6, "×", p["text"], "pet18")
@@ -2783,9 +3297,10 @@ class PetApp:
             cy = 288 + (i // 4) * 42
             draw_card(dst, cx, cy, 146, 34, 9, p["panel"], p["border"])
             draw_center(dst, cx + 73, cy + 8, label, p["muted"], "pet14")
-        draw_card(dst, 14, 376, 612, 46, 10, pal_color((16, 46, 42)), pal_color((30, 100, 82)))
-        draw_text(dst, 26, 382, "工具 = 常用 shell 命令的快捷方式：", p["mint"], "pet14")
-        draw_text(dst, 26, 402, "也可在对话里说「把查温度做成一个工具」，宠物会用 pet_tool 自动登记。", p["muted"], "pet12")
+        for key, label in (("tool_add1", "＋ 查温度"), ("tool_add2", "＋ 磁盘占用"), ("tool_add3", "＋ 进程排行")):
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            draw_card(dst, rx, ry, rw, rh, 11, pal_color((16, 46, 42)), pal_color((30, 100, 82)), 1)
+            draw_center(dst, rx + rw // 2, ry + 12, label, p["mint"], "pet16")
 
     def _render_sched_empty(self, dst, p):
         draw_card(dst, 14, 80, 552, 140, 12, pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["amber"], 0.08)), pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.45)))
@@ -2834,12 +3349,12 @@ class PetApp:
         self._render_pager(dst, p, RECTS["sched_page_up"], RECTS["sched_page_down"], self.sched_page, pages)
 
         draw_text(dst, 18, 300, "快速添加（点一下就能创建）", p["text"], "pet14")
-        for key, label in (("sched_chip1", "1分钟后 · 喝水"), ("sched_chip2", "每30分钟 · 活动"), ("sched_chip3", "每天08:00 · 早安")):
+        for key, label in (("sched_chip1", "每天08:00 · 汇报"), ("sched_chip2", "每30分钟 · 巡检"), ("sched_chip3", "21:30 · 休息提醒")):
             rx, ry, rw, rh = [int(v) for v in RECTS[key]]
             draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], p["border"])
             draw_center(dst, rx + rw // 2, ry + (rh - 16) // 2 - 2, label, p["sky"], "pet16")
         draw_text(dst, 18, 382, "语音说：「每天8点提醒我喝水」「10分钟后提醒我收衣服」", p["dim"], "pet12")
-        draw_text(dst, 18, 402, "到点后：气泡提醒 + 自动写入对话记录（可朗读）", p["dim"], "pet12")
+        draw_text(dst, 18, 402, "到点后：后台 Agent 执行，结果写入任务行与对话（可朗读）", p["dim"], "pet12")
 
     def _render_live_view(self, dst, p, t):
         vx, vy, vw, vh = [int(v) for v in RECTS["viewfinder"]]
@@ -2883,6 +3398,67 @@ class PetApp:
             fill = pal_color(mix_rgb(PALETTE_RGB["panel2"], accent, 0.18)) if key == "live_ask" else p["panel2"]
             draw_card(dst, rx, ry, rw, rh, 12, fill, b_col, 2 if key == "live_ask" else 1)
             draw_center(dst, rx + rw // 2, ry + 15, label, col, "pet18")
+
+    def _render_bridge_view(self, dst, p, t):
+        """设备（原 DeviceBridge 前台应用，3.0 并入）：状态条 + 6 个跨板动作 + 刷新 + 最近结果卡。"""
+        bridge = self.bridge if isinstance(self.bridge, dict) else {}
+        dev = str(bridge.get("device_id") or "本机")[:10]
+        mode = "直连" if str(bridge.get("mode") or "hub") == "direct" else "中继"
+        link_ok = bool(bridge.get("link_online"))
+        peers = "、".join(str(x) for x in (bridge.get("peers") or [])) or "未配置"
+        link_txt = f"{mode}·{'在线' if link_ok else '离线'}"
+
+        # 顶部状态条：本机 / 链路 / 对端
+        draw_shadow_card(dst, 14, 54, 612, 44, 12, p["panel"], p["border_soft"], shadow=True, shadow_dy=2)
+        cols = (
+            ("本机", dev, p["mint"], self.connected),
+            ("链路", link_txt, p["green"] if link_ok else p["amber"], link_ok),
+            ("对端", peers, p["sky"], bool(bridge.get("peers"))),
+        )
+        for i, (lab, val, col, st_ok) in enumerate(cols):
+            cx = 26 + i * 202
+            if i > 0:
+                dst.draw_rect(cx - 12, 62, 1, 28, p["border_soft"], -1)
+            draw_text(dst, cx, 61, lab, p["dim"], "pet12")
+            draw_text(dst, cx, 76, str(val)[:10], col if st_ok else p["muted"], "pet16")
+
+        # 6 个跨板动作：2 列 × 3 行，296×54
+        items = (
+            ("b_ping", "测试连通", "对端 ping 往返 · 看链路通不通", PALETTE_RGB["mint"], p["mint"]),
+            ("b_info", "系统信息", "主机 · 内存 · 温度 · 运行时长", (56, 189, 248), p["sky"]),
+            ("b_capture", "对端拍照", "抓拍一张并回传预览", (251, 191, 36), p["amber"]),
+            ("b_led", "补光灯", f"对端 LED · 当前{'开' if self.led_on else '关'}（点一下切换）", (255, 214, 92), p["gold"]),
+            ("b_ai_auto", "AI 互聊", "本端 ⇄ 对端 AI 聊 2 轮", (167, 139, 250), p["purple"]),
+            ("b_ai_chat", "问对端 AI", "让对端 AI 回你一句", (244, 114, 182), p["pink"]),
+        )
+        for key, title, sub, accent_rgb, accent in items:
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            fill = pal_color(mix_rgb(PALETTE_RGB["panel2"], accent_rgb, 0.14))
+            border = pal_color(mix_rgb(PALETTE_RGB["border"], accent_rgb, 0.5))
+            draw_card(dst, rx, ry, rw, rh, 12, fill, border, 1)
+            round_rect(dst, rx + 10, ry + 12, 4, rh - 24, 2, accent)
+            draw_text(dst, rx + 22, ry + 7, title, p["text"], "pet18")
+            draw_text(dst, rx + 22, ry + 32, sub[:24], p["muted"], "pet12")
+
+        # 刷新状态（宽按钮 612×48）
+        rx, ry, rw, rh = [int(v) for v in RECTS["b_refresh"]]
+        draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.45)))
+        draw_center(dst, rx + rw // 2, ry + 14, "刷新状态 · 重新检测本机与对端", p["mint"], "pet16")
+
+        # 最近一次结果（标题 + 2 行正文）
+        res = self.bridge_result if isinstance(self.bridge_result, dict) else {}
+        ok = bool(res.get("ok", True))
+        accent_rgb = PALETTE_RGB["mint"] if ok else PALETTE_RGB["red"]
+        border = pal_color(mix_rgb(PALETTE_RGB["border"], accent_rgb, 0.55))
+        draw_card(dst, 14, 344, 612, 78, 12, p["panel"], border, 1)
+        res_col = p["green"] if ok else p["red"]
+        dst.draw_circle(30, 363, 4, res_col, -1)
+        draw_text(dst, 40, 352, str(res.get("title") or "设备桥")[:24], res_col, "pet16")
+        body = str(res.get("body") or "")
+        for i, seg in enumerate(wrap_lines(body, 580, font="pet14", max_lines=2)):
+            draw_text(dst, 26, 376 + i * 19, seg, p["muted"], "pet14")
+        if self.busy_op:
+            draw_pill(dst, 494, 350, 122, 24, f"{str(self.busy_label or '')[:5]}…", p["amber"], p["panel_dark"], border, dot_col=p["amber"], font="pet12")
 
     def _render_modal(self, dst, p):
         top = self.pending[0]

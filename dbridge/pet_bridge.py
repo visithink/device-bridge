@@ -102,7 +102,7 @@ def is_loopback_ip(remote: str) -> bool:
 
 
 def is_pet_local_path(path: str) -> bool:
-    return path in ("/pet/status", "/pet/events", "/pet/action") or path.startswith("/harness/local/")
+    return path in ("/pet/status", "/pet/events", "/pet/action", "/pet/tools", "/pet/tasks") or path.startswith("/harness/local/")
 
 
 def handle_pet_get(agent: Any, path: str, raw_query: str) -> tuple[int, dict[str, Any]]:
@@ -130,6 +130,10 @@ def handle_pet_get(agent: Any, path: str, raw_query: str) -> tuple[int, dict[str
             out["ok"] = True
             out["pending"] = eng.pending_for_ui()
             return 200, out
+        if path == "/pet/tools":
+            return 200, eng.tools_snapshot()
+        if path == "/pet/tasks":
+            return 200, eng.tasks_snapshot()
         return 404, {"ok": False, "error": "not_found"}
     except BridgeError as exc:
         return 200, {"ok": False, "code": exc.code, "error": exc.message}

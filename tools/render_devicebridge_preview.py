@@ -68,13 +68,11 @@ def build_states(out_dir: Path):
     sample = out_dir / "db_sample_photo.jpg"
     make_sample_photo(sample)
 
-    cases = []
-
     def base_ui():
         ui = app_mod.BridgeApp()
         ui.agent_ok = True
         ui.agent_info = {"device_id": "a"}
-        ui.mode = "hub"
+        ui.mode = "direct"
         ui.hub_online = True
         ui.peer_online = True
         ui.device_id = "a"
@@ -84,33 +82,49 @@ def build_states(out_dir: Path):
         ui.message_body = "点右侧按钮，或按住麦克风说：“拍张照片”"
         return ui
 
-    # 1. 常态：语音就绪 + 三灯全绿 + 无画面
-    cases.append(("1_idle", base_ui()))
+    # 1. 对话页：气泡 + 快捷指令 + 按住说话
+    ui1 = base_ui()
+    ui1.add_chat("sys", "已连接对端 b · 直连模式 · 往返 22ms")
+    ui1.add_chat("me", "看看对端现在温度和内存", sub="语音")
+    ui1.add_chat("tool", "调用 b_sys_info · 128ms")
+    ui1.add_chat("peer", "对端 b 温度 46.2℃，内存 210/457MB，已运行 3 小时 12 分。", sub="直连")
+    cases = [("1_chat", ui1)]
 
-    # 2. 拍照完成：预览 + 结果卡
+    # 2. 画面页：对端抓拍 + 帧率
     ui2 = base_ui()
-    ui2.preview_path = sample
-    ui2.preview_caption = "对端 b · 320×240"
-    ui2.message_title = "对端 b 拍照完成"
-    ui2.message_body = "已收到对端画面：320×240，约 18 KB，耗时 420 ms。"
-    ui2.led_on = True
-    cases.append(("2_capture_led_on", ui2))
+    ui2.tab = "live"
+    ui2.live_mode = "peer"
+    ui2.peer_frame_path = str(sample)
+    ui2.live_fps = 0
+    cases.append(("2_live_peer", ui2))
 
-    # 3. AI 互聊进行中（禁用态）
+    # 3. 工具页：7 个工具 + 分页
     ui3 = base_ui()
-    ui3.busy_kind = "call"
-    ui3.busy_label = "正在测试连通"
-    ui3.busy_since = time.monotonic() - 1.2
-    ui3.voice_text = "帮我对端拍张照片"
-    ui3.peer_online = None
-    cases.append(("3_busy", ui3))
+    ui3.tab = "tools"
+    cases.append(("3_tools", ui3))
 
-    # 4. 录音中
+    # 4. 任务页：3 条任务 + 新建
     ui4 = base_ui()
-    ui4.recording = True
-    ui4.record_started = time.monotonic() - 2.3
-    ui4.voice_text = "问对端AI：你好呀"
-    cases.append(("4_recording", ui4))
+    ui4.tab = "tasks"
+    now = time.time()
+    ui4.tasks = [
+        {"id": "s1", "title": "每天汇报状态", "kind": "daily", "time": "08:00", "enabled": True, "next_ts": now + 3600, "last_result": "温度 44℃，内存 226MB"},
+        {"id": "s2", "title": "定时巡检", "kind": "interval", "every_min": 30, "enabled": True, "next_ts": now + 600, "last_result": "一切正常"},
+        {"id": "s3", "title": "提醒休息", "kind": "daily", "time": "21:30", "enabled": False, "next_ts": 0, "last_result": ""},
+    ]
+    cases.append(("4_tasks", ui4))
+
+    # 5. 设备页：状态 + 退出
+    ui5 = base_ui()
+    ui5.tab = "dev"
+    cases.append(("5_dev", ui5))
+
+    # 6. 新建任务抽屉
+    ui6 = base_ui()
+    ui6.tab = "tasks"
+    ui6.tasks = list(ui4.tasks)
+    ui6.sheet = {"kind": "task_new", "tpl": 0, "at": "08:00"}
+    cases.append(("6_task_sheet", ui6))
 
     imgs = []
     for name, u in cases:

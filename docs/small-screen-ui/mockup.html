@@ -1,0 +1,554 @@
+<div id="ssp">
+  <style>
+    #ssp{--bg:#070d18;--panel:#0d1626;--surface:#131f30;--surface2:#19293e;--line:#2b435c;--line2:#22354c;--text:#f1f7ff;--muted:#9aaec4;--dim:#6c829a;--mint:#2dd4bf;--sky:#38bdf8;--amber:#fbbf24;--green:#34d399;--red:#f87171;--pink:#f472b6;--gold:#ffd65c;font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;color:var(--text);background:radial-gradient(1200px 600px at 20% -10%,#12233d 0%,var(--bg) 55%);padding:22px;border-radius:18px;max-width:1120px;margin:0 auto;box-sizing:border-box}
+    #ssp *{box-sizing:border-box}
+    #ssp .h{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px}
+    #ssp h2{margin:0;font-size:22px;letter-spacing:.5px}
+    #ssp .sub{color:var(--muted);font-size:13px;margin-top:4px;line-height:1.5}
+    #ssp .chips{display:flex;gap:8px;flex-wrap:wrap}
+    #ssp button{font:inherit;color:inherit;cursor:pointer;border:0;background:none}
+    #ssp .seg{display:flex;gap:6px;background:var(--panel);border:1px solid var(--line2);border-radius:12px;padding:5px}
+    #ssp .seg button{padding:8px 14px;border-radius:9px;font-size:14px;color:var(--muted)}
+    #ssp .seg button[aria-pressed="true"]{background:var(--surface2);color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
+    #ssp .seg .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;vertical-align:1px}
+    #ssp .stage{background:#050a12;border:1px solid var(--line2);border-radius:16px;padding:14px;overflow:auto}
+    #ssp .zoom{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;color:var(--dim);font-size:12px}
+    #ssp .zoom .zbtn{padding:5px 10px;border:1px solid var(--line2);border-radius:8px;color:var(--muted);font-size:12px}
+    #ssp .zbtn[aria-pressed="true"]{color:var(--text);border-color:var(--mint)}
+    #ssp .fit{width:max-content;margin:0 auto}
+    #ssp .frame{width:640px;height:480px;border-radius:22px;background:var(--panel);border:1px solid #35506e;box-shadow:0 24px 70px rgba(0,0,0,.55),inset 0 0 0 6px #0a111e;position:relative;overflow:hidden;transform-origin:top left}
+    #ssp .scr{position:absolute;inset:6px;border-radius:17px;overflow:hidden;background:var(--bg);display:flex;flex-direction:column}
+    #ssp .top{height:56px;flex:0 0 56px;display:flex;align-items:center;gap:10px;padding:0 14px;border-bottom:1px solid var(--line2);background:linear-gradient(180deg,#101b2c,#0c1524)}
+    #ssp .top .ttl{font-size:22px;font-weight:600;letter-spacing:.5px}
+    #ssp .top .tag{font-size:12px;color:var(--mint);border:1px solid #24505a;background:#0e2a30;border-radius:999px;padding:3px 8px}
+    #ssp .top .sp{flex:1}
+    #ssp .st{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--muted);background:var(--surface);border:1px solid var(--line2);border-radius:999px;padding:5px 10px;white-space:nowrap}
+    #ssp .st i{width:8px;height:8px;border-radius:50%;display:block}
+    #ssp .mini{height:40px;padding:0 12px;border-radius:10px;border:1px solid var(--line);background:var(--surface);font-size:14px;display:inline-flex;align-items:center;gap:6px}
+    #ssp .body{flex:1;min-height:0;position:relative;padding:10px 14px;overflow:hidden}
+    #ssp .nav{height:64px;flex:0 0 64px;display:grid;grid-template-columns:repeat(5,1fr);border-top:1px solid var(--line2);background:#0a1320}
+    #ssp .nav button{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font-size:15px;color:var(--muted);border-right:1px solid rgba(43,67,92,.35)}
+    #ssp .nav button:last-child{border-right:0}
+    #ssp .nav button svg{width:24px;height:24px;stroke:currentColor;fill:none;stroke-width:1.8}
+    #ssp .nav button[aria-pressed="true"]{color:var(--mint);background:linear-gradient(180deg,rgba(45,212,191,.10),rgba(45,212,191,.02))}
+    #ssp .nav button[aria-pressed="true"]::before{content:"";position:absolute;top:0;left:26px;right:26px;height:3px;border-radius:0 0 3px 3px;background:var(--mint)}
+    #ssp .chat{height:100%;display:flex;flex-direction:column;gap:8px}
+    #ssp .log{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:8px;padding-right:2px;scrollbar-width:none}
+    #ssp .log::-webkit-scrollbar{display:none}
+    #ssp .row{display:flex;gap:8px;align-items:flex-end}
+    #ssp .row.me{flex-direction:row-reverse}
+    #ssp .av{width:30px;height:30px;border-radius:10px;flex:0 0 30px;display:grid;place-items:center;font-size:13px;font-weight:700;background:var(--surface2);color:var(--mint);border:1px solid var(--line)}
+    #ssp .row.me .av{color:var(--sky)}
+    #ssp .bub{max-width:430px;background:var(--surface);border:1px solid var(--line2);border-radius:14px;padding:9px 12px;font-size:16px;line-height:1.45}
+    #ssp .row.me .bub{background:#123043;border-color:#1e4a5e}
+    #ssp .bub small{display:block;color:var(--dim);font-size:12px;margin-top:3px}
+    #ssp .trace{font-size:13px;color:var(--mint);border:1px dashed #2f6a6a;background:#0b2328;border-radius:10px;padding:5px 9px;align-self:flex-start}
+    #ssp .quick{display:flex;gap:8px;margin-top:2px}
+    #ssp .quick button{flex:1;height:44px;border-radius:11px;border:1px solid var(--line);background:var(--surface);font-size:14px;color:var(--muted);white-space:nowrap}
+    #ssp .quick button:active{background:var(--surface2)}
+    #ssp .input{display:flex;gap:8px;margin-top:2px}
+    #ssp .mic{flex:1;height:64px;border-radius:14px;background:linear-gradient(180deg,#173c3b,#0f2b2b);border:2px solid #2c6b62;display:flex;align-items:center;justify-content:center;gap:10px;font-size:18px;font-weight:600}
+    #ssp .mic svg{width:26px;height:26px;stroke:var(--mint);fill:none;stroke-width:2}
+    #ssp .mic.rec{border-color:var(--red);background:linear-gradient(180deg,#3a1a20,#25121a)}
+    #ssp .side{width:96px;height:64px;border-radius:14px;border:1px solid var(--line);background:var(--surface);font-size:15px;color:var(--muted)}
+    #ssp .vwrap{height:100%;display:flex;flex-direction:column;gap:8px}
+    #ssp .vctl{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+    #ssp .vctl button{height:52px;border-radius:12px;border:1px solid var(--line);background:var(--surface);font-size:16px;color:var(--muted)}
+    #ssp .vctl button[aria-pressed="true"]{border-color:var(--sky);color:var(--text);background:#10283a}
+    #ssp .view{flex:1;min-height:0;border-radius:14px;border:1px solid var(--line);background:#08111c;position:relative;overflow:hidden}
+    #ssp .view canvas{width:100%;height:100%;display:block}
+    #ssp .vbadge{position:absolute;left:10px;top:10px;font-size:13px;background:rgba(6,14,24,.78);border:1px solid var(--line);border-radius:999px;padding:5px 10px;color:var(--text)}
+    #ssp .vtime{position:absolute;right:10px;bottom:10px;font-size:12px;color:var(--muted);background:rgba(6,14,24,.7);border-radius:6px;padding:3px 7px}
+    #ssp .vnote{font-size:14px;color:var(--muted);text-align:center}
+    #ssp .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+    #ssp .card{position:relative;border:1px solid var(--line2);background:var(--surface);border-radius:13px;padding:10px;text-align:left}
+    #ssp .card h4{margin:0 0 3px;font-size:17px;font-weight:600;display:flex;align-items:center;gap:7px}
+    #ssp .card p{margin:0;font-size:13px;color:var(--muted);line-height:1.35}
+    #ssp .card .chip{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;font-size:15px;background:#123039;color:var(--mint);flex:0 0 30px}
+    #ssp .card .risk{position:absolute;right:8px;top:8px;font-size:11px;color:var(--amber);border:1px solid #5a4620;border-radius:999px;padding:2px 6px}
+    #ssp .card[data-off="1"]{opacity:.45}
+    #ssp .pager{display:flex;align-items:center;justify-content:space-between;margin-top:8px}
+    #ssp .pager button{width:56px;height:44px;border-radius:11px;border:1px solid var(--line);background:var(--surface);font-size:20px;color:var(--muted)}
+    #ssp .pager span{font-size:14px;color:var(--dim)}
+    #ssp .banner{margin-top:8px;border:1px dashed #3b5d78;border-radius:12px;padding:7px 10px;display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
+    #ssp .banner b{color:var(--amber);font-size:14px}
+    #ssp .banner button{margin-left:auto;height:34px;padding:0 10px;border-radius:9px;background:#1d3b33;border:1px solid #2f6b58;color:var(--mint);font-size:13px}
+    #ssp .tasks{height:100%;display:flex;flex-direction:column;gap:8px}
+    #ssp .task{display:flex;align-items:center;gap:10px;min-height:64px;border:1px solid var(--line2);background:var(--surface);border-radius:13px;padding:8px 10px}
+    #ssp .task .ic{width:40px;height:40px;border-radius:11px;background:#14293a;display:grid;place-items:center;font-size:17px;color:var(--sky);flex:0 0 40px}
+    #ssp .task .tx{flex:1;min-width:0}
+    #ssp .task .tx b{display:block;font-size:17px;font-weight:600}
+    #ssp .task .tx small{display:block;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    #ssp .sw{width:56px;height:32px;border-radius:999px;background:#233549;border:1px solid var(--line);position:relative;flex:0 0 56px}
+    #ssp .sw::after{content:"";position:absolute;width:24px;height:24px;border-radius:50%;background:#8fa3b8;top:3px;left:4px;transition:.16s}
+    #ssp .sw[aria-pressed="true"]{background:#17594f;border-color:#2f8b7b}
+    #ssp .sw[aria-pressed="true"]::after{left:28px;background:var(--mint)}
+    #ssp .primary{height:56px;border-radius:13px;background:linear-gradient(180deg,#2fae9d,#1f8c80);color:#06231f;font-size:18px;font-weight:700;width:100%}
+    #ssp .primary:active{filter:brightness(.92)}
+    #ssp .dev{height:100%;display:flex;flex-direction:column;gap:8px;overflow:auto}
+    #ssp .dcard{border:1px solid var(--line2);background:var(--surface);border-radius:13px;padding:10px 12px;display:flex;align-items:center;gap:10px}
+    #ssp .dcard .k{font-size:14px;color:var(--muted);width:74px;flex:0 0 74px}
+    #ssp .dcard .v{font-size:17px;flex:1}
+    #ssp .two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+    #ssp .two button{height:56px;border-radius:13px;font-size:16px;border:1px solid var(--line);background:var(--surface);color:var(--muted)}
+    #ssp .two button.danger{color:var(--red);border-color:#5b2b32}
+    #ssp .pet{height:100%;display:flex;flex-direction:column;gap:8px}
+    #ssp .stagep{height:196px;border-radius:14px;border:1px solid var(--line2);background:radial-gradient(300px 160px at 50% 40%,#17324a,#0b1726);position:relative;overflow:hidden;display:grid;place-items:center}
+    #ssp .stagep svg{width:220px;height:170px}
+    #ssp .stagep .mood{position:absolute;left:10px;top:10px;font-size:13px;color:var(--mint);background:rgba(8,18,30,.7);border:1px solid var(--line2);border-radius:999px;padding:4px 9px}
+    #ssp .stagep .bub2{position:absolute;right:10px;top:10px;max-width:210px;background:#fff4d6;color:#2a2130;border-radius:12px;padding:7px 10px;font-size:13px;line-height:1.3}
+    #ssp .bars{display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;border:1px solid var(--line2);background:var(--surface);border-radius:13px;padding:9px 12px}
+    #ssp .bar{display:flex;align-items:center;gap:7px;font-size:14px;color:var(--muted)}
+    #ssp .bar .track{flex:1;height:8px;border-radius:4px;background:#0b1522;overflow:hidden}
+    #ssp .bar .fill{height:100%;border-radius:4px}
+    #ssp .bar b{width:26px;text-align:right;color:var(--text);font-size:14px}
+    #ssp .care{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+    #ssp .care button{height:64px;border-radius:13px;border:1px solid var(--line);background:var(--surface);font-size:16px;color:var(--text);display:flex;flex-direction:column;gap:2px;align-items:center;justify-content:center}
+    #ssp .care button span{font-size:20px}
+    #ssp .more{height:48px;border-radius:11px;border:1px dashed var(--line);background:transparent;color:var(--muted);font-size:15px;width:100%}
+    #ssp .sheet{position:absolute;left:0;right:0;bottom:0;height:auto;max-height:392px;background:#101b2b;border-top:1px solid var(--line);border-radius:18px 18px 0 0;box-shadow:0 -18px 40px rgba(0,0,0,.45);padding:14px 16px;display:none;flex-direction:column;gap:10px;z-index:9}
+    #ssp .sheet.on{display:flex}
+    #ssp .sheet h3{margin:0;font-size:20px;display:flex;align-items:center;gap:8px}
+    #ssp .sheet p{margin:0;font-size:14px;color:var(--muted);line-height:1.45}
+    #ssp .sheet .opts{display:grid;grid-template-columns:1fr 1fr;gap:8px;flex:0 0 auto;max-height:132px;overflow:auto}
+    #ssp .sheet .opt{height:52px;border-radius:11px;border:1px solid var(--line);background:var(--surface);font-size:15px;text-align:left;padding:0 12px;color:var(--text)}
+    #ssp .sheet .opt[aria-pressed="true"]{border-color:var(--mint);background:#122e30}
+    #ssp .sheet .acts{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    #ssp .sheet .acts button{height:52px;border-radius:12px;font-size:17px;border:1px solid var(--line);background:var(--surface);color:var(--muted)}
+    #ssp .sheet .acts button.ok{background:linear-gradient(180deg,#2fae9d,#1f8c80);color:#06231f;font-weight:700;border:0}
+    #ssp .stepper{display:flex;align-items:center;gap:8px;justify-content:center;font-size:26px;font-weight:700;letter-spacing:1px}
+    #ssp .stepper button{width:56px;height:44px;border-radius:10px;border:1px solid var(--line);background:var(--surface);font-size:20px;color:var(--muted)}
+    #ssp .hint{color:var(--dim);font-size:13px;text-align:center}
+    #ssp .toast{position:absolute;left:50%;bottom:76px;transform:translateX(-50%);background:#10281f;border:1px solid #2f6b58;color:var(--mint);font-size:14px;border-radius:999px;padding:8px 14px;z-index:10;opacity:0;transition:.18s;pointer-events:none;white-space:nowrap}
+    #ssp .toast.on{opacity:1}
+    #ssp .dev,#ssp .tasks *,#ssp .stage{scrollbar-width:none}
+    #ssp .dev::-webkit-scrollbar,#ssp .tasks *::-webkit-scrollbar,#ssp .stage::-webkit-scrollbar{display:none}
+    #ssp .legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--dim);font-size:12px;margin-top:12px;line-height:1.6}
+    #ssp .legend b{color:var(--muted);font-weight:500}
+    @media (max-width:720px){#ssp{padding:14px}#ssp .stage{padding:8px}#ssp .top .ttl{font-size:20px}}
+  </style>
+
+  <div class="h">
+    <div>
+      <h2>松果小屏 Agent · 设计图</h2>
+      <div class="sub">640×480 横屏 · 5 页签 · 触控 ≥56px · 正文字号 16。可点击体验对话、视频、工具、定时任务。</div>
+    </div>
+    <div class="chips">
+      <div class="seg" role="group" aria-label="应用切换">
+        <button type="button" data-app="bridge" aria-pressed="true"><span class="dot" style="background:var(--sky)"></span>DeviceBridge</button>
+        <button type="button" data-app="pet" aria-pressed="false"><span class="dot" style="background:var(--amber)"></span>PineaPet</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="stage">
+    <div class="zoom">
+      <span id="sspTip">设备桥 · 对话页：语音输入 + 气泡回看 + 快捷指令</span>
+      <span><button type="button" class="zbtn" data-zoom="1" aria-pressed="true">100%</button> <button type="button" class="zbtn" data-zoom="0.75" aria-pressed="false">75%</button></span>
+    </div>
+    <div class="fit" id="sspFit">
+      <div class="frame" id="sspFrame">
+        <div class="scr">
+          <div class="top" id="sspTop"></div>
+          <div class="body" id="sspBody"></div>
+          <div class="nav" id="sspNav"></div>
+          <div class="sheet" id="sspSheet" role="dialog" aria-label="操作面板"></div>
+          <div class="toast" id="sspToast"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="legend">
+    <span><b>触控</b> 页签 128×64 · 主键 96×64 · 列表行 ≥64</span>
+    <span><b>字号</b> 标题 22 · 区块 20 · 正文 16 · 辅助 13</span>
+    <span><b>状态</b> 绿=在线 · 红=离线 · 琥珀=待确认</span>
+    <span><b>演示数据</b> 板 A / 板 B 与任务是虚构示例</span>
+  </div>
+
+  <script>
+  (function(){
+    var root=document.getElementById('ssp');
+    if(!root) return;
+    var $=function(id){return document.getElementById(id);};
+    var icons={
+      chat:'<svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 10h8M8 13h5"/></svg>',
+      video:'<svg viewBox="0 0 24 24"><rect x="3" y="6" width="12" height="12" rx="3"/><path d="M15 10l6-3v10l-6-3z"/></svg>',
+      tools:'<svg viewBox="0 0 24 24"><path d="M14 6a4 4 0 0 0 5 5l-8 8-2 1-1-1 1-2z"/><path d="M5 5l4 4"/></svg>',
+      tasks:'<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg>',
+      dev:'<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg>',
+      pet:'<svg viewBox="0 0 24 24"><path d="M12 4c4 0 7 3 7 7s-3 9-7 9-7-5-7-9 3-7 7-7z"/><path d="M9 11h.1M15 11h.1M10 15c1.4 1 2.6 1 4 0"/></svg>',
+      mic:'<svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v4M9 21h6"/></svg>',
+      exit:'<svg viewBox="0 0 24 24"><path d="M14 4H6v16h8M17 8l4 4-4 4M21 12H10"/></svg>'
+    };
+    var TABS={
+      bridge:[['chat','对话'],['video','视频'],['tools','工具'],['tasks','任务'],['dev','设备']],
+      pet:[['pet','宠物'],['chat','对话'],['video','视频'],['tools','工具'],['tasks','任务']]
+    };
+    var state={
+      app:'bridge',tab:'chat',zoom:1,sheet:null,
+      chats:{
+        bridge:[
+          {r:'sys',t:'已连接对端 b · 直连模式 · 往返 22ms',s:'系统'},
+          {r:'me',t:'看看对端现在温度和内存'},
+          {r:'tool',t:'调用 b_sys_info · 128ms'},
+          {r:'peer',t:'对端 b 温度 46.2℃，内存 210/457MB，已运行 3 小时 12 分。',s:'对端 b'}
+        ],
+        pet:[
+          {r:'peer',t:'主人回来啦！我刚睡醒，肚子有点咕咕叫～',s:'果仔 Lv.7'},
+          {r:'me',t:'看看现在的系统状态'},
+          {r:'tool',t:'调用 board_sys · 64ms'},
+          {r:'peer',t:'CPU 41℃，内存剩 226MB，电量状态正常。要我顺便把桌面图标也整理一下吗？',s:'果仔 Lv.7'}
+        ]
+      },
+      tools:{
+        bridge:[
+          ['测试连通','ping 对端并测往返','测',0],['系统信息','温度 / 内存 / 运行时间','息',0],['对端拍照','抓一张对端画面','拍',0],
+          ['打开补光灯','控制对端 LED 常亮','灯',0],['关闭补光灯','关闭对端 LED','灭',0],['AI 互聊','两个 AI 助手聊 2 轮','AI',0]
+        ],
+        pet:[
+          ['系统状态','CPU / 内存 / 温度 / 磁盘','系',0],['执行命令','root shell，高危需确认','令',1],['本机拍照','存到板端，不上传','拍',0],
+          ['读取文件','密钥自动脱敏','文',0],['云端识图','上传前必须确认','识',2],['串门送礼','通过设备桥访问好友','礼',0]
+        ]
+      },
+      extraAdded:{bridge:false,pet:false},
+      page:{bridge:0,pet:0},
+      tasks:[
+        {id:'t1',name:'每天 08:00 汇报状态',when:'每天 08:00 · 下次 明天',on:true,last:'今天 08:00 · 温度 44℃'},
+        {id:'t2',name:'每 30 分钟巡检温度',when:'每 30 分钟 · 开机计时',on:true,last:'12 分钟前 · 46.2℃'},
+        {id:'t3',name:'每天 21:30 提醒睡觉',when:'每天 21:30',on:false,last:'尚未执行'}
+      ],
+      petStats:{satiety:72,mood:86,energy:58,affection:91},
+      careN:0,
+      video:{src:'self',playing:true,t:0,raf:0},
+      draft:{tpl:0,at:'08:00',kind:'daily'}
+    };
+    var TEMPLATES=[
+      {name:'每天汇报状态',kind:'daily',at:'08:00',desc:'让 Agent 读取温度、内存并说一句早安'},
+      {name:'定时巡检',kind:'every',at:'30',desc:'每 30 分钟检查温度与链路，异常才提醒'},
+      {name:'提醒休息',kind:'daily',at:'21:30',desc:'到点提醒喝水、活动、准备睡觉'},
+      {name:'定时拍照留档',kind:'every',at:'60',desc:'每小时拍一张存到板端，不上传'}
+    ];
+
+    function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+    function toast(msg){var t=$('sspToast');t.textContent=msg;t.classList.add('on');clearTimeout(t._h);t._h=setTimeout(function(){t.classList.remove('on');},1600);}
+    function replyFor(app,text){
+      if(/温度|内存|状态/.test(text)) return app==='bridge'?'对端 b 温度 46.2℃，内存 210/457MB，链路正常。':'CPU 41℃，内存剩 226MB，我很好，就是有点想吃松子。';
+      if(/拍照|画面/.test(text)) return app==='bridge'?'已抓拍对端画面，可在「视频」页查看。':'照片已经存到板端啦，没有上传哦。';
+      if(/测试|连通|在吗/.test(text)) return app==='bridge'?'对端 b 在线，往返 24ms。':'设备桥链路正常，我随时能去找朋友玩。';
+      if(/AI|ai/.test(text)) return app==='bridge'?'对端 AI 回复：你好呀，今天也一起合作吧！':'我帮你问过对端 AI 啦，它说很高兴认识我们。';
+      if(/灯/.test(text)) return app==='bridge'?'已打开对端补光灯。':'灯闪了一下，看见了吗？';
+      if(/睡|休息/.test(text)) return app==='bridge'?'收到，晚上 21:30 我会提醒你。':'好呀，到点我叫你休息。';
+      return app==='bridge'?'收到，我按这条指令调用对端工具。':'我记住啦，这就去办。';
+    }
+    function pushChat(app,item){state.chats[app].push(item);if(state.chats[app].length>20)state.chats[app].shift();if(state.app===app&&state.tab==='chat')render();}
+    function ask(app,text){
+      if(!text)return;
+      pushChat(app,{r:'me',t:text});
+      pushChat(app,{r:'tool',t:'思考并调用工具 · Agent'});
+      setTimeout(function(){pushChat(app,{r:'peer',t:replyFor(app,text),s:app==='bridge'?'对端 b':'果仔 Lv.7'});},420);
+    }
+    function header(){
+      var a=state.app;
+      var title=a==='bridge'?'设备桥':'松果灵宠';
+      var tag=a==='bridge'?'直连 · v1.2':'本机';
+      var right=a==='bridge'
+        ?'<span class="st"><i style="background:var(--green)"></i>本机 A</span><span class="st"><i style="background:var(--green)"></i>链路</span><span class="st"><i style="background:var(--green)"></i>对端 B</span><button type="button" class="mini" data-act="goto-pet" style="color:var(--amber);border-color:#5a4620">宠物</button>'
+        :'<span class="st"><i style="background:var(--green)"></i>对端通</span><span class="st"><i style="background:var(--amber)"></i>Lv.7 · 松果精灵</span><button type="button" class="mini" data-act="goto-bridge">设备桥</button><button type="button" class="mini" data-act="exit" style="color:var(--red);border-color:#5b2b32">退出</button>';
+      $('sspTop').innerHTML='<span class="ttl">'+title+'</span><span class="tag">'+tag+'</span><span class="sp"></span>'+right;
+    }
+    function nav(){
+      var list=TABS[state.app],h='';
+      for(var i=0;i<list.length;i++){
+        var k=list[i][0],l=list[i][1],ic=icons[k]||icons.chat;
+        h+='<button type="button" data-tab="'+k+'" aria-pressed="'+(state.tab===k)+'">'+ic+'<span>'+l+'</span></button>';
+      }
+      $('sspNav').innerHTML=h;
+    }
+    function chatView(){
+      var a=state.app,log='';
+      var items=state.chats[a];
+      for(var i=0;i<items.length;i++){
+        var m=items[i];
+        if(m.r==='tool'){log+='<div class="trace">⚙ '+esc(m.t)+'</div>';continue;}
+        if(m.r==='sys'){log+='<div class="hint" style="align-self:center">'+esc(m.t)+'</div>';continue;}
+        var av=m.r==='me'?'我':(a==='bridge'?'B':'果');
+        log+='<div class="row '+(m.r==='me'?'me':'')+'"><div class="av">'+av+'</div><div class="bub">'+esc(m.t)+(m.s?'<small>'+esc(m.s)+'</small>':'')+'</div></div>';
+      }
+      return '<div class="chat"><div class="log" id="sspLog">'+log+'</div>'+
+        '<div class="quick"><button type="button" data-say="测试一下连通">测试连通</button><button type="button" data-say="拍张照片看看">拍张照片</button><button type="button" data-say="'+(a==='bridge'?'问对端AI：你好':'看看系统状态')+'">'+(a==='bridge'?'问对端AI':'看系统状态')+'</button></div>'+
+        '<div class="input"><button type="button" class="mic" id="sspMic">'+icons.mic+'<span id="sspMicTx">按住说话</span></button><button type="button" class="side" data-act="more">更多</button></div></div>';
+    }
+    function videoView(){
+      var a=state.app;
+      var self=a==='bridge'?'本机实时':'本机取景';
+      return '<div class="vwrap"><div class="vctl">'+
+        '<button type="button" data-src="self" aria-pressed="'+(state.video.src==='self')+'">'+self+'</button>'+
+        '<button type="button" data-src="peer" aria-pressed="'+(state.video.src==='peer')+'">'+(a==='bridge'?'对端抓拍':'对端画面')+'</button>'+
+        '<button type="button" data-act="snap">拍照</button>'+
+        '<button type="button" data-act="'+(a==='pet'?'vision':'full')+'">'+(a==='pet'?'云端识图':'全屏')+'</button></div>'+
+        '<div class="view"><canvas id="sspCam" width="640" height="360"></canvas><div class="vbadge" id="sspVBadge">'+(state.video.src==='self'?'本机实时 · 12fps':'对端抓拍 · 1 秒/帧')+'</div><div class="vtime" id="sspVTime">--:--:--</div></div>'+
+        '<div class="vnote">'+(a==='bridge'?'离开本页自动停止取景，并恢复 AI ISP':'取景只在板端显示；「云端识图」必须先在弹窗确认才会上传')+'</div></div>';
+    }
+    function toolList(app){
+      var base=state.tools[app].slice();
+      if(state.extraAdded&&state.extraAdded[app]){
+        if(app==='bridge') base.push(['网络诊断','ping 网关 / DNS / HTTP','网',0],['磁盘分析','找出最占空间的目录','盘',0]);
+        else base.push(['网络诊断','ping 网关 / DNS / HTTP','网',0],['磁盘分析','找出最占空间的目录','盘',0]);
+      }
+      return base;
+    }
+    function toolsView(){
+      var app=state.app,all=toolList(app),per=6,pg=state.page[app]||0,total=Math.ceil(all.length/per);
+      if(pg>=total)pg=total-1; if(pg<0)pg=0;
+      var slice=all.slice(pg*per,pg*per+per),h='<div style="height:100%;display:flex;flex-direction:column">';
+      h+='<div class="grid">';
+      for(var i=0;i<slice.length;i++){
+        var t=slice[i],risk=t[3]===1?'需确认':(t[3]===2?'上传':'');
+        h+='<button type="button" class="card" data-tool="'+esc(t[0])+'"><h4><span class="chip">'+esc(t[2])+'</span>'+esc(t[0])+'</h4><p>'+esc(t[1])+'</p>'+(risk?'<span class="risk">'+risk+'</span>':'')+'</button>';
+      }
+      h+='</div><div class="pager"><button type="button" data-page="-1">‹</button><span>'+(pg+1)+' / '+total+' · 共 '+all.length+' 个工具</span><button type="button" data-page="1">›</button></div>';
+      if(!state.extraAdded||!state.extraAdded[app]){
+        h+='<div class="banner"><b>可选工具包</b><span>网络诊断 · 磁盘分析</span><button type="button" data-act="addpack">+ 添加</button></div>';
+      }else{
+        h+='<div class="banner"><b style="color:var(--mint)">已添加</b><span>可选工具已进入 Agent 工具表，可被语音调用</span></div>';
+      }
+      return h+'</div>';
+    }
+    function tasksView(){
+      var h='<div class="tasks"><div style="flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:8px">';
+      for(var i=0;i<state.tasks.length;i++){
+        var t=state.tasks[i];
+        h+='<div class="task"><div class="ic">⏱</div><div class="tx"><b>'+esc(t.name)+'</b><small>'+esc(t.when)+' · '+esc(t.last)+'</small></div><button type="button" class="sw" data-task="'+t.id+'" aria-pressed="'+t.on+'" aria-label="启用 '+esc(t.name)+'"></button></div>';
+      }
+      if(!state.tasks.length)h+='<div class="hint" style="margin-top:40px">还没有定时任务，点下面从模板新建</div>';
+      h+='</div><button type="button" class="primary" data-act="newtask">+ 从模板新建任务</button></div>';
+      return h;
+    }
+    function devView(){
+      if(state.app==='pet'){return petView();}
+      return '<div class="dev">'+
+        '<div class="dcard"><span class="k">本机</span><span class="v">A · maixcam2-943c</span><span class="st"><i style="background:var(--green)"></i>在线</span></div>'+
+        '<div class="dcard"><span class="k">链路</span><span class="v">直连 · 0.0.0.0:17800</span><span class="st"><i style="background:var(--green)"></i>正常</span></div>'+
+        '<div class="dcard"><span class="k">对端</span><span class="v">b · 10.145.25.2</span><span class="st"><i style="background:var(--green)"></i>在线</span></div>'+
+        '<div class="dcard"><span class="k">Agent</span><span class="v">v1.2 · 工具 18 · 任务 3</span></div>'+
+        '<div class="dcard"><span class="k">语音</span><span class="v">SenseVoice 就绪 · 离线识别</span></div>'+
+        '<div class="two"><button type="button" data-act="refresh">刷新状态</button><button type="button" data-act="goto-pet" style="color:var(--amber);border-color:#5a4620">切换到灵宠</button></div>'+
+        '<button type="button" class="two" data-act="exit" style="height:56px;border-radius:13px;border:1px solid #5b2b32;background:var(--surface);color:var(--red);font-size:16px">退出应用</button>'+
+        '</div>';
+    }
+    function petView(){
+      var s=state.petStats;
+      return '<div class="pet"><div class="stagep">'+
+        '<span class="mood">● '+(s.mood>70?'心情很好':'有点困')+'</span>'+
+        '<span class="bub2">'+(state.careN?'好吃！再陪我玩一会儿～':'主人回来啦！今天也一起加油～')+'</span>'+
+        '<svg viewBox="0 0 220 170" aria-label="松果精灵"><ellipse cx="110" cy="126" rx="62" ry="10" fill="#0a1420"/><path d="M110 24c-30 0-52 24-52 54 0 34 22 62 52 62s52-28 52-62c0-30-22-54-52-54z" fill="#f6c87a"/><path d="M58 78c6-26 26-44 52-44s46 18 52 44c-16-10-34-14-52-14s-36 4-52 14z" fill="#c98a3f"/><path d="M100 26c-4-10 0-16 10-18-2 8 2 12 8 14-6 6-12 8-18 4z" fill="#4ec49b"/><ellipse cx="92" cy="88" rx="9" ry="11" fill="#2a2130"/><ellipse cx="128" cy="88" rx="9" ry="11" fill="#2a2130"/><circle cx="95" cy="84" r="3" fill="#fff"/><circle cx="131" cy="84" r="3" fill="#fff"/><path d="M100 108c6 6 14 6 20 0" stroke="#8a5a2a" stroke-width="4" fill="none" stroke-linecap="round"/><circle cx="78" cy="104" r="7" fill="#f2a3a3" opacity=".55"/><circle cx="142" cy="104" r="7" fill="#f2a3a3" opacity=".55"/></svg>'+
+        '</div>'+
+        '<div class="bars">'+
+        bar('饱食',s.satiety,'var(--amber)')+bar('心情',s.mood,'var(--pink)')+bar('精力',s.energy,'var(--sky)')+bar('亲密',s.affection,'var(--green)')+
+        '</div>'+
+        '<div class="care"><button type="button" data-care="satiety"><span>🌰</span>喂食</button><button type="button" data-care="mood"><span>🎾</span>玩耍</button><button type="button" data-care="energy"><span>🏋</span>训练</button><button type="button" data-care="affection"><span>💤</span>睡觉</button></div>'+
+        '<button type="button" class="more" data-act="more">更多：拍照 · 识图 · 串门 · 送礼</button></div>';
+    }
+    function bar(label,val,col){return '<div class="bar"><span>'+label+'</span><span class="track"><span class="fill" style="width:'+val+'%;background:'+col+'"></span></span><b>'+val+'</b></div>';}
+    function body(){
+      switch(state.tab){
+        case 'chat':return chatView();
+        case 'video':return videoView();
+        case 'tools':return toolsView();
+        case 'tasks':return tasksView();
+        case 'dev':return devView();
+        case 'pet':return petView();
+        default:return chatView();
+      }
+    }
+    function tipText(){
+      var a=state.app==='bridge'?'设备桥':'松果灵宠';
+      var map={chat:'语音输入 + 气泡回看 + 快捷指令',video:'本机实时取景 + 对端抓拍，离开自动停',tools:'工具卡片一触即用，可选工具包一键添加',tasks:'模板建任务，到点由后台 Agent 执行',dev:'连接、Agent 与退出集中管理',pet:'养成四维 + 四个主操作 + 更多抽屉'};
+      return a+' · '+map[state.tab];
+    }
+    function render(){
+      header();nav();
+      $('sspBody').innerHTML=body();
+      $('sspTip').textContent=tipText();
+      var log=$('sspLog'); if(log)log.scrollTop=log.scrollHeight;
+      var segs=root.querySelectorAll('[data-app]');
+      for(var i=0;i<segs.length;i++)segs[i].setAttribute('aria-pressed',segs[i].getAttribute('data-app')===state.app);
+      var zs=root.querySelectorAll('[data-zoom]');
+      for(var j=0;j<zs.length;j++)zs[j].setAttribute('aria-pressed',parseFloat(zs[j].getAttribute('data-zoom'))===state.zoom);
+      applyZoom();
+      if(state.tab==='video')startCam();else stopCam();
+    }
+    function applyZoom(){
+      var f=$('sspFrame'),fit=$('sspFit');
+      f.style.transform='scale('+state.zoom+')';
+      fit.style.width=(640*state.zoom)+'px';
+      fit.style.height=(480*state.zoom)+'px';
+    }
+    function openSheet(html){var s=$('sspSheet');s.innerHTML=html;s.classList.add('on');}
+    function closeSheet(){$('sspSheet').classList.remove('on');$('sspSheet').innerHTML='';}
+    function toolSheet(name){
+      var all=toolList(state.app),t=null;
+      for(var i=0;i<all.length;i++)if(all[i][0]===name)t=all[i];
+      if(!t)return;
+      var risk=t[3]===1?'该工具可能修改系统，执行前需要屏幕确认。':(t[3]===2?'会把照片上传到云端，必须由你确认。':'只读或低风险操作，可直接执行。');
+      openSheet('<h3>'+esc(t[0])+'</h3><p>'+esc(t[1])+'<br>'+risk+'</p><div class="acts" style="margin-top:auto"><button type="button" data-act="sheet-close">取消</button><button type="button" class="ok" data-run="'+esc(t[0])+'">运行</button></div>');
+    }
+    function runTool(name){
+      closeSheet();
+      var app=state.app;
+      pushChat(app,{r:'tool',t:'调用 '+name+' · 正在执行'});
+      toast('已调用 '+name);
+      setTimeout(function(){pushChat(app,{r:'peer',t:replyFor(app,name),s:app==='bridge'?'对端 b':'果仔 Lv.7'});},400);
+    }
+    function newTaskSheet(){
+      var h='<h3>新建定时任务</h3><p>选择模板，再用 ± 调时间。任务由后台 Agent 执行，关掉界面也会继续。</p><div class="opts">';
+      for(var i=0;i<TEMPLATES.length;i++){
+        h+='<button type="button" class="opt" data-tpl="'+i+'" aria-pressed="'+(state.draft.tpl===i)+'">'+esc(TEMPLATES[i].name)+'</button>';
+      }
+      h+='</div><div class="stepper"><button type="button" data-step="-1">−</button><span id="sspAt">'+state.draft.at+'</span><button type="button" data-step="1">+</button></div><div class="acts"><button type="button" data-act="sheet-close">取消</button><button type="button" class="ok" data-act="save-task">创建</button></div>';
+      openSheet(h);
+    }
+    function stepTime(dir){
+      var t=state.draft.at.split(':'),h=parseInt(t[0],10),m=parseInt(t[1],10);
+      m+=dir*10; if(m>=60){m-=60;h=(h+1)%24;} if(m<0){m+=60;h=(h+23)%24;}
+      state.draft.at=(h<10?'0':'')+h+':'+(m<10?'0':'')+m;
+      var el=$('sspAt');if(el)el.textContent=state.draft.at;
+    }
+    function saveTask(){
+      var tpl=TEMPLATES[state.draft.tpl];
+      var name=tpl.name,when=tpl.kind==='daily'?'每天 '+state.draft.at:'每 '+tpl.at+' 分钟 · 开机计时';
+      state.tasks.unshift({id:'t'+Date.now(),name:name+' · '+state.draft.at,when:when,on:true,last:'尚未执行'});
+      closeSheet();render();toast('任务已创建，后台生效');
+    }
+    function startCam(){
+      var cv=$('sspCam');if(!cv)return;
+      cancelAnimationFrame(state.video.raf);
+      var ctx=cv.getContext('2d'),t0=performance.now();
+      function draw(now){
+        var t=(now-t0)/1000,w=cv.width,h=cv.height;
+        var g=ctx.createLinearGradient(0,0,0,h);g.addColorStop(0,'#0e2233');g.addColorStop(1,'#08121d');ctx.fillStyle=g;ctx.fillRect(0,0,w,h);
+        ctx.fillStyle='#132a3a';ctx.fillRect(0,h*0.66,w,h*0.34);
+        ctx.fillStyle='#1b3a4a';ctx.fillRect(w*0.1,h*0.56,w*0.8,h*0.12);
+        ctx.fillStyle='#203d2f';ctx.beginPath();ctx.ellipse(w*0.5,h*0.62,w*0.18,h*0.16,0,0,Math.PI*2);ctx.fill();
+        ctx.fillStyle='#2f6b58';ctx.beginPath();ctx.ellipse(w*0.5,h*0.58,w*0.1,h*0.1,0,0,Math.PI*2);ctx.fill();
+        var bob=Math.sin(t*2)*4;
+        ctx.fillStyle='#f6c87a';ctx.beginPath();ctx.ellipse(w*0.5,h*0.58+bob,w*0.07,h*0.08,0,0,Math.PI*2);ctx.fill();
+        ctx.fillStyle='#2a2130';ctx.beginPath();ctx.arc(w*0.47,h*0.57+bob,4,0,7);ctx.arc(w*0.53,h*0.57+bob,4,0,7);ctx.fill();
+        ctx.strokeStyle='rgba(45,212,191,.35)';ctx.lineWidth=2;ctx.strokeRect(2,2,w-4,h-4);
+        ctx.fillStyle='#9aaec4';ctx.font='16px sans-serif';ctx.fillText(state.video.src==='self'?'LIVE · 本机':'PEER · 对端抓拍',18,h-18);
+        var d=new Date(),tm=('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)+':'+('0'+d.getSeconds()).slice(-2);
+        var vt=$('sspVTime');if(vt)vt.textContent=tm;
+        state.video.raf=requestAnimationFrame(draw);
+      }
+      state.video.raf=requestAnimationFrame(draw);
+    }
+    function stopCam(){cancelAnimationFrame(state.video.raf);state.video.raf=0;}
+    function openSheet(html){var s=$('sspSheet');s.innerHTML=html;s.classList.add('on');}
+    function closeSheet(){var s=$('sspSheet');s.classList.remove('on');s.innerHTML='';}
+    function toolSheet(name){
+      var all=toolList(state.app),t=null;
+      for(var i=0;i<all.length;i++)if(all[i][0]===name)t=all[i];
+      if(!t)return;
+      var risk=t[3]===1?'该工具可能修改系统，执行前需要屏幕确认。':(t[3]===2?'会把照片上传到云端，必须由你确认。':'只读或低风险操作，可直接执行。');
+      openSheet('<h3>'+esc(t[0])+'</h3><p>'+esc(t[1])+'<br>'+risk+'</p><div class="acts" style="margin-top:auto"><button type="button" data-act="sheet-close">取消</button><button type="button" class="ok" data-run="'+esc(t[0])+'">运行</button></div>');
+    }
+    function runTool(name){
+      closeSheet();
+      var app=state.app;
+      pushChat(app,{r:'tool',t:'调用 '+name+' · 正在执行'});
+      toast('已调用 '+name);
+      setTimeout(function(){pushChat(app,{r:'peer',t:replyFor(app,name),s:app==='bridge'?'对端 b':'果仔 Lv.7'});},400);
+    }
+    function newTaskSheet(){
+      var tpl=TEMPLATES[state.draft.tpl];
+      var h='<h3>新建定时任务</h3><p>选择模板，再用 ± 调时间。任务由后台 Agent 执行，关掉界面也会继续。</p><div class="opts">';
+      for(var i=0;i<TEMPLATES.length;i++){
+        h+='<button type="button" class="opt" data-tpl="'+i+'" aria-pressed="'+(state.draft.tpl===i)+'">'+esc(TEMPLATES[i].name)+'</button>';
+      }
+      h+='</div><div class="stepper"><button type="button" data-step="-1" aria-label="减少">−</button><span id="sspAt">'+(tpl.kind==='every'?state.draft.at+' 分钟':state.draft.at)+'</span><button type="button" data-step="1" aria-label="增加">+</button></div><div class="acts"><button type="button" data-act="sheet-close">取消</button><button type="button" class="ok" data-act="save-task">创建</button></div>';
+      openSheet(h);
+    }
+    function stepTime(dir){
+      var tpl=TEMPLATES[state.draft.tpl];
+      if(tpl.kind==='every'){
+        var m=parseInt(state.draft.at,10)||30;m=Math.max(10,Math.min(240,m+dir*10));state.draft.at=String(m);
+      }else{
+        var parts=state.draft.at.split(':'),h=parseInt(parts[0],10),mm=parseInt(parts[1],10);
+        mm+=dir*10;if(mm>=60){mm-=60;h=(h+1)%24;}if(mm<0){mm+=60;h=(h+23)%24;}
+        state.draft.at=(h<10?'0':'')+h+':'+(mm<10?'0':'')+mm;
+      }
+      var el=$('sspAt');if(el)el.textContent=(tpl.kind==='every'?state.draft.at+' 分钟':state.draft.at);
+    }
+    function saveTask(){
+      var tpl=TEMPLATES[state.draft.tpl];
+      var when=tpl.kind==='daily'?'每天 '+state.draft.at:'每 '+state.draft.at+' 分钟 · 开机计时';
+      state.tasks.unshift({id:'t'+Date.now(),name:tpl.name,when:when,on:true,last:'尚未执行'});
+      closeSheet();render();toast('任务已创建，后台生效');
+    }
+
+    function moreSheet(){
+      var a=state.app;
+      openSheet('<h3>更多操作</h3><p>'+(a==='bridge'?'低频操作收进抽屉，避免主界面拥挤。':'拍照、识图、串门、送礼都在这里，识图仍会先确认。')+'</p><div class="opts"><button type="button" class="opt" data-act="snap">拍照</button><button type="button" class="opt" data-act="vision">云端识图</button><button type="button" class="opt" data-act="social">串门</button><button type="button" class="opt" data-act="gift">送礼</button></div><div class="acts" style="margin-top:auto"><button type="button" data-act="sheet-close">关闭</button><button type="button" class="ok" data-act="sheet-close">知道了</button></div>');
+    }
+    function bind(){
+      root.addEventListener('click',function(ev){
+        var el=ev.target.closest('[data-act],[data-tab],[data-app],[data-zoom],[data-say],[data-src],[data-tool],[data-page],[data-task],[data-care],[data-tpl],[data-step],[data-run]');
+        if(!el){
+          var mic=ev.target.closest('#sspMic');
+          if(mic&&!mic.classList.contains('rec')){
+            mic.classList.add('rec');
+            var tx=$('sspMicTx');if(tx)tx.textContent='正在聆听…';
+            setTimeout(function(){mic.classList.remove('rec');var t2=$('sspMicTx');if(t2)t2.textContent='按住说话';ask(state.app,'测试一下连通');},1200);
+          }
+          return;
+        }
+        if(el.hasAttribute('data-app')){
+          var app=el.getAttribute('data-app');if(app===state.app)return;
+          state.app=app;state.tab=app==='pet'?'pet':'chat';closeSheet();render();return;
+        }
+        if(el.hasAttribute('data-tab')){state.tab=el.getAttribute('data-tab');closeSheet();render();return;}
+        if(el.hasAttribute('data-zoom')){state.zoom=parseFloat(el.getAttribute('data-zoom'))||1;render();return;}
+        if(el.hasAttribute('data-say')){ask(state.app,el.getAttribute('data-say'));return;}
+        if(el.hasAttribute('data-src')){state.video.src=el.getAttribute('data-src');render();return;}
+        if(el.hasAttribute('data-tool')){toolSheet(el.getAttribute('data-tool'));return;}
+        if(el.hasAttribute('data-page')){state.page[state.app]=(state.page[state.app]||0)+parseInt(el.getAttribute('data-page'),10);render();return;}
+        if(el.hasAttribute('data-task')){
+          var id=el.getAttribute('data-task');
+          for(var i=0;i<state.tasks.length;i++)if(state.tasks[i].id===id)state.tasks[i].on=!state.tasks[i].on;
+          render();toast('任务状态已更新');return;
+        }
+        if(el.hasAttribute('data-care')){
+          var k=el.getAttribute('data-care');state.petStats[k]=Math.min(100,state.petStats[k]+6);state.careN++;render();toast('照顾成功，亲密 +1');return;
+        }
+        if(el.hasAttribute('data-tpl')){
+          state.draft.tpl=parseInt(el.getAttribute('data-tpl'),10);
+          var tp=TEMPLATES[state.draft.tpl];
+          if(tp.kind==='every'&&state.draft.at.indexOf(':')>=0)state.draft.at='30';
+          if(tp.kind==='daily'&&state.draft.at.indexOf(':')<0)state.draft.at='08:00';
+          newTaskSheet();return;
+        }
+        if(el.hasAttribute('data-step')){stepTime(parseInt(el.getAttribute('data-step'),10));return;}
+        if(el.hasAttribute('data-run')){runTool(el.getAttribute('data-run'));return;}
+        var act=el.getAttribute('data-act');
+        if(act==='sheet-close'){closeSheet();return;}
+        if(act==='addpack'){state.extraAdded[state.app]=true;render();toast('已添加：网络诊断 · 磁盘分析');return;}
+        if(act==='newtask'){state.draft={tpl:0,at:'08:00',kind:'daily'};newTaskSheet();return;}
+        if(act==='save-task'){saveTask();return;}
+        if(act==='more'){moreSheet();return;}
+        if(act==='goto-pet'){state.app='pet';state.tab='pet';closeSheet();render();return;}
+        if(act==='goto-bridge'){state.app='bridge';state.tab='chat';closeSheet();render();return;}
+        if(act==='exit'){toast('已确认退出（设计演示不关闭窗口）');return;}
+        if(act==='snap'){closeSheet();toast('已抓拍，存到板端');pushChat(state.app,{r:'peer',t:'拍好啦，画面已经定格在「视频」页。',s:state.app==='bridge'?'对端 b':'果仔 Lv.7'});return;}
+        if(act==='vision'){openSheet('<h3>云端识图需确认</h3><p>本次将上传：当前这一张照片（320×240）。确认后才会发送到视觉模型，可随时取消。</p><div class="acts" style="margin-top:auto"><button type="button" data-act="sheet-close">取消</button><button type="button" class="ok" data-act="vision-ok">确认上传</button></div>');return;}
+        if(act==='vision-ok'){closeSheet();toast('已上传并返回描述');pushChat(state.app,{r:'peer',t:'云端看图：桌上有一个白色杯子和一盆绿植，光线偏暖。',s:'果仔 Lv.7'});return;}
+        if(act==='full'){toast('全屏取景（设计演示）');return;}
+        if(act==='refresh'){toast('状态已刷新 · 对端在线');return;}
+        if(act==='social'){closeSheet();toast('已去对端串门');pushChat(state.app,{r:'peer',t:'我到对端朋友家啦，它送了我一颗松果！',s:'果仔 Lv.7'});return;}
+        if(act==='gift'){closeSheet();toast('已送出 10 枚松果');pushChat(state.app,{r:'peer',t:'礼物送到啦，朋友说谢谢你～',s:'果仔 Lv.7'});return;}
+      });
+    }
+    bind();
+    render();
+  })();
+  </script>
+</div>

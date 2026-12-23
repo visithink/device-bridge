@@ -692,7 +692,7 @@ def _make_handler(agent: Agent) -> type[BaseHTTPRequestHandler]:
                     return
                 self._send_json(200, agent.ui_status())
                 return
-            if path in ("/pet/status", "/pet/events"):
+            if path in ("/pet/status", "/pet/events", "/pet/tools", "/pet/tasks"):
                 remote = self.client_address[0] if self.client_address else ""
                 if not is_loopback_ip(remote):
                     self._send_error("forbidden", "pet endpoints are localhost only", status=403)
