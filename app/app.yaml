@@ -3,6 +3,6 @@ name: DeviceBridge
 name[zh]: 设备桥
 version: 1.0.0
 icon: icon.png
-author: 刘平
+author: DeviceBridge
 desc: Natural-language bridge between two MaixCAM2 boards for synced peer tool calls
 desc[zh]: 两块 MaixCAM2 自然语言互联，按住说话即可调用对端工具

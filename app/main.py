@@ -45,6 +45,7 @@ SAMPLE_RATE = 16000
 
 MIC_RECT = (414, 76, 212, 112)
 EXIT_RECT = (414, 386, 212, 34)
+PET_BTN_RECT = (206, 16, 92, 32)
 ACTION_BUTTONS = [
     ("ping", "测试", "连通检测", (414, 194, 102, 42)),
     ("info", "信息", "系统状态", (524, 194, 102, 42)),
@@ -148,6 +149,12 @@ def parse_command(text):
         return "unknown"
     if t in ("退出", "退出应用", "退出程序", "关闭应用", "关闭程序", "关闭设备桥", "结束应用", "再见") or "退出" in t:
         return "exit"
+    if t in (
+        "宠物", "灵宠", "打开宠物", "看看宠物", "我的宠物", "松果宠物", "打开松果宠物",
+        "松果灵宠", "打开灵宠", "养宠物", "逗宠物", "找宠物玩", "去宠物", "打开松果灵宠",
+        "找果仔", "看看果仔",
+    ) or "松果灵宠" in t or "灵宠" in t or ("宠物" in t and any(k in t for k in ("打开", "看看", "找", "玩", "逗", "养", "去"))):
+        return "open_pet"
     if "刷新" in t or "重新检测" in t or "重新扫描" in t or "更新状态" in t or "重新连接" in t:
         return "refresh"
     if any(
@@ -829,6 +836,7 @@ class BridgeApp:
         self.boot_done = False
         self.busy_claimed = False
         self.audio_volume_warned = False
+        self.next_app = None
 
     # ---- busy 占用标记 ----
     def claim_busy(self):
@@ -1064,6 +1072,11 @@ class BridgeApp:
             self.start_action("ai_chat", source="voice", text=text, message=ai_message)
             return
         kind = parse_command(text)
+        if kind == "open_pet":
+            self.set_message("正在打开松果灵宠", "释放麦克风与显示资源后切换到松果灵宠。")
+            self.next_app = "pineapet"
+            self.stop = True
+            return
         if kind == "unknown":
             self.set_message("没听懂这条指令", "可以说：测试、拍照、开灯、刷新，或问对端AI：你好。")
             return
@@ -1174,6 +1187,10 @@ class BridgeApp:
 
     # ---- 动作入口 ----
     def start_action(self, kind, source="button", text="", remember=True, message=None):
+        if kind == "open_pet":
+            self.next_app = "pineapet"
+            self.stop = True
+            return
         if self.busy_kind is not None or self.recording:
             return
         if source == "button":
@@ -1293,6 +1310,10 @@ class BridgeApp:
             if _inside(EXIT_RECT, x, y):
                 self.stop = True
                 return
+            if _inside(PET_BTN_RECT, x, y):
+                self.next_app = "pineapet"
+                self.stop = True
+                return
             if _inside(MIC_RECT, x, y):
                 self.start_recording()
                 return
@@ -1321,6 +1342,13 @@ class BridgeApp:
         draw_text(dst, 104, 15, "DeviceBridge", pal["accent"], "db16")
         draw_text(dst, 20, 42, "两块 MaixCAM2 · 自然语言同步互调", pal["muted"], "db12")
         dst.draw_line(16, 66, 624, 66, pal["border"], 1)
+
+        # 松果灵宠入口（顶部空位 x=206~298，不遮挡右侧状态胶囊）
+        px, py, pw, ph = PET_BTN_RECT
+        draw_card(dst, px, py, pw, ph, 15, pal["surface_hi"], pal["amber"], pal)
+        dst.draw_circle(px + 15, py + 16, 6, pal["amber"], -1)
+        dst.draw_line(px + 15, py + 9, px + 15, py + 6, pal["green"], 2)
+        draw_text(dst, px + 27, py + 8, "宠物", pal["amber"], "db14")
 
         def state_color(value):
             if value is True:
@@ -1580,6 +1608,14 @@ class BridgeApp:
                     screen.close()
             self.release_busy()
             print("[app] DeviceBridge app exited")
+
+        # 所有硬件资源释放完成后，再通过启动器切换到松果灵宠
+        if self.next_app:
+            target = self.next_app
+            self.next_app = None
+            with contextlib.suppress(Exception):
+                print(f"[app] switching to app: {target}", flush=True)
+                app.switch_app(str(target))
 
 
 def _sigterm(_signum, _frame):

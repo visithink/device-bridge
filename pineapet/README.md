@@ -1,0 +1,362 @@
+# 松果灵宠（PineaPet，`pineapet`）
+
+住在松果派 PineaCAM（MaixCAM2）里的桌面宠物 Agent：
+
+- **会成长**：等级/经验、4 阶段进化外观、饱食/心情/精力/亲密四维、6 项技能熟练度、松果币、徽章与长期记忆；退出前台界面后后台仍继续陪伴成长。
+- **宠物本身是 Agent**：常驻在板端后台 `dbridge` 里，本机主人在场时拥有 `root` 完整能力（执行 shell、读写文件、管进程、看系统状态、控制 LED/GPIO、摄像头拍照、调云端识图与 VoxCPM2 朗读、查看/操作本机应用、调 `device_bridge` 对端工具），高风险操作必须先经主人在屏幕上点「确认执行」。
+- **跨板宠物互动**：复用 `device_bridge` 的 HMAC 签名 `/call` 与双向直连链路，支持两块板之间**串门、玩耍、送礼、传话、夸夸**，还能让自家宠物**给对端宠物委派任务**（对端默认只放行只读命令）。
+- **与 `device_bridge` 双向跳转、与 O5 Harness 联动**：设备桥应用顶栏有「宠物」按钮、语音说「宠物 / 松果灵宠」可直达；宠物界面有「设备桥」按钮、说「设备桥」可返回；也可让官方 O5 小松助手通过 localhost 工具照顾宠物、代发社交互动（不开放 shell）。
+
+> **当前验证状态（重要）**：本地电脑 **111 个自动化测试全部通过**（`device_bridge` 与联动 52 项 + 宠物后台 34 项 + 前台 UI/素材缓存/安装器 25 项）。**板 A（10.145.25.1）已安装 v1.1.0 美化版并完成远程实屏运行态实测与正常启动器驻留**：
+> - **v1.1 视觉焕新与性能（对齐 `device_bridge` / `picoclaw` 深海军蓝+青绿琥珀体系）**：首页新图标、毛玻璃感圆角投影卡片、彩色圆角图标章 + 纯矢量图标按钮、胶囊进度条、风险分级 HITL 确认弹窗（隐私弹窗嵌真实照片缩略图）；角色改为电脑端 PIL 3 倍超采样预合成的**场景精灵图**（`app/assets/s_<形态>_<表情>_<呼吸帧>.jpg` 共 4 形态 × 9 表情 × 2 呼吸帧 = 72 张 356×204 RGB JPEG，另含 `bg.jpg`、`badge.png`，由 `pineapet/tools/make_assets.py` 一键生成，整个应用目录不到 1MB），板端 `image.load` 后整块平贴避免逐行绘制横纹锯齿；常态帧采用**离屏静态底板缓存**（`_base_signature` 未变时只全屏 blit 底板再叠角色精灵、粒子与气泡，像素与全量直绘一致），真机稳态帧率由约 11 FPS 提升到 **33.0 FPS**（启动期 29.6 FPS、串门等待期 29.7 FPS），可用内存保持约 149MB。
+> - **灵宠前台全链路（16/16 真机实测通过）**：启动连接、语音模型加载与帧率稳定、按住说话真实录音与本地 ASR 回复、抚摸爱心粒子、喂食/玩耍/训练/睡觉叫醒、本地 root 命令执行、HITL 高危 `reboot` 弹窗隔离与取消、审批确认执行（自建测试目录）、本机拍照预览与点 `×` 关闭、离线串门超时友好降级不卡 UI、链路卡片、点「退出」按钮完整释放资源；并在真实 `launcher_daemon` 下拉起常驻（`ppid` 为 `launcher_daemon`、`busy` 归属本进程 PID、SenseVoice 15.7s 就绪、零 Traceback）。
+> - **与 `device_bridge` 双向联动**：灵宠退出后设备桥麦克风无 `Busy` 且语音模型重新就绪；设备桥顶栏「宠物」按钮触发 `switch_app("pineapet")` 并释放资源；真实 `launcher_daemon` 守护体系下从灵宠说/发「打开设备桥」完成跨应用接力并交接 `busy`、设备桥退出自动回首页。
+> - **真机踩坑固化的健壮性设计**：
+>   1. **拍照隔离在独立短生命周期子进程**（带进程组硬超时强杀与非阻塞互斥锁），禁止在常驻 Agent 的 HTTP 线程里直接实例化 `camera.Camera`（异常时会卡死 GIL 拖垮整个后台）；子进程**绝不中途切换 `ai_isp`**（运行中从 `0` 拨到 `1` 会触发 `engine init failed`，保持当前 `0` 在 SenseVoice 常驻时也能正常出图）；针对 457MB 内存板长时间运行后物理页碎片导致 VIN 驱动 `order:4`（64KB 连续内存）分配失败报 `vi init failed` 的内核根因，子进程开摄像头前先执行 `drop_caches` + `compact_memory` 做一次页缓存回收与内存规整（约 0.3s，不减少可用内存），并对瞬态 `vi init failed` 在全新子进程里自动重试一次。
+>   2. **事件流携带 `boot_id` 代际标识**：后台 Agent 重启导致事件序号从 0 重排时，前端自动清空旧去重集合与游标并重拉本代事件，杜绝 `switch_app` / `back_to_home` 事件被跳过；`advance()` 对单条事件做异常隔离。
+>   3. **预览去重与防重开**：同一张照片的 HTTP 返回与 `photo_ready` 事件只展示一次，用户点 `×` 后迟到的重复事件不会再把预览弹回来。
+>   4. **优雅信号退出**：响应 `SIGTERM` / `SIGINT` 走正常主循环退出，保证 `finally` 关闭语音/录音线程、恢复 `ai_isp`、释放 `busy`、关闭屏幕与触摸。
+>   5. **离线语音联动**：本地反射支持「打开设备桥」「回到首页 / 回桌面」以及按应用中文名（`name_zh`）/英文名打开其他应用；拍照时摄像头中途不切换 `ai_isp`。
+>
+> **未联测项说明**：板 B 未部署故双板互访仅验证了离线路径降级（UI 不卡死、11 秒左右友好超时回复）；板 A 未配置 `ai.key` 故未调用云端大模型/识图/TTS 发声（云端上传与语音朗读均需主人主动确认）。
+
+---
+
+
+## 界面预览（板 A 真机实屏与角色设定）
+
+| 4 形态 × 9 表情角色设定 | 主界面（Lv.9 松果精灵） |
+| --- | --- |
+| ![角色设定](../docs/images/pet-sprites.jpg) | ![主界面](../docs/images/pet-main.jpg) |
+
+| 抚摸爱心与说话气泡 | 按住说话（聆听态） |
+| --- | --- |
+| ![抚摸互动](../docs/images/pet-pat.jpg) | ![聆听态](../docs/images/pet-listening.jpg) |
+
+| 睡觉晚安气泡 | 高危操作确认弹窗（HITL） |
+| --- | --- |
+| ![睡觉](../docs/images/pet-sleep.jpg) | ![确认弹窗](../docs/images/pet-modal.jpg) |
+
+## 1. 架构：大脑常驻后台，界面只是“身体”
+
+```
+┌────────────────────────── 板 A（MaixCAM2） ──────────────────────────┐
+│  前台 App：/maixapp/apps/pineapet（退出即销毁，不占内存/摄像头）        │
+│    • 纯 MaixPy 程序绘制角色 + 四阶段进化外观 + 表情/粒子动画            │
+│    • 触摸按钮 / 按住说话（本地 SenseVoice）/ 确认弹窗 / 照片预览        │
+│         │  仅访问 127.0.0.1（loopback，不对外暴露）                    │
+│         ▼  GET /pet/status · GET /pet/events · POST /pet/action       │
+│  后台常驻：dbridge Agent（root，随开机部署脚本启动）                   │
+│    • PetEngine：16 个本机工具 + LLM Function Calling 循环 + 本地兜底   │
+│    • PetState：四维/经验/技能/好友/记忆/幂等表，原子落盘 + fsync        │
+│    • 权限策略：主人 full / 高危屏幕确认 / 远程只读 / 密钥硬脱敏        │
+│         │                              ▲                             │
+│         │ HMAC 签名 /call（pet.*）      │ HMAC 签名 /call（pet.*）    │
+└─────────┼──────────────────────────────┼─────────────────────────────┘
+          │      同一局域网 / 手机热点    │
+          ▼                              ▼
+      板 B 的 dbridge Agent ↔ 板 B 的「松果灵宠」前台
+```
+
+为什么这样拆：
+
+- 关掉宠物界面、跳去设备桥应用或用官方 O5 小松助手时，**宠物不会“死掉”**：经验、四维衰减/恢复、好友消息、后台委派都在常驻 Agent 里继续。
+- 电脑端的本地模拟、`device_bridge` 的 HMAC 鉴权/ACL/调用链追踪、O5 Harness 的 `/harness` 通道全部直接复用，不需要再维护一套网络协议。
+- 前后台解耦便于安全审计：网络侧只能打到签名保护且受 `allowed_callers` 白名单约束的 `/call` 三个 `pet.*` 工具；能调用任意 `board_shell` 的大脑只在 `PetEngine` 内部和 **127.0.0.1 回环接口**上开放。
+
+## 2. 玩法与成长规则
+
+### 2.1 进化阶段与外观（纯程序绘制，不依赖图片素材）
+
+| 阶段 | 达到等级 | 外观变化 |
+| --- | --- | --- |
+| **松果崽** | Lv.1 起 | 奶黄圆脸、大眼睛、头顶两片小嫩芽、呼吸浮动与眨眼 |
+| **松果精灵** | Lv.5 起 | 披紫色小披肩，活泼跳跃 |
+| **松果守护灵** | Lv.10 起 | 长出星芒角与薄荷光环、深青披肩 |
+| **万象松灵** | Lv.20 起 | 戴上金冠、暖红披肩，完全体 |
+
+升级所需经验：`xp_need = 60 + (level - 1) × 30`。升级会解锁对应徽章（`破茧成灵`、`守护觉醒`、`万象加冕` 等，共 10 枚徽章）。
+
+### 2.2 四维、松果币、技能与记忆
+
+- **四维属性**（0–100）：饱食 `satiety`、心情 `mood`、精力 `energy`、亲密 `affection`。
+  - 离线/离开界面最长按 **12 小时**结算一次属性变化；**所有属性最低保底为 8，宠物永远不会饿死或病死**。
+  - 长时间不照顾会饿、心情变低；睡觉（`sleep`）后精力每小时恢复，睡满约 4 小时精力到顶自动醒来并发「睡醒」事件。
+- **照顾动作与经验限幅**：喂食（普通松子/蛋糕加餐）、玩耍、抚摸（直接点宠物身体）、训练、睡觉/叫醒都会涨经验与对应数值；**每小时照顾类经验有上限（约 80 XP 窗口限幅）**，防止无脑连点刷满级。多和它对**话**、让它**干活**、带它**社交**成长更快。
+- **6 项技能熟练度**：`shell`（命令）、`file`（文件）、`vision`（视觉）、`voice`（语音）、`social`（社交）、`gpio`（硬件）。用到哪项本领，哪项熟练度就涨，界面会显示当前最擅长的本领和等级。
+- **松果币**：初始 20 枚，完成任务、照顾和收礼获得；送礼每次可送 **0–30 枚**（需本机有足够的松果币才会从自己的币里扣；收到对端礼物的每日入账上限 **150 枚**，单个对端每分钟社交投递上限 **15 次**防刷）。
+- **好友与收件箱**：认识的朋友自动记入好友表（最多 32 位，按最近互动排序），按好友情谊值累计；收到串门/传话/礼物会有未读角标，点左上角「来信」查看，右上角弹出朋友消息气泡。
+- **长期记忆**：主人在聊天中告诉它的偏好、重要事情会写入 `memory`，下次对话自动拼入系统提示词（上限滚动保留最近若干条），并且**只对主人本人加载**；对端宠物永远读不到主人的私人记忆。
+- **存档位置**：板端 `/root/devicebridge/pet/state_<board_id>.json`（例如板 a 是 `state_a.json`），原子写入；前台高频轮询不会触发闪存写入（后台每 60 秒兜底保存一次，关键互动即时保存）。
+
+### 2.3 界面按钮与语音指令速查
+
+前台为 640×480 横屏：
+
+- **顶栏**：宠物名字、等级、阶段、松果币、链路状态；`[设备桥]` 切回 `device_bridge` 应用；`[退出]` 立即关闭前台回到系统首页（后台宠物继续活着）。
+- **左侧舞台**：`[来信 N 条]` 读好友消息；点宠物身体=抚摸；顶部小标签看当前心情；出现本机照片预览时右上角 `[×]` 关闭预览。
+- **右侧 2×4 按钮**：`喂食`（交替松果/蛋糕）、`玩耍`、`训练`、`睡觉/叫醒`、`拍照`（本地拍并预览，不上传）、`云端识图`（需弹窗确认才上传）、`串门`、`送礼`（送 10 枚）。
+- **右下好友卡**：有多个对端时点击可切换当前社交目标板。
+- **底部对话卡**：显示宠物回复，右侧 `[朗读]` 把刚才那段话用 TTS 念出来。
+- **「按住说话」卡片**：按住开始录音（会自动先停掉正在播放的喇叭声音防回声）、松开识别（本地离线 SenseVoice，最长 15 秒）。未命中固定指令的话直接交给宠物大脑理解并执行工具。
+
+常用自然语言（按住说话识别后自动解析）：
+
+| 说法示例 | 效果 |
+| --- | --- |
+| 「喂食」「喂蛋糕」「摸摸头」「陪我玩」「训练」「睡觉」「起床」 | 对应照顾动作 |
+| 「拍照」「拍张照片」 | 本地拍照并显示预览（**不上传**） |
+| 「云端识图看看桌上有什么」「拍给云端识别」 | 生成隐私确认单，弹窗展示即将上传的照片 |
+| 「去串门」「送 15 枚松果」「给对端传话：你好呀」「夸夸朋友」 | 跨板社交互动 |
+| 「让对端查一下 CPU 温度」「问问对端现在内存剩多少」 | 委派任务给对端宠物执行（对端按远程只读策略执行） |
+| 「执行 ls /root」「看一下内存和温度」「设备桥状态」「闪一下灯」 | 调本机 `board_*` 工具执行并回话 |
+| 「设备桥」「打开设备桥」 | 关闭前台并切换到 `device_bridge` 应用 |
+| 「退出」「退出宠物」（语音需 7 秒内说两次确认） | 回系统首页；点屏幕「退出」按钮立即退出 |
+| 「朗读」「念出来」 | 用 TTS 朗读上一句回复 |
+
+### 2.4 无 Key 也能玩：本地精灵模式
+
+没有配置 AI Key、断网或云端请求失败时，宠物**不会变哑巴或罢工**，会自动走 `_reflex_owner` 本地反射：
+
+- 本机主人说「执行 xxx / 运行 xxx」「查看文件 /xxx」「看进程」「内存/温度/系统状态」「有哪些应用」「闪灯/开灯/关灯」「重启板子」「让对端……」「串门/送礼/传话」等都能理解并调用对应的工具执行（同样受第 3 节 HITL 与策略约束）。
+- 养宠四维、喂食玩耍训练睡觉、拍照预览、跨板串门送礼收礼、记忆保存全部照常可用。
+- 配好个人 Key 后，聊天、开放任务推理、多步工具组合（Function Calling，原生 `tool_calls` 与 `<tool_call>` 文本回退双兼容）、自主委派等完整 Agent 大脑能力自动生效，无需重新部署 Agent。
+
+## 3. 「拥有完全权限」的边界：能做什么、谁能批准
+
+设计原则是：**本机主人（站在屏幕前的人）对宠物拥有完全授权；网络对端和模型自身永远不能越过主人确认、密钥保护和设备解绑红线。**
+
+### 3.1 主人的 16 个本机工具
+
+| 工具名 | 能力 | 默认策略（`permission_mode="full"`, `confirm_destructive=True`） |
+| --- | --- | --- |
+| `board_shell` | 以 `root` 执行任意 shell 命令 | 普通命令直接执行；危险命令先弹屏幕确认 |
+| `board_fs` | `read/write/append/list/mkdir/stat/delete` | 读受密钥脱敏保护；写限单次 ≤64KB；删除非临时路径需屏幕确认 |
+| `board_process` | `list` 进程、`kill` 指定 PID | 查看直接执行；结束进程需屏幕确认（保护 PID 1、自身及 SSH 父进程） |
+| `board_sys` | 内存、CPU、负载、温度、磁盘、uptime | 直接执行 |
+| `board_led` | 板载用户 LED 亮灭/闪烁（模拟模式记录状态） | 直接执行 |
+| `board_gpio` | GPIO 读写、PWM | 普通引脚直接执行；**UART0 保留引脚 A21/A22 需屏幕确认**；未在设备树/引脚许可列表的引脚拒绝 |
+| `board_camera` | 拍照保存到本机 `/root/devicebridge/pet/` 并回传预览 | 直接执行（仅本机保存，不自动上传） |
+| `board_vision` | 调 MAP 视觉模型描述照片 | **强制屏幕确认**，确认弹窗只展示本次绑定的原图 `photo_path` |
+| `board_tts` | VoxCPM2 合成语音并播放 | 仅主人明确要求朗读时调用；日常聊天默认只回文字不自动发声 |
+| `board_apps` | 列出 `/maixapp/apps` 应用、请求切换/回首页 | 切换应用通过事件让前台在 `finally` 释放硬件后执行 |
+| `pet_care` | 宠物自我照顾/状态反馈 | 直接执行 |
+| `pet_memory` | 读写主人的长期记忆 | 仅主人可用（对端禁用且不注入提示词） |
+| `bridge_peers` | 查看 `device_bridge` 在线对端与模式 | 直接执行 |
+| `bridge_call` | 调 `device_bridge` 已有跨板工具（如对端拍照/LED/AI 对话） | 走 HMAC 签名调用与既有超时/深度保护 |
+| `pet_social` | 向指定对端发起 visit/play/gift/message/praise | 走 HMAC 签名 `/call`，扣减自身松果币 |
+| `pet_delegate_peer` | 把自然语言任务委派给对端宠物 | 对端按「远程身份」策略执行，结果回传；并发上限 1，链深度受 `max_depth` 保护 |
+
+**模型永远拿不到 `approve` 工具**：批准/拒绝只能来自屏幕上的两个实体触摸按钮（`POST /pet/action` 的 `approve`/`reject` 且来源 loopback），并绑定唯一的 `confirm_id`（180 秒过期，一次性消费，过期或重复使用均拒绝）。即使模型自己生成「调用 approve」也会被当作未知/不可用工具拒绝。
+
+### 3.2 默认触发屏幕确认（HITL）的高危操作
+
+- `reboot` / `poweroff` / `shutdown` / `halt`（重启或关机）
+- 递归删除系统或关键目录（`/boot`、`/etc`、`/usr`、`/root` 等）、`mkfs` / 块设备直写（`dd of=/dev/mmcblk*`）
+- `apt` / `opkg` 安装卸载升级系统包、`pip install/uninstall` 改环境
+- 停止/禁用系统服务（`systemctl stop/restart/disable sshd` 等）、`killall sshd/init/launcher` 等危险杀进程
+- 重定向或 `tee` 写入 `/boot`、`/etc`、`/maixapp/modelbest` 路径
+- 非 `/tmp`（及非运行时临时目录）下的文件/目录删除；结束非自身保护进程的 `kill`
+- GPIO `A21` / `A22`（与串口/UART 复用冲突引脚）写入或 PWM
+
+**永久硬拒绝（连主人确认按钮也不会提供，只能你自己在电脑终端手动做）**：
+- 固件烧录（`ubiformat`、`nandwrite`、`flashcp`）与删除/擦除设备绑定凭证（`/root/.o5-harness` 下的 credential/key/bind/device 文件）——遵守项目“绝不自动解绑或刷机”铁律。
+
+### 3.3 密钥、凭证与隐私保护
+
+- **不读原文**：扩展名 `.key/.pem/.p12/.pfx`、SSH 私钥、`/etc/shadow`、`o5_config.json`、`.env`、含 `credentials` 的文件读取时直接返回脱敏说明，内容不进模型上下文。
+- **自动遮蔽 token**：读取任何 `agent.json`、`device_bridge*.json`（兼容 Windows `\` 和 Linux `/` 路径）以及 `.o5-harness/*.json` 时自动递归替换 `token/secret/key/password` 字段，并对结果跑密钥正则脱敏（非 JSON 文本也会过正则，防止拼接漏脱敏）。
+- **禁止模型改写密钥**：模型工具不允许通过 `board_fs write/append` 写入 `agent.json` 或密钥类文件；API Key 只能由你用电脑终端 `set-ai-key` 安全输入。
+- **云端识图「所见即所传」**：确认卡片里存了独立的 `photo_path`（没有 120 秒内的新照片时，先在**本机**拍一张用于预览，但此时**绝不联网上传**）。前端弹窗只加载并显示这个 `photo_path` 对应的图，绝不拿上一次的旧预览图冒充；后端 `approve` 也只上传 `internal["photo_path"]` 这一张（若当时还没拍才现场补拍），并同样受密钥脱敏和 loopback 限制。
+- **声音显式化**：除主人明确要求朗读或点击「朗读」按钮外，日常对话只显示文字，不会突然在桌上开口说话。
+
+### 3.4 对端宠物 / 远程委派是什么权限？
+
+对端通过 `pet.delegate` 发来的任务，本机以 `origin="peer:<对端板ID>"` 运行大脑（`origin` 从入口一路透传到工具执行与本地兜底，**绝不借用主人的 `origin="owner"`**）：
+
+- `remote_shell` 默认 `"readonly"`：
+  - 只允许白名单只读命令（`ls/pwd/cat/head/tail/stat/df/free/ps/uptime/uname/hostname/date/whoami/id/ip/echo/grep/wc` 等）；
+  - **禁止一切 shell 元字符**（`; & | < > ` \ *` 换行、`$` 变量与 `$(...)` 命令替换），因此无法拼接写文件、管道提权或路径通配绕过；
+  - 读路径额外检查密钥保护规则，禁读 `/root/.ssh`、`/root/.o5-harness`，禁 `/dev/*` 与 `..` 穿越。
+- 远程调用方**不可用**的工具：`pet_memory`（私人记忆）、`board_vision`（不能上传别人家的照片）、`board_tts`（不能在别人的桌面乱发声）、`pet_delegate_peer`（禁止跨板无限接力委派）。
+- 远程写文件（`board_fs` write/append/mkdir/delete）与 `board_process kill` 一律拒绝；`board_sys`、`board_led`、普通 GPIO 读取、白名单只读 shell 可用。
+- 可在 `agent.json` 的 `pet` 段按自己信任程度调整（改后重跑 `deploy` 生效）：
+  - `remote_shell`: `"readonly"`（默认）/ `"full"`（允许常规 root 命令，但仍拒绝刷机解绑与高危不可逆命令）/ `"deny"`（完全禁止对端远程执行 shell）；
+  - `permission_mode`: `"full"`（默认）/ `"safe"`（本机主人的系统写入、递归删除系统目录、包管理等也直接拒绝）；
+  - `enabled`: 设为 `false` 可整体关闭宠物引擎（`/pet/*` 与 `pet.*` 不再提供）。
+
+### 3.5 跨板社交的防伪与幂等
+
+- 外部只能经 `/call`（HMAC-SHA256 签名 + 时间戳防重放 + `allowed_callers` ACL）调用 `pet.card`、`pet.social`、`pet.delegate`，没有签名直接 `POST /call` 返回 401/403。
+- `pet.social` 只接受鉴权身份 `ctx.caller`（`local`/`hub` 空身份直接 403 拒绝）；`sender_board` 强制取 `ctx.caller`，**请求体里的任何 `from` 等伪造字段都会被 JSON Schema `additionalProperties: false` 拦截**。
+- 每条社交消息带 `event_id`：网络重试或重复投递命中 `seen_events` 幂等表直接返回 `duplicate: true`，**不会重复加松果币或重复刷好感**。
+- `pet.card` 只返回公开名片（昵称、等级、阶段、心情、擅长技能、好友数），**不含 `memory`、聊天历史、`seen_events`、`token` 等任何私人字段**。
+
+## 4. 与 `device_bridge` 应用和 O5 Harness 的联动
+
+### 4.1 与 `device_bridge` 双向跳转
+
+- **设备桥 → 宠物**：
+  - `device_bridge` 首页应用顶栏（标题和状态胶囊之间）新增琥珀色胶囊按钮 **`● 宠物`**；开机刷新中也能点。
+  - 在设备桥里按住说话说「宠物」「打开宠物」「松果灵宠」「灵宠」「找果仔」等短语（`parse_command` 识别为 `open_pet`），会自动停止当前语音/刷新占用，切到 `pineapet`。
+- **宠物 → 设备桥**：点宠物界面右上角 `[设备桥]` 或语音说「设备桥」。
+- **切换安全性**：两边都复用官方 `maix.app.switch_app(app_id)`（本地离线 KB 官方文档资料 ID `0c34aa3b8bba25`：`switch_app` 会设置退出标志并由 launcher 接力启动目标应用，返回 `None`）。调用顺序严格放在主循环 `finally` **之后**：先 `voice.stop()` → 恢复 `ai_isp` 原值 → `recorder.finish()` → `touch.close()` → `screen.close()` → 释放前台占用标记 `/maixapp/modelbest/run/busy` → 再调 `switch_app(...)`，不会抢占硬件或卡在 busy 状态。
+
+### 4.2 网络侧 `pet.*` 工具（供对端 Agent 或电脑 Harness 调用）
+
+部署后每块板的 `dbridge` 自动注册 3 个签名工具：
+
+| 工具 | 参数 | 说明 |
+| --- | --- | --- |
+| `pet.card` | 无 | 返回本机宠物公开名片 |
+| `pet.social` | `kind`（`visit/play/gift/message/praise`，必填）、`text`（≤200 字）、`nuts`（0–30）、`event_id`（≤64 字）、`sender_card{name,level,stage_name}` | 跨板社交投递（真实身份由签名 `caller` 决定） |
+| `pet.delegate` | `task`（1–400 字，必填） | 让对端宠物以自己的 Agent 能力执行一个任务并回传结果（并发 1，远端只读保护） |
+
+它们在 O5 Harness 里自动映射为 `<对端id>_pet_card`、`<对端id>_pet_social`、`<对端id>_pet_delegate`（例如 `b_pet_social`），可用原有 `python -B dbridge/cli.py harness-config --config ... --device a` 查看完整自定义工具列表。
+
+### 4.3 让本机官方 O5 小松助手也能照顾宠物（localhost 安全工具）
+
+执行：
+
+```bash
+python -B dbridge/cli.py pet-harness-config --config .maixpy/device_bridge.direct.json --device a
+```
+
+会打印一段 JSON（`tools.custom.http` 数组），包含三个只走 `http://127.0.0.1:17800/harness/local/...` 的工具：
+
+- `pet_status`：读本机宠物状态与未读好友互动摘要（返回纯文本，方便小松直接念出来）；
+- `pet_care`：`action` ∈ `feed/pat/play/train/sleep/wake`；
+- `pet_social`：向对端发 `visit/play/gift/message/praise`（可选 `peer` 指定目标板）。
+
+把这 3 项合并进板端 `/root/o5_config.json` 的 `tools.custom.http`（先退出正在运行的 O5 Harness，合并后重新打开），官方 O5 小松助手就能在你跟它聊天时说“帮我喂一下果仔”“让果仔去串串门”时直接照顾宠物。**这组 localhost 工具刻意不提供 shell/文件/删除类接口**，官方助手只能做养宠和友好社交。
+
+### 4.4 前台界面自拉起后台与自我保护
+
+- 打开前台 `pineapet` 时如果本机 `127.0.0.1:17800` 的 Agent 没在运行，前台会自动 `nohup` 拉起 `python3 -m dbridge.cli agent --config /root/devicebridge/agent.json` 并最多等待 10 秒 `/health`。
+- 前台只有一个后台动作 worker 同时执行（避免连点导致并发混乱），单个操作超过 62 秒自动解锁界面并提示；拉取状态和事件在独立线程中约每 2 秒轮询一次，不阻塞 30fps 界面。
+- 后端相同 `message_id` 的回复通过 HTTP 返回和事件流重复到达时，前台自动去重只显示一次。
+
+## 5. 部署到开发板（尚未执行，按此步骤操作）
+
+### 5.0 前置检查（真机双板必看）
+
+1. **两块板连到同一个 Wi-Fi / 手机热点**，且互相能 `ping` 通。
+2. 本地仓库当前 `.maixpy/` 下的配置文件情况：
+   - `.maixpy/device_bridge.direct.json`：直连开发配置，`agent_port=17800`，设备 A 地址为 `10.145.25.1`（USB RNDIS 常见地址）。**注意**：该文件里 `devices.b.lan_host` 是 `10.145.25.100`、`devices.b.ssh.host` 是 `127.0.0.1`（之前在本机模拟板 B 时留下的值）。**接真机板 B 之前，必须先把 `devices.b` 的 `ssh.host` 和 `lan_host` 改成板 B 真实的局域网 IP**，并把 `devices.a` 的地址也确认成板 A 真实可达地址（两块板同一网段）。
+   - 或者重新生成一份干净的直连配置（会交互提示 IP 并自动生成新 token）：
+
+     ```bash
+     python -B dbridge/cli.py direct-init --config .maixpy/pet_direct.json
+     ```
+
+     下文统一用 `CFG=.maixpy/device_bridge.direct.json` 举例（PowerShell 用 `$env:CFG=...` 或直接替换路径）；若你新建了 `pet_direct.json` 就换成它。
+3. **先把两块板上的前台应用退回首页**（安装脚本会检查 `/maixapp/modelbest/run/busy`，有前台应用占用时会拒绝安装以保护系统）。
+
+### 5.1 一键步骤（推荐：direct-setup 更新后台和设备桥，再装灵宠）
+
+`deploy` 会把整个 `dbridge` 包（含新增 `pet_*.py`）和按配置生成的 `agent.json` 下发到 `/root/devicebridge/`，重启常驻 Agent 并等待 `/health` 通过。`install-app` 会更新 `device_bridge` 板端应用（带「宠物」按钮），`install_app.py` 负责安装 `pineapet` 应用本身：
+
+```powershell
+# 在本仓库根目录下执行
+# 1) 下发后台 Agent（含宠物大脑）到两块板并重启
+python -B dbridge/cli.py deploy --config .maixpy/device_bridge.direct.json --device all
+
+# 2) 更新 device_bridge 板端应用（加入顶栏「宠物」按钮与语音跳转）
+python -B dbridge/cli.py install-app --config .maixpy/device_bridge.direct.json --device all
+
+# 3) 安装「松果灵宠」应用到首页 /maixapp/apps/pineapet（原子替换、失败自动回滚）
+python -B pineapet/tools/install_app.py --config .maixpy/device_bridge.direct.json --device all
+
+# 4)（可选，想要完整 AI 大脑与云端识图/朗读时）给两块板写入个人 API Key（不回显，权限 0600，无需重新 deploy）
+python -B dbridge/cli.py set-ai-key --config .maixpy/device_bridge.direct.json --device all
+```
+
+只想先装在板 A 单块体验：把上面 `--device all` 换成 `--device a` 即可。注意：只装一块板时，跨板「串门/送礼/委派」会因对端不在线而提示链路离线，其余本地养宠、拍照、shell 工具都能正常使用。
+
+`install_app.py` 的安全保障（已在电脑上用隔离目录+模拟 `gen_app_info.py` 跑过成功、冲突、busy 拒绝、越界目录拒绝、刷新失败自动回滚测试）：
+
+- 先写入 `.pineapet_tmp_<pid>`，逐字节校验与源包一致后原子 `rename`；
+- 旧版本移入 `/root/devicebridge/app-backups/`，卸载也是移动到备份目录而不是 `rm`；
+- 若同名目录不是 `id: pineapet`（首行校验）、是软链接、或含 `.modelbest_shell` 官方保护标记，一律拒绝覆盖；
+- `gen_app_info.py` 刷新首页失败时自动把旧版本放回原位并重新刷新。
+
+常用维护命令：
+
+```bash
+# 查看某板是否已安装及版本头
+python -B pineapet/tools/install_app.py --config .maixpy/device_bridge.direct.json --device a --action status
+
+# 卸载「松果灵宠」（移到备份目录并刷新首页；不影响后台 Agent，除非再执行 stop）
+python -B pineapet/tools/install_app.py --config .maixpy/device_bridge.direct.json --device a --action uninstall
+
+# 本地打包预检（不连接开发板）
+python -B pineapet/tools/install_app.py --device a --dry-run
+
+# 查看板端 Agent 日志
+python -B dbridge/cli.py logs --config .maixpy/device_bridge.direct.json --device a
+```
+
+## 6. 本地测试与预览（电脑端可直接跑，不碰板子）
+
+在仓库根目录执行：
+
+```bash
+# 原有测试回归：设备桥纯逻辑(25) + 直连(8) + 本地链路(13) + AI互通(6)，共 52 项
+python -B test_app_logic.py
+python -B test_direct.py
+python -B test_local.py
+python -B test_ai.py
+
+# 宠物测试：后台内核/权限/HITL/LLM循环/双Agent真实HTTP互调(34) + 前台UI/联动/素材缓存/安装器仿真(25)
+python -B test_pet.py
+python -B pineapet/test_pet_ui.py
+
+# 重新生成角色场景精灵图(72张)、舞台底图 bg.jpg、徽章 badge.png 与新版首页图标 icon.png
+python -B pineapet/tools/make_assets.py
+# 角色总览拼图：pineapet/tools/previews/new_pet_sprites_sheet.jpg
+```
+
+预览产物在 `pineapet/tools/previews/`：
+
+- `pet_ui_contact_sheet.png`：5 种典型状态（日常、进化收礼、命令确认弹窗、云端识图隐私预览、睡觉+本机照片预览）；
+- `evolution_forms.png`：Lv.1 / Lv.5 / Lv.10 / Lv.20 四进化形态并排图。
+
+## 7. 真机验收建议清单（部署后逐项确认）
+
+1. 首页出现「松果灵宠」图标且首行 `app.yaml` id 为 `pineapet`；点图标能进入界面，顶栏显示名字、`Lv.1 松果崽`。
+2. 点「喂食」「玩耍」「摸一摸身体」：四维数值变化、粒子动画、对话卡回复更新，`/root/devicebridge/pet/state_a.json` 同步更新。
+3. 说或发「执行 cat /etc/hostname」（或用本地反射短语）：能返回板子主机名，说明 `root` shell 已通。
+4. 发「重启板子」或「执行 reboot」：**只弹确认窗不直接重启**；点「取消」不执行；再触发一次点「确认执行」观察命令被执行（确认弹窗 180 秒超时自动失效）。
+5. 本地「拍照」：弹出本机预览并显示「未上传」，不发起任何外网请求；「云端识图」：弹窗左侧缩略图与即将上传的那张照片一致，未点确认前不上传。
+6. 点「设备桥」：释放屏幕/触摸/麦克风后跳回 `device_bridge`；在设备桥点顶栏「宠物」或说「宠物」：释放资源后跳回「松果灵宠」，宠物等级和数值保持连续。
+7. 两块板都在线时（顶栏绿灯「链路通」）：A 点「串门」「送礼」→ B 的界面弹出「好友来串门/收到好友礼物」，B 的松果币增加且好友列表出现 A；重复网络重试不重复加币。
+8. A 对宠物说「让对端查一下温度」→ B 返回温度文本；若让 A 委派「让对端执行 touch /tmp/test_pwn」，B 应按只读策略拒绝且 `/tmp/test_pwn` 不存在。
+9. 语音「退出」一次只提示确认，7 秒内第二次说或点屏幕「退出」按钮立即回首页；回首页后看 `/root/devicebridge/pet/state_a.json` 的 `last_ts` 与后台心跳仍在更新。
+
+## 8. 目录结构
+
+```
+（本目录 pineapet/ 位于 device-bridge 仓库根目录下，后台 dbridge 与设备桥 app 在仓库根目录）
+pineapet/
+  README.md               # 本文档
+  app/
+    app.yaml              # id: pineapet, 中文名「松果灵宠」, version 1.1.0
+    icon.png              # 64×64 首页图标
+    assets/               # 72 张预合成角色场景精灵图(356×204 RGB JPEG) + bg.jpg + badge.png
+    main.py               # 前台 MaixPy 应用（顶层仅用标准库，延迟绑定 maix.*；离屏静态底板缓存）
+  tools/
+    make_assets.py        # 生成 4 形态×9 表情×2 呼吸帧角色插画、bg.jpg、badge.png、icon.png
+    preview_mock.py       # PIL 模拟 MaixPy image 模块（用于测试与预览）
+    render_preview.py     # 生成 UI 预览图
+    install_app.py        # 安装/卸载/查询脚本（兼容单仓与开发包布局，支持 assets 原子安装）
+  test_pet_ui.py          # 前台/联动/素材缓存/安装器测试（25 项）
+
+仓库根目录（dbridge 后台与设备桥应用）：
+  dbridge/pet_state.py    # 成长、四维、技能、社交、好友、记忆、幂等持久化
+  dbridge/pet_policy.py   # shell/GPIO/删除/密钥路径判定与脱敏
+  dbridge/pet_board.py    # root 板级执行器（shell/fs/process/sys/led/gpio/camera/vision/tts/apps）
+  dbridge/pet_llm.py      # 16 工具 schema、系统提示词、OpenAI 兼容请求与工具调用解析
+  dbridge/pet_agent.py    # PetEngine（HITL、本地反射、循环与事件流）
+  dbridge/pet_bridge.py   # pet.* 跨板签名工具与 /pet/*、/harness/local/* 接口
+  test_pet.py             # 后台内核/权限/HITL/LLM 循环/双 Agent HTTP 互调测试（34 项）
+```

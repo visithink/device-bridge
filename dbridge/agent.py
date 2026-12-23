@@ -28,6 +28,7 @@ from .common import (
     ok_envelope,
     verify_auth_headers,
 )
+from .pet_bridge import handle_local_harness, handle_pet_action, handle_pet_get, is_loopback_ip
 from .tools import CallContext, ToolSpec, build_tools, context_scope, preload_maix, validate_tool_args
 
 
@@ -48,6 +49,7 @@ class AgentConfig:
     peers: dict[str, str] = field(default_factory=dict)  # direct 模式：peer_id -> http://<lan-ip>:17800
     max_depth: int = DEFAULT_MAX_DEPTH
     ai: dict[str, Any] = field(default_factory=dict)
+    pet: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AgentConfig":
@@ -88,6 +90,11 @@ class AgentConfig:
             raw_ai = {}
         if not isinstance(raw_ai, dict):
             raise BridgeError("config_error", "ai must be an object")
+        raw_pet = data.get("pet")
+        if raw_pet is None:
+            raw_pet = {}
+        if not isinstance(raw_pet, dict):
+            raise BridgeError("config_error", "pet must be an object")
         return cls(
             device_id=device_id,
             token=token,
@@ -104,6 +111,7 @@ class AgentConfig:
             peers=peers,
             max_depth=max_depth,
             ai=dict(raw_ai),
+            pet=dict(raw_pet),
         )
 
 
@@ -114,7 +122,9 @@ class Agent:
             os.environ["DBRIDGE_SIMULATE"] = "1"
         # 必须在主线程完成 MaixPy 模块导入（其内部会注册 signal）。
         preload_maix()
-        self.tools: dict[str, ToolSpec] = build_tools(config.test_tools, ai_config=config.ai)
+        self.tools: dict[str, ToolSpec] = build_tools(config.test_tools, ai_config=config.ai, pet_config=config.pet)
+        self._pet_engine: Any = None
+        self._pet_lock = threading.Lock()
         self.semaphores = {
             name: threading.BoundedSemaphore(max(1, spec.max_concurrency)) for name, spec in self.tools.items()
         }
@@ -142,6 +152,19 @@ class Agent:
             elif code:
                 errors = self.stats["errors"]
                 errors[code] = int(errors.get(code, 0)) + 1
+
+    @property
+    def pet_engine(self) -> Any:
+        """惰性创建常驻宠物引擎（首次访问宠物接口/工具时才启动状态线程与存档）。"""
+        if self.config.pet.get("enabled") is False:
+            return None
+        if self._pet_engine is None:
+            with self._pet_lock:
+                if self._pet_engine is None:
+                    from .pet_agent import PetEngine
+
+                    self._pet_engine = PetEngine(self, self.config.pet, self.config.ai)
+        return self._pet_engine
 
     def health(self) -> dict[str, Any]:
         data = {
@@ -245,6 +268,7 @@ class Agent:
                 hub_url=self.config.hub_url,
                 token=self.config.token,
                 forward=self._nested_direct_call if self.config.mode == "direct" else None,
+                agent=self,
             )
             with context_scope(ctx):
                 result = spec.handler(arguments, ctx)
@@ -338,6 +362,7 @@ class Agent:
                     hub_url=self.config.hub_url,
                     token=self.config.token,
                     forward=self._nested_direct_call if self.config.mode == "direct" else None,
+                    agent=self,
                 )
                 with context_scope(ctx):
                     result = spec.handler(arguments, ctx)
@@ -510,21 +535,41 @@ class Agent:
         """供 relay 等测试工具在直连模式下继续向对端发起嵌套调用。"""
         return self._call_peer_direct(target, tool, arguments, timeout_ms, chain=chain, trace_id=trace_id)
 
-    def call_peer(self, target: str, tool: str, arguments: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
+    def call_peer(
+        self,
+        target: str,
+        tool: str,
+        arguments: dict[str, Any],
+        timeout_ms: int,
+        *,
+        chain: list[str] | None = None,
+        trace_id: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
         if self.config.mode == "direct":
-            return self._call_peer_direct(target, tool, arguments, timeout_ms)
-        return self.call_peer_via_hub(target, tool, arguments, timeout_ms)
+            return self._call_peer_direct(target, tool, arguments, timeout_ms, chain=chain, trace_id=trace_id, request_id=request_id)
+        return self.call_peer_via_hub(target, tool, arguments, timeout_ms, chain=chain, trace_id=trace_id, request_id=request_id)
 
-    def call_peer_via_hub(self, target: str, tool: str, arguments: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
-        trace_id = uuid.uuid4().hex
+    def call_peer_via_hub(
+        self,
+        target: str,
+        tool: str,
+        arguments: dict[str, Any],
+        timeout_ms: int,
+        *,
+        chain: list[str] | None = None,
+        trace_id: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        trace_id = str(trace_id or uuid.uuid4().hex)
         payload = {
             "target": target,
             "tool": tool,
             "arguments": arguments,
             "timeout_ms": timeout_ms,
-            "request_id": uuid.uuid4().hex,
+            "request_id": str(request_id or uuid.uuid4().hex),
             "trace_id": trace_id,
-            "chain": [],
+            "chain": list(chain or []),
             "caller_device": self.config.device_id,
         }
         status, data = http_request(
@@ -574,6 +619,13 @@ class Agent:
         if self._thread is not None:
             self._thread.join(timeout=3)
             self._thread = None
+        with self._pet_lock:
+            eng, self._pet_engine = self._pet_engine, None
+        if eng is not None:
+            try:
+                eng.close()
+            except Exception:
+                pass
 
 
 def _make_handler(agent: Agent) -> type[BaseHTTPRequestHandler]:
@@ -640,6 +692,14 @@ def _make_handler(agent: Agent) -> type[BaseHTTPRequestHandler]:
                     return
                 self._send_json(200, agent.ui_status())
                 return
+            if path in ("/pet/status", "/pet/events"):
+                remote = self.client_address[0] if self.client_address else ""
+                if not is_loopback_ip(remote):
+                    self._send_error("forbidden", "pet endpoints are localhost only", status=403)
+                    return
+                status, payload = handle_pet_get(agent, path, urlsplit(self.path).query)
+                self._send_json(status, payload)
+                return
             device = self._authenticate("GET", self.path, b"")
             if device is None:
                 return
@@ -658,6 +718,9 @@ def _make_handler(agent: Agent) -> type[BaseHTTPRequestHandler]:
                 body = self._read_body()
             except BridgeError as exc:
                 self._send_error(exc.code, exc.message, status=exc.http_status)
+                return
+            if path == "/pet/action" or path.startswith("/harness/local/"):
+                self._handle_pet_local(path, body)
                 return
             if path.startswith("/harness/"):
                 self._handle_harness(path, body)
@@ -702,6 +765,27 @@ def _make_handler(agent: Agent) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, error_envelope(exc.code, exc.message, details=exc.details))
                 return
             self._send_json(200, ok_envelope(result))
+
+        def _handle_pet_local(self, path: str, body: bytes) -> None:
+            remote = self.client_address[0] if self.client_address else ""
+            if not is_loopback_ip(remote):
+                self._send_error("forbidden", "pet endpoints are localhost only", status=403)
+                return
+            try:
+                data = self._parse_json(body)
+            except BridgeError as exc:
+                if path.startswith("/harness/local/"):
+                    self._send_text(200, f"ERROR[{exc.code}]: {exc.message}")
+                else:
+                    self._send_json(200, {"ok": False, "code": exc.code, "error": exc.message, "reply": exc.message})
+                return
+            if data is None:
+                data = {}
+            if path == "/pet/action":
+                status, payload = handle_pet_action(agent, data)
+                self._send_json(status, payload)
+                return
+            self._send_text(200, handle_local_harness(agent, path, data))
 
         def _handle_harness(self, path: str, body: bytes) -> None:
             remote = self.client_address[0] if self.client_address else ""

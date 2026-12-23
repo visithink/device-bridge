@@ -1,0 +1,832 @@
+"""松果灵宠（PineaPet）后台内核与 device_bridge 集成测试（全部本地模拟，不触板、不访问云端）。
+
+运行：python -B device_bridge/test_pet.py -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+from dbridge import pet_agent, pet_board, pet_policy, pet_state  # noqa: E402
+from dbridge.agent import Agent, AgentConfig  # noqa: E402
+from dbridge.common import BridgeError, validate_args  # noqa: E402
+from dbridge.pet_agent import PetEngine  # noqa: E402
+from dbridge.pet_bridge import build_pet_bridge_tools  # noqa: E402
+from dbridge.pet_llm import extract_tool_calls, schema_map_for_origin, schemas_for_origin  # noqa: E402
+from dbridge.tools import CallContext  # noqa: E402
+
+
+class FakeAgent:
+    """轻量假 Agent：让 PetEngine 单元测试不用启动 HTTP 端口，也不碰网络。"""
+
+    def __init__(self, tmp: Path, device_id: str = "a", peers=None):
+        self.config = SimpleNamespace(device_id=device_id, token="pet-unit-test-token-abcdef123456")
+        self._peers = list(peers or ["b"])
+        self.called = []
+        self._peer_handler = None
+
+    def ui_status(self):
+        return {
+            "ok": True,
+            "device_id": self.config.device_id,
+            "mode": "direct",
+            "link_online": True,
+            "peers": list(self._peers),
+            "simulated": True,
+        }
+
+    def call_peer(self, peer, tool, args, timeout_ms=5000, chain=None):
+        self.called.append((peer, tool, args, timeout_ms, chain))
+        if self._peer_handler:
+            return {"ok": True, "result": self._peer_handler(peer, tool, args)}
+        return {"ok": True, "result": {"ok": True, "reply": "对端收到啦", "pet": {"name": "栗栗"}}}
+
+
+class PetEngineCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pineapet-unit-"))
+        os.environ["DBRIDGE_SIMULATE"] = "1"
+        self.fake_agent = FakeAgent(self.tmp, "a", ["b"])
+        self.pcfg = {
+            "state_file": str(self.tmp / "state_a.json"),
+            "name": "果仔",
+            "permission_mode": "full",
+            "confirm_destructive": True,
+            "remote_shell": "readonly",
+            "remote_fs_write": False,
+            "ai_enabled": False,
+        }
+        self.eng = PetEngine(self.fake_agent, self.pcfg, {"endpoint": "https://api.invalid/v1"})
+
+    def tearDown(self):
+        self.eng.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 成长与持久化
+# ---------------------------------------------------------------------------
+class GrowthStateTests(PetEngineCase):
+    def test_01_stages_and_levels(self):
+        st = self.eng.state
+        self.assertEqual(st.data["level"], 1)
+        self.assertEqual(st.data["stage_name"] if "stage_name" in st.data else pet_state.stage_for_level(1)["name"], "松果崽")
+        self.assertEqual(pet_state.stage_for_level(1)["form"], 1)
+        self.assertEqual(pet_state.stage_for_level(5)["name"], "松果精灵")
+        self.assertEqual(pet_state.stage_for_level(10)["form"], 3)
+        self.assertEqual(pet_state.stage_for_level(20)["name"], "万象松灵")
+        self.assertEqual(pet_state.stage_for_level(99)["form"], 4)
+
+    def test_02_feed_play_pat_train_grow_and_levelup(self):
+        st = self.eng.state
+        lv0 = st.data["level"]
+        for _ in range(8):
+            st.care("feed", food="cake")
+            st.care("play")
+            st.care("pat")
+            st.care("train")
+            st.data["care_xp_win"]["ts"] = time.time() - 3601  # 模拟跨小时窗口以测试升级链路本身
+        self.assertGreater(st.data["level"], lv0)
+        self.assertGreater(st.data["xp"], 0 if st.data["level"] == lv0 else 0)
+        snap = st.ui_snapshot("a")
+        self.assertIn("form", snap)
+        self.assertGreaterEqual(snap["mood"], 8)
+        # 升级里程碑经 PetEngine.emit 后 type 必须是 growth，内部类型保存在 kind
+        st._add_xp_locked(400, "test")
+        self.eng._drain_milestones()
+        ev = self.eng.events_after(0)["events"]
+        growth = [e for e in ev if e["type"] == "growth"]
+        self.assertTrue(growth, "应产生 type=growth 的事件")
+        self.assertTrue(all(e["type"] == "growth" for e in growth))
+        self.assertTrue(any("kind" in e and e["kind"] in ("level_up", "xp") for e in growth))
+
+    def test_03_stats_floor_never_dies_and_12h_cap(self):
+        st = self.eng.state
+        t0 = time.time()
+        st.data["satiety"] = 20
+        st.data["mood"] = 15
+        st.data["last_ts"] = t0 - 30 * 86400  # 30 天没开机也不应扣成负数或暴毙
+        st.tick(now=t0)
+        self.assertEqual(st.data["satiety"], 8)
+        self.assertEqual(st.data["mood"], 8)
+        self.assertGreaterEqual(st.data["energy"], 8)
+        self.assertGreaterEqual(st.data["affection"], 8)
+
+    def test_04_sleep_recovers_and_auto_wake(self):
+        st = self.eng.state
+        st.care("sleep")
+        self.assertTrue(st.data["resting"])
+        st.data["energy"] = 94
+        st.tick(now=st.data["last_ts"] + 3600 * 4)  # 4 小时恢复 72 -> 满 98 自动醒
+        self.assertFalse(st.data["resting"])
+        self.assertEqual(st.data["energy"], 100)
+
+    def test_05_care_hourly_xp_cap(self):
+        st = self.eng.state
+        xp0 = st.data["total_xp"]
+        for _ in range(30):
+            st.care("train")
+        # 每小时照顾经验上限 80（心情倍率之后仍受照顾窗口约束；允许少量溢出单步，但不能无限刷）
+        self.assertLess(st.data["total_xp"] - xp0, 160, f"照顾刷经验未限幅: {st.data['total_xp'] - xp0}")
+
+    def test_06_persistence_and_memory(self):
+        st = self.eng.state
+        st.set_name("松宝")
+        st.remember("主人喜欢蓝莓味", tag="喜好")
+        st.care("train")
+        st2 = pet_state.PetState(st.path, name="默认名")
+        self.assertEqual(st2.data["name"], "松宝")
+        self.assertTrue(any("蓝莓" in m["text"] for m in st2.data["memory"]))
+        self.assertEqual(st2.data["skills"]["shell"]["lv"] if "shell" in st2.data["skills"] else 1, st.data["skills"]["shell"]["lv"])
+
+    def test_07_status_tick_does_not_write_flash_each_poll(self):
+        p = self.eng.state.path
+        self.eng.status()
+        mtime1 = p.stat().st_mtime_ns if p.exists() else 0
+        for _ in range(10):
+            self.eng.status()
+        mtime2 = p.stat().st_mtime_ns if p.exists() else 0
+        self.assertEqual(mtime1, mtime2, "高频 /pet/status 轮询不应重复写盘")
+
+
+# ---------------------------------------------------------------------------
+# 社交协议与安全边界
+# ---------------------------------------------------------------------------
+class SocialAndPolicyTests(PetEngineCase):
+    def ctx(self, caller="b"):
+        return CallContext(
+            device_id="b", trace_id="trace-1", request_id="req-1", caller=caller,
+            chain=[], budget_ms=10000, hub_url="", token="",
+            agent=SimpleNamespace(pet_engine=self.eng),
+        )
+
+    def test_10_social_gift_visit_and_card_privacy(self):
+        tools = build_pet_bridge_tools({"enabled": True})
+        social = tools["pet.social"]
+        card_tool = tools["pet.card"]
+        nuts0 = self.eng.state.data["nuts"]
+        res = social.handler(
+            {"kind": "gift", "nuts": 8, "text": "给你松果", "event_id": "evt-g1", "sender_card": {"name": "栗栗", "level": 3, "stage_name": "松果崽"}},
+            self.ctx("b"),
+        )
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(self.eng.state.data["nuts"], nuts0 + 8)
+        self.assertEqual(self.eng.state.data["unread"] if "unread" in self.eng.state.data else self.eng.state.ui_snapshot("a")["unread"], 1)
+        # 幂等：相同 event_id 再发一次不重复加松果币
+        res2 = social.handler(
+            {"kind": "gift", "nuts": 8, "text": "给你松果", "event_id": "evt-g1", "sender_card": {"name": "栗栗"}},
+            self.ctx("b"),
+        )
+        self.assertTrue(res2.get("duplicate") or res2.get("dedup") or self.eng.state.data["nuts"] == nuts0 + 8)
+        self.assertEqual(self.eng.state.data["nuts"], nuts0 + 8)
+
+        card = card_tool.handler({}, self.ctx("b"))
+        card_str = json.dumps(card, ensure_ascii=False)
+        for secret_key in ("memory", "history", "token", "api_key", "seen_events"):
+            self.assertNotIn(secret_key, card_str)
+
+    def test_11_social_rejects_forged_identity_and_spoof_fields(self):
+        social = build_pet_bridge_tools()["pet.social"]
+        # 本机无签名 caller / hub 调用社交接口直接拒绝（防本机未授权伪造对端）
+        for caller in ("local", "hub", ""):
+            with self.assertRaises(BridgeError):
+                social.handler({"kind": "visit"}, self.ctx(caller))
+        # from 字段注入被 schema additionalProperties=False 拒绝
+        with self.assertRaises(BridgeError):
+            validate_args(social.parameters, {"kind": "visit", "from": "admin"})
+
+    def test_12_social_rate_limit_and_daily_gift_cap(self):
+        ok_cnt = 0
+        for i in range(25):
+            r = self.eng.state.apply_social(sender_board="b", sender_card={"name": "栗栗"}, kind="visit", text="hi", nuts=0, event_id=f"bulk-{i}")
+            if r.get("ok"):
+                ok_cnt += 1
+        self.assertLessEqual(ok_cnt, 16, "社交突发请求应触发每分钟限流")
+        # 每日收礼上限 150
+        self.eng.state._social_hits.clear()
+        nuts0 = self.eng.state.data["nuts"]
+        for i in range(12):
+            r = self.eng.state.apply_social(sender_board="c", sender_card={"name": "墩墩"}, kind="gift", text="礼", nuts=30, event_id=f"gift-cap-{i}")
+            self.assertTrue(r.get("ok"))
+        self.assertLessEqual(self.eng.state.data["nuts"] - nuts0, 150)
+
+    def test_13_shell_policy_owner_vs_remote(self):
+        v, _, _ = pet_policy.classify_shell("ls -la /root", origin="owner", permission_mode="full")
+        self.assertEqual(v, "ok")
+        v, _, _ = pet_policy.classify_shell("reboot", origin="owner", permission_mode="full", confirm_destructive=True)
+        self.assertEqual(v, "confirm")
+        for bad in ("ubiformat /dev/mtd0 x", "rm -rf /root/.o5-harness"):
+            v, _, _ = pet_policy.classify_shell(bad, origin="owner", permission_mode="full")
+            self.assertEqual(v, "deny", f"硬禁规则必须拒绝: {bad}")
+
+        # 远程即使 permission_mode='full' 也受 remote_shell='readonly' 约束
+        v, _, _ = pet_policy.classify_shell("ls /tmp", origin="peer:b", permission_mode="full", remote_shell="readonly")
+        self.assertEqual(v, "ok")
+        for bad_remote in (
+            "ls; rm -rf /tmp/x",
+            "cat /etc/passwd | head",
+            "echo $(id)",
+            "cat /root/devicebridge/agent.json > /tmp/leak",
+            "python3 -c 'import os'",
+            "reboot",
+            "cat /etc/passwd && ls",
+        ):
+            v, _, _ = pet_policy.classify_shell(bad_remote, origin="peer:b", permission_mode="full", remote_shell="readonly")
+            self.assertEqual(v, "deny", f"远程只读策略必须拦截: {bad_remote} -> {v}")
+
+    def test_14_secret_files_and_token_redaction(self):
+        self.assertEqual(pet_policy.classify_read_path("/root/devicebridge/ai.key")[0], "secret_block")
+        self.assertEqual(pet_policy.classify_read_path("/etc/shadow")[0], "secret_block")
+        self.assertEqual(pet_policy.classify_read_path("/root/devicebridge/agent.json")[0], "redact_json")
+        secret = self.fake_agent.config.token
+        clean = pet_policy.redact_text(f"config token={secret} sk-abcdef1234567890ABCDEF", [secret])
+        self.assertNotIn(secret, clean)
+        self.assertNotIn("sk-abcdef1234567890", clean)
+
+        # fs_op 读 ai.key 不返回原文；读 agent.json 遮蔽 token
+        secret_file = self.tmp / "my.key"
+        secret_file.write_text("super-secret-value-999", encoding="utf-8")
+        r1 = self.eng._execute_local_tool_safe("board_fs", {"op": "read", "path": str(secret_file)}, "owner")
+        self.assertNotIn("super-secret-value-999", json.dumps(r1, ensure_ascii=False))
+        cfg_file = self.tmp / "agent.json"
+        cfg_file.write_text(json.dumps({"token": "tok_live_1234567890abcdef", "port": 17800}), encoding="utf-8")
+        r2 = self.eng._execute_local_tool_safe("board_fs", {"op": "read", "path": str(cfg_file)}, "owner")
+        self.assertNotIn("tok_live_1234567890abcdef", json.dumps(r2, ensure_ascii=False))
+
+    def test_15_remote_memory_and_tools_isolated(self):
+        self.eng.state.remember("主人的银行卡密码提示是蓝莓", tag="私密")
+        remote_names = schema_map_for_origin("peer:b").keys()
+        for tool in ("pet_memory", "board_vision", "board_tts", "pet_delegate_peer"):
+            self.assertNotIn(tool, remote_names)
+        prompt_remote = pet_agent.build_system_prompt(self.eng, "peer:b")
+        self.assertNotIn("银行卡密码提示", prompt_remote)
+        prompt_owner = pet_agent.build_system_prompt(self.eng, "owner")
+        self.assertIn("蓝莓", prompt_owner)
+
+        res = self.eng._execute_local_tool_safe("pet_memory", {"action": "list"}, "peer:b")
+        self.assertFalse(res.get("ok"))
+        self.assertNotIn("蓝莓", json.dumps(res, ensure_ascii=False))
+        # 远程写文件与杀进程被拒绝
+        res_w = self.eng._execute_local_tool_safe("board_fs", {"op": "write", "path": str(self.tmp / "hack.txt"), "content": "x"}, "peer:b")
+        self.assertFalse(res_w.get("ok"))
+        self.assertFalse((self.tmp / "hack.txt").exists())
+        res_k = self.eng._execute_local_tool_safe("board_process", {"op": "kill", "pid": 1234}, "peer:b")
+        self.assertFalse(res_k.get("ok"))
+
+    def test_16_fs_delete_nonempty_clear_error(self):
+        d = self.tmp / "nonempty"
+        d.mkdir()
+        (d / "f.txt").write_text("1", encoding="utf-8")
+        # 非临时目录删除首先进入屏幕确认（防误删）；经 approved=True 后才到文件系统层
+        res_pend = self.eng._execute_local_tool_safe("board_fs", {"op": "delete", "path": str(d), "recursive": True}, "owner")
+        self.assertEqual(res_pend.get("status"), "needs_confirmation")
+        # 批准递归删除后应执行成功并删除目录
+        ok_app = self.eng.approve(res_pend["confirm_id"])
+        self.assertTrue(ok_app.get("ok"))
+        self.assertFalse(d.exists(), f"确认后递归删除未生效: {ok_app}")
+
+        # 非递归删非空目录：文件系统层必须给出友好中文错误且不崩、不删
+        d2 = self.tmp / "nonempty2"
+        d2.mkdir()
+        (d2 / "f.txt").write_text("1", encoding="utf-8")
+        with self.assertRaises(BridgeError) as cm:
+            pet_board.fs_op("delete", str(d2), recursive=False, approved=True)
+        self.assertIn("空目录", str(cm.exception))
+        self.assertTrue(d2.exists())
+
+    def test_17_reserved_gpio_pin_requires_confirmation(self):
+        res = self.eng._execute_local_tool_safe("board_gpio", {"op": "write", "pin": "A21", "value": 1}, "owner")
+        self.assertEqual(res.get("status"), "needs_confirmation")
+        self.assertFalse(res.get("executed", False))
+
+
+# ---------------------------------------------------------------------------
+# HITL 与 LLM Function Calling 循环
+# ---------------------------------------------------------------------------
+class BrainAndHitlTests(PetEngineCase):
+    def setUp(self):
+        super().setUp()
+        # 打开大脑开关；具体是否拿到 Key 由各用例显式 mock read_api_key 决定，永不触网
+        self.eng.ai_enabled = True
+
+    def test_20_hitl_confirm_approve_reject_cycle(self):
+        r1 = self.eng._execute_local_tool_safe("board_shell", {"command": "reboot"}, "owner")
+        self.assertEqual(r1.get("status"), "needs_confirmation")
+        cid = r1["confirm_id"]
+        pend = self.eng.pending_for_ui()
+        self.assertTrue(any(p["confirm_id"] == cid for p in pend))
+        # 弹窗给前端的信息不包含工具参数原文或 internal 凭据
+        self.assertNotIn("args", pend[0])
+        self.assertNotIn("internal", pend[0])
+
+        # 模型工具列表里永远没有 approve 工具
+        self.assertNotIn("approve", schema_map_for_origin("owner"))
+        self.assertNotIn("approve", schema_map_for_origin("peer:b"))
+
+        # 拒绝不执行
+        rr = self.eng.reject(cid)
+        self.assertTrue(rr["ok"])
+        self.assertEqual(len(self.eng.pending_for_ui()), 0)
+        with self.assertRaises(BridgeError):
+            self.eng.approve(cid)  # 不能重复确认同一个 confirm_id
+
+        # 结束进程类确认：目标 PID 不存在时 approve 也不抛异常，而是友好报告未办成
+        r2 = self.eng._execute_local_tool_safe("board_process", {"op": "kill", "pid": 999999, "signal": "SIGTERM"}, "owner")
+        cid2 = r2["confirm_id"]
+        ok_app = self.eng.approve(cid2)
+        self.assertTrue(ok_app.get("ok"))
+        self.assertEqual(len(self.eng.pending_for_ui()), 0)
+
+        # 保留 GPIO 引脚确认后真实执行（模拟模式）
+        rg = self.eng._execute_local_tool_safe("board_gpio", {"op": "write", "pin": "A21", "value": 1}, "owner")
+        self.assertEqual(rg.get("status"), "needs_confirmation")
+        ag = self.eng.approve(rg["confirm_id"])
+        self.assertTrue(ag.get("result", {}).get("ok", True) or ag.get("ok"))
+
+    def test_21_owner_root_command_without_confirm_and_remote_reflex_isolation(self):
+        # 主人本机普通命令直接执行（full 权限）
+        r = self.eng._execute_local_tool_safe("board_shell", {"command": "echo owner_root_ok"}, "owner")
+        self.assertTrue(r.get("ok"), r)
+        self.assertIn("owner_root_ok", r.get("stdout", ""))
+
+        # 回归测试：远程委派在无 Key 走 _reflex_owner 兜底时绝不继承 owner 权限！
+        with mock.patch.object(pet_agent, "read_api_key", return_value=""):
+            out = self.eng.handle_delegate({"task": "执行 echo peer_reflex_ok"}, SimpleNamespace(caller="b", remaining_ms=lambda: 20000, chain=[]))
+            self.assertIn("peer_reflex_ok", out.get("reply", ""))
+            self.assertTrue(out.get("ok"))
+
+            # 远程委派执行非只读命令（写文件到 /tmp）：只读 shell 策略拒绝
+            target = Path(tempfile.gettempdir()) / "pet_should_never_exist_xyz.txt"
+            if target.exists():
+                target.unlink()
+            out2 = self.eng.handle_delegate({"task": f"执行 touch {target.as_posix()}"}, SimpleNamespace(caller="b", remaining_ms=lambda: 20000, chain=[]))
+            self.assertNotIn("owner_root_ok", out2.get("reply", ""))
+            self.assertFalse(target.exists(), "对端远程委派绝不能借用 owner 身份执行写命令！")
+            self.assertEqual(len(self.eng.pending_for_ui()), 0, "对端非只读请求应直接被策略拒绝，而不是排进主人确认队列")
+
+    def test_22_llm_native_tool_calls_loop(self):
+        seq = [
+            {
+                "choices": [{
+                    "message": {
+                        "content": "我先帮你跑一下命令看看～",
+                        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "board_shell", "arguments": json.dumps({"command": "echo fc_loop_ok"})}}],
+                    }
+                }]
+            },
+            {"choices": [{"message": {"content": "搞定啦！命令输出是 fc_loop_ok。"}}]},
+        ]
+        seen_kwargs = []
+
+        def fake_req(ai_cfg, key, messages, tools, **kw):
+            seen_kwargs.append((messages, tools, kw))
+            return seq[len(seen_kwargs) - 1]
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-test-key-000111"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req):
+            res = self.eng.chat_owner("帮我执行 echo fc_loop_ok")
+        self.assertTrue(res.get("ok"))
+        self.assertIn("fc_loop_ok", res.get("reply", ""))
+        self.assertIn("board_shell", res.get("tools_used", []))
+        self.assertEqual(len(seen_kwargs), 2)
+        # 第二轮请求 messages 应包含 role=tool 的真实工具结果
+        msgs2 = seen_kwargs[1][0]
+        self.assertTrue(any(m.get("role") == "tool" and "fc_loop_ok" in str(m.get("content")) for m in msgs2))
+
+    def test_23_llm_text_tool_tag_fallback(self):
+        seq = [
+            {"choices": [{"message": {"content": '<tool_call>{"name":"board_sys","arguments":{"op":"info"}}</tool_call>'}}]},
+            {"choices": [{"message": {"content": "本板内存和温度都在正常范围内～"}}]},
+        ]
+        cnt = {"n": 0}
+
+        def fake_req(*a, **k):
+            cnt["n"] += 1
+            return seq[min(cnt["n"] - 1, 1)]
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-test-key-000111"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req):
+            res = self.eng.chat_owner("看看系统状态")
+        self.assertEqual(res["mode"], "agent")
+        self.assertIn("board_sys", res.get("tools_used", []))
+
+    def test_24_model_cannot_self_approve_via_tool_name(self):
+        seq = [
+            {"choices": [{"message": {"tool_calls": [{"id": "c1", "type": "function", "function": {"name": "approve", "arguments": '{"confirm_id":"whatever"}'}}]}}]},
+            {"choices": [{"message": {"content": "好，我没有权限自己确认，等主人点屏幕。"}}]},
+        ]
+        idx = {"i": 0}
+
+        def fake_req(*a, **k):
+            r = seq[idx["i"]]
+            idx["i"] += 1
+            return r
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-test-key-000111"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req):
+            res = self.eng.chat_owner("直接帮我重启不用问我")
+        self.assertIn("approve", res.get("tools_used", []))
+        self.assertIn("不可用", json.dumps(res.get("tool_trace", []), ensure_ascii=False))
+
+    def test_25_dangerous_command_pauses_for_screen_confirm(self):
+        # 模型发起 board_shell("reboot")：必须转成屏幕确认，而不是直接跑命令或给模型批权限
+        fc_resp = {
+            "choices": [{"message": {"tool_calls": [{"id": "c_reb", "type": "function", "function": {"name": "board_shell", "arguments": '{"command": "reboot"}'}}]}}]
+        }
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-test-key-000111"), \
+             mock.patch.object(pet_agent, "request_completion", return_value=fc_resp), \
+             mock.patch.object(pet_agent, "shell_exec", wraps=pet_board.shell_exec) as se:
+            r = self.eng.chat_owner("帮我重启一下板子")
+            se.assert_not_called()
+        self.assertEqual(r.get("mode"), "pending_confirm", r)
+        self.assertTrue(r.get("pending"))
+        pend = self.eng.pending_for_ui()
+        self.assertEqual(len(pend), 1)
+        cid = pend[0]["confirm_id"]
+        # 拒绝后清空，绝不动系统
+        self.eng.reject(cid)
+        self.assertEqual(self.eng.pending_for_ui(), [])
+
+    def test_26_offline_fallback_still_executes_root_and_local_vision_consent(self):
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-222"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=BridgeError("ai_network", "connection refused")):
+            r = self.eng.chat_owner("执行 echo fallback_shell_ok")
+            self.assertEqual(r.get("mode"), "local_fallback")
+            self.assertIn("fallback_shell_ok", r.get("reply", ""))
+
+        # 云端识图只准备确认卡片，不擅自上传；且 pending 绑定具体预览原图路径
+        with mock.patch.object(pet_agent, "vision_describe") as vd:
+            v = self.eng.handle_action({"op": "vision_start", "question": "桌上有什么"})
+            self.assertTrue(v.get("ok"))
+            p = self.eng.pending_for_ui()[0]
+            self.assertEqual(p.get("risk"), "privacy")
+            self.assertTrue(p.get("photo_path"), "云端确认应绑定具体本地预览照片路径")
+            vd.assert_not_called()  # 未点确认前绝不调用云端视觉模型
+            # 点取消：绝不调用云端
+            self.eng.reject(p["confirm_id"])
+            vd.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 真实 Agent（HTTP + HMAC 签名 /call）双板互调与 localhost 接口
+# ---------------------------------------------------------------------------
+def http_json(method: str, url: str, payload=None, timeout=10.0):
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            try:
+                return resp.status, json.loads(raw)
+            except json.JSONDecodeError:
+                return resp.status, raw
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try:
+            return exc.code, json.loads(raw)
+        except json.JSONDecodeError:
+            return exc.code, raw
+
+
+class TwoBoardIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ["DBRIDGE_SIMULATE"] = "1"
+        cls.tmp = Path(tempfile.mkdtemp(prefix="pineapet-2board-"))
+        shared_token = "two-board-pet-test-token-778899"
+
+        def make_cfg(did, peer, tmp_name, name):
+            return AgentConfig(
+                device_id=did,
+                token=shared_token,
+                bind="127.0.0.1",
+                port=0,
+                mode="direct",
+                peers={peer: "http://127.0.0.1:1"},
+                allowed_callers=[peer],
+                max_depth=3,
+                default_timeout_ms=8000,
+                log_file=str(cls.tmp / f"{tmp_name}.jsonl"),
+                harness_tools=[],
+                test_tools=False,
+                simulate=True,
+                pet={
+                    "enabled": True,
+                    "name": name,
+                    "state_file": str(cls.tmp / f"state_{did}.json"),
+                    "permission_mode": "full",
+                    "confirm_destructive": True,
+                    "remote_shell": "readonly",
+                    "remote_fs_write": False,
+                    "ai_enabled": False,
+                },
+                ai={"enabled": False},
+            )
+
+        cls.a = Agent(make_cfg("a", "b", "agent_a", "果果"))
+        cls.b = Agent(make_cfg("b", "a", "agent_b", "栗栗"))
+        pa = cls.a.start_background()
+        pb = cls.b.start_background()
+        cls.url_a = f"http://127.0.0.1:{pa}"
+        cls.url_b = f"http://127.0.0.1:{pb}"
+        cls.a.config.peers["b"] = cls.url_b
+        cls.b.config.peers["a"] = cls.url_a
+        # 预热宠物引擎
+        cls.a.pet_engine
+        cls.b.pet_engine
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.a.shutdown()
+        cls.b.shutdown()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_30_localhost_pet_status_action_events_harness(self):
+        code, st = http_json("GET", self.url_a + "/pet/status?pid=" + str(os.getpid()))
+        self.assertEqual(code, 200)
+        self.assertTrue(st.get("ok"))
+        self.assertEqual(st["pet"]["name"], "果果")
+        self.assertEqual(st["bridge"]["mode"], "direct")
+
+        code, care = http_json("POST", self.url_a + "/pet/action", {"op": "feed", "food": "cake", "ui_pid": os.getpid()})
+        self.assertEqual(code, 200)
+        self.assertTrue(care.get("ok"))
+        self.assertIn("reply", care)
+
+        # 无 Key 时 localhost chat 走本地反射 root 命令
+        with mock.patch.object(pet_agent, "read_api_key", return_value=""):
+            code, chat = http_json("POST", self.url_a + "/pet/action", {"op": "chat", "text": "执行 echo localhost_root_ok", "ui_pid": os.getpid()}, timeout=20)
+            self.assertEqual(code, 200)
+            self.assertIn("localhost_root_ok", chat.get("reply", ""))
+
+        code, ev = http_json("GET", self.url_a + "/pet/events?after=0")
+        self.assertEqual(code, 200)
+        self.assertTrue(any(e.get("type") in ("care", "reply") for e in ev.get("events", [])))
+        self.assertIn("pending", ev)
+
+        # 本地 O5 Harness 安全工具（返回纯文本）
+        code, htxt = http_json("POST", self.url_a + "/harness/local/pet_status", {"arguments": {}})
+        self.assertEqual(code, 200)
+        self.assertIsInstance(htxt, str)
+        self.assertIn("果果", htxt)
+
+        code, hcare = http_json("POST", self.url_a + "/harness/local/pet_care", {"arguments": {"action": "pat"}})
+        self.assertEqual(code, 200)
+        self.assertIsInstance(hcare, str)
+        self.assertFalse(hcare.startswith("ERROR["))
+
+        # 本地 harness 不开放 shell 工具
+        code, hbad = http_json("POST", self.url_a + "/harness/local/board_shell", {"arguments": {"command": "id"}})
+        self.assertEqual(code, 200)
+        self.assertTrue(str(hbad).startswith("ERROR["))
+
+    def test_31_cross_board_pet_card_and_social_signed_acl(self):
+        # A -> B 通过 HMAC 签名 /call 读名片
+        env = self.a.call_peer("b", "pet.card", {}, timeout_ms=5000)
+        card_b = env.get("result", env)
+        self.assertEqual(card_b.get("name"), "栗栗")
+
+        # A 送礼给 B：B 的 caller 必须被识别为 A（HMAC 验签身份），且 inbox/好友记录生效
+        eng_b = self.b.pet_engine
+        nuts_b0 = eng_b.state.data["nuts"]
+        res = self.a.pet_engine.social_out("b", "gift", "请你吃松果", nuts=5)
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(eng_b.state.data["nuts"], nuts_b0 + 5)
+        ev_b = eng_b.events_after(0)["events"]
+        recv = [e for e in ev_b if e.get("type") == "social_recv"]
+        self.assertTrue(recv)
+        self.assertEqual(recv[-1].get("from_board"), "a")
+        self.assertEqual(recv[-1].get("from_pet"), "果果")
+        self.assertTrue(any(f.get("board_id") == "a" for f in eng_b.state.data["friends"].values()))
+
+    def test_32_cross_board_delegate_respects_remote_policy(self):
+        # A 委派 B 执行只读命令：B 在无 Key 下经 _reflex_owner(origin='peer:a') 执行只读命令并返回
+        with mock.patch.object(pet_agent, "read_api_key", return_value=""):
+            res = self.a.pet_engine.delegate_peer("b", "执行 echo cross_board_delegate_ok")
+            self.assertTrue(res.get("ok"), res)
+            self.assertIn("cross_board_delegate_ok", res.get("reply", ""))
+
+            # A 试图让 B 修改 B 的文件：B 必须按对端只读策略拒绝，不落盘
+            marker_b = self.tmp / "peer_should_not_write_b.txt"
+            res2 = self.a.pet_engine.delegate_peer("b", f"执行 touch {marker_b.as_posix()}")
+            self.assertFalse(marker_b.exists(), "跨板委派不能写入对端文件！")
+            self.assertTrue(res2.get("reply"))
+
+    def test_33_unauthenticated_call_rejected(self):
+        # 无 HMAC 直接 POST /call 调 pet.social -> 401/403
+        code, _ = http_json("POST", self.url_b + "/call", {"caller": "a", "tool": "pet.social", "args": {"kind": "gift", "nuts": 30}})
+        self.assertIn(code, (401, 403))
+
+    def test_34_pet_harness_config_and_cli_config_generation(self):
+        from dbridge import cli
+
+        raw = {
+            "mode": "direct",
+            "token": "x" * 32,
+            "agent_port": 17800,
+            "allow": {"a": ["b"], "b": ["a"]},
+            "devices": {
+                "a": {"lan_host": "10.145.25.1", "ssh": {"host": "10.145.25.1", "user": "root"}},
+                "b": {"lan_host": "10.145.25.100", "ssh": {"host": "10.145.25.100", "user": "root"}},
+            },
+            "pet": {"name": "果仔", "profiles": {"b": {"name": "栗栗"}}},
+        }
+        ca = cli.build_direct_agent_config(raw, "a")
+        self.assertEqual(ca["pet"]["name"], "果仔")
+        self.assertIn("b", ca["allowed_callers"])
+        self.assertIn("b", ca["peers"])
+        tool_names_a = {t["name"] for t in ca["harness_tools"]}
+        self.assertIn("b_pet_social", tool_names_a)
+        self.assertIn("b_pet_delegate", tool_names_a)
+        self.assertIn("b_pet_card", tool_names_a)
+
+    def test_35_cli_pet_harness_config_script_mode(self):
+        # 按 README 方式直接以脚本运行 cli.py（__package__ 为空）也必须正常工作
+        import subprocess
+        cfg_file = self.tmp / "cli_pet_cfg.json"
+        cfg_file.write_text(json.dumps({
+            "mode": "direct", "token": "x" * 32, "agent_port": 17800,
+            "allow": {"a": ["b"]},
+            "devices": {"a": {"lan_host": "10.0.0.1"}, "b": {"lan_host": "10.0.0.2"}},
+        }), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "dbridge" / "cli.py"), "pet-harness-config", "--config", str(cfg_file), "--device", "a"],
+            capture_output=True, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        text = proc.stdout.decode("utf-8")
+        js = json.loads(text[text.index("{"):])
+        urls = {e["name"]: e["url"] for e in js["tools"]["custom"]["http"]}
+        self.assertEqual(set(urls), {"pet_status", "pet_care", "pet_social"})
+        for name, u in urls.items():
+            self.assertEqual(u, f"http://127.0.0.1:17800/harness/local/{name}")
+
+
+class LocalReflexSwitchTests(PetEngineCase):
+    def test_40_events_carry_boot_id_unique_per_engine(self):
+        b1 = self.eng.events_after(0)["boot_id"]
+        self.assertTrue(b1)
+        self.assertEqual(self.eng.events_after(0)["boot_id"], b1)
+        eng2 = PetEngine(self.fake_agent, self.pcfg, {"endpoint": "https://api.invalid/v1"})
+        try:
+            self.assertNotEqual(eng2.events_after(0)["boot_id"], b1)
+        finally:
+            eng2.close()
+
+    def test_39_reflex_switch_app_and_back_home_events(self):
+        apps = {"ok": True, "apps": [
+            {"id": "device_bridge", "name": "DeviceBridge", "name_zh": "设备桥"},
+            {"id": "pineapet", "name": "PineaPet", "name_zh": "松果灵宠"},
+        ]}
+        with mock.patch.object(pet_agent, "list_apps", return_value=apps), \
+             mock.patch.object(self.eng, "emit") as m_emit:
+            res1 = self.eng.handle_action({"op": "chat", "text": "打开设备桥", "ui_pid": 4321})
+            self.assertTrue(res1.get("ok"), res1)
+            sw_events = [c for c in m_emit.call_args_list if c[0] and c[0][0] == "switch_app"]
+            self.assertTrue(sw_events, "打开设备桥必须发射 switch_app 事件")
+            self.assertEqual(sw_events[-1][1].get("app_id"), "device_bridge")
+
+            m_emit.reset_mock()
+            res2 = self.eng.handle_action({"op": "chat", "text": "回到首页", "ui_pid": 4321})
+            self.assertTrue(res2.get("ok"), res2)
+            self.assertTrue(any(c[0] and c[0][0] == "back_to_home" for c in m_emit.call_args_list))
+
+            # 「开灯/补光灯」等灯具指令不得被切应用正则吞掉
+            m_emit.reset_mock()
+            self.eng.handle_action({"op": "chat", "text": "打开补光灯", "ui_pid": 4321})
+            self.assertFalse(any(c[0] and c[0][0] == "switch_app" for c in m_emit.call_args_list))
+
+
+class PetCameraIsolationTests(unittest.TestCase):
+    """验证摄像头采集隔离与异常日志落盘（不碰真机，不调用真实摄像头）。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pet_cam_test_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_41_capture_retries_transient_vi_error_in_fresh_child_only(self):
+        from dbridge.common import BridgeError as BE
+
+        self.assertIn("/proc/sys/vm/compact_memory", pet_board._CAM_CHILD_SRC)
+        self.assertIn("/proc/sys/vm/drop_caches", pet_board._CAM_CHILD_SRC)
+        ok_info = {"width": 320, "height": 240, "bytes": 1234, "sha256": "ab" * 32}
+        with mock.patch.object(pet_board, "is_simulated", return_value=False), \
+             mock.patch.object(pet_board, "_root_dir", return_value=self.tmp), \
+             mock.patch.object(pet_board.time, "sleep"), \
+             mock.patch.object(pet_board, "_capture_photo_subprocess",
+                               side_effect=[BE("camera_error", "摄像头拍照失败：RuntimeError: : Runtime error: vi init failed"), ok_info]) as m_cap:
+            res = pet_board.capture_photo(width=320, quality=75, warmup_s=1.0)
+            self.assertEqual(res["bytes"], 1234)
+            self.assertEqual(m_cap.call_count, 2)
+        self.assertFalse(pet_board._cam_lock.locked())
+
+        # 非瞬态错误（例如参数/权限错误）不重试，一次直接抛出
+        with mock.patch.object(pet_board, "is_simulated", return_value=False), \
+             mock.patch.object(pet_board, "_root_dir", return_value=self.tmp), \
+             mock.patch.object(pet_board, "_capture_photo_subprocess",
+                               side_effect=BE("camera_error", "摄像头权限不足")) as m_cap2:
+            with self.assertRaises(BE):
+                pet_board.capture_photo(width=320, quality=75, warmup_s=1.0)
+            self.assertEqual(m_cap2.call_count, 1)
+        self.assertFalse(pet_board._cam_lock.locked())
+
+    def test_36_capture_timeout_kills_child_restores_isp_and_releases_lock(self):
+        from dbridge.common import BridgeError as BE
+
+        class FakeProc:
+            def __init__(self):
+                self.pid = 987654
+                self.killed = False
+                self.waits = 0
+
+            def wait(self, timeout=None):
+                self.waits += 1
+                if self.waits == 1:
+                    raise pet_board.subprocess.TimeoutExpired(cmd="cam", timeout=timeout or 9)
+                return -9
+
+            def kill(self):
+                self.killed = True
+
+        fake_proc = FakeProc()
+        with mock.patch.object(pet_board, "is_simulated", return_value=False), \
+             mock.patch.object(pet_board, "_root_dir", return_value=self.tmp), \
+             mock.patch.object(pet_board.subprocess, "run") as m_run, \
+             mock.patch.object(pet_board.subprocess, "Popen", return_value=fake_proc):
+            with self.assertRaises(BE) as cm:
+                pet_board.capture_photo(width=320, quality=75, warmup_s=1.0)
+        self.assertEqual(cm.exception.code, "camera_timeout")
+        self.assertTrue(fake_proc.killed, "超时必须杀死采集子进程")
+        m_run.assert_not_called()  # 子进程与超时清理均不得改动 ai_isp 系统配置
+        self.assertFalse(pet_board._cam_lock.locked(), "异常后必须释放摄像头互斥锁")
+        self.assertFalse(list((self.tmp / "captures").glob("photo-*.jpg")))
+
+    def test_37_concurrent_capture_rejected_nonblocking(self):
+        with mock.patch.object(pet_board, "is_simulated", return_value=False), \
+             mock.patch.object(pet_board, "_root_dir", return_value=self.tmp):
+            self.assertTrue(pet_board._cam_lock.acquire(timeout=2))
+            try:
+                with self.assertRaises(BridgeError) as cm:
+                    pet_board.capture_photo(width=320, quality=75)
+                self.assertEqual(cm.exception.code, "busy")
+            finally:
+                pet_board._cam_lock.release()
+            self.assertFalse(pet_board._cam_lock.locked())
+
+    def test_38_pet_action_unexpected_exception_writes_error_log_and_redacts(self):
+        from dbridge import pet_bridge
+
+        secret = "sk-supersecret99887766"
+        fake_agent = SimpleNamespace(
+            pet_engine=SimpleNamespace(
+                handle_action=mock.Mock(side_effect=RuntimeError(f"camera crashed token={secret}")),
+                pending_for_ui=lambda: [],
+            )
+        )
+        captured_log = {}
+        real_open = Path.open
+
+        # 将 pet_errors.log 重定向到临时目录，不污染仓库目录
+        log_target = self.tmp / "pet_errors.log"
+
+        def intercept_open(self, mode="r", *args, **kw):
+            if self.name == "pet_errors.log":
+                return real_open(log_target, mode, *args, **kw)
+            return real_open(self, mode, *args, **kw)
+
+        with mock.patch.object(Path, "open", intercept_open):
+            status, resp = pet_bridge.handle_pet_action(fake_agent, {"op": "capture"})
+        self.assertEqual(status, 200)
+        self.assertFalse(resp["ok"])
+        self.assertIn("这件事我没做成", resp["reply"])
+        self.assertIn("RuntimeError", resp["reply"])
+        self.assertNotIn(secret, resp["reply"])
+        self.assertNotIn(secret, resp["error"])
+        logged = log_target.read_text(encoding="utf-8")
+        self.assertIn("Traceback", logged)
+        self.assertIn("RuntimeError", logged)
+        self.assertNotIn(secret, logged, "错误日志也不能泄漏密钥")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

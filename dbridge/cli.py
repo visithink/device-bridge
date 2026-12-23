@@ -99,6 +99,12 @@ def _build_harness_entries(peer_ids: list[str], base_tools: dict[str, Any]) -> l
                 timeout_ms = 8000
             elif tool_name == "ai.chat":
                 timeout_ms = 35000
+            elif tool_name == "pet.delegate":
+                timeout_ms = 55000
+            elif tool_name == "pet.social":
+                timeout_ms = 12000
+            elif tool_name == "pet.card":
+                timeout_ms = 6000
             else:
                 timeout_ms = 5000
             harness_tools.append(
@@ -154,6 +160,31 @@ def _build_ai_config(raw: dict[str, Any], device_id: str, peers: list[str]) -> d
     }
 
 
+def _build_pet_config(raw: dict[str, Any], device_id: str) -> dict[str, Any]:
+    """生成某块板的松果宠物配置：默认开启、本机完全 root 权限 + 屏幕确认保护。"""
+    raw_pet = raw.get("pet") if isinstance(raw.get("pet"), dict) else {}
+    profiles = raw_pet.get("profiles") if isinstance(raw_pet.get("profiles"), dict) else {}
+    merged: dict[str, Any] = {k: v for k, v in raw_pet.items() if k not in ("profiles", "names")}
+    dev_override = profiles.get(device_id)
+    if isinstance(dev_override, dict):
+        merged.update(dev_override)
+    names = raw_pet.get("names") if isinstance(raw_pet.get("names"), dict) else {}
+    cfg: dict[str, Any] = {
+        "enabled": bool(merged.get("enabled", True)),
+        "name": str(merged.get("name") or names.get(device_id) or "果仔")[:12],
+        "permission_mode": str(merged.get("permission_mode") or "full").lower(),
+        "confirm_destructive": bool(merged.get("confirm_destructive", True)),
+        "remote_shell": str(merged.get("remote_shell") or "readonly").lower(),
+        "remote_fs_write": bool(merged.get("remote_fs_write", False)),
+        "ai_enabled": bool(merged.get("ai_enabled", True)),
+        "max_steps": int(merged.get("max_steps") or 4),
+    }
+    for key in ("model", "vision_model", "tts_model", "tts_voice", "endpoint", "api_key_file", "state_file", "owner_budget_s"):
+        if key in merged and merged[key] is not None:
+            cfg[key] = merged[key]
+    return cfg
+
+
 def build_direct_agent_config(raw: dict[str, Any], device_id: str) -> dict[str, Any]:
     """生成同网直连模式的板端 agent.json：监听局域网、对端地址写死在本机配置中。"""
     devices = raw.get("devices") or {}
@@ -186,7 +217,8 @@ def build_direct_agent_config(raw: dict[str, Any], device_id: str) -> dict[str, 
     )
     if not allowed_callers:
         allowed_callers = sorted(peer for peer in peers if peer in {str(x) for x in (allow.get(device_id) or peers.keys())})
-    base_tools = build_tools(False)
+    pet_cfg = _build_pet_config(raw, device_id)
+    base_tools = build_tools(False, pet_config=pet_cfg)
     return {
         "device_id": device_id,
         "mode": "direct",
@@ -200,6 +232,7 @@ def build_direct_agent_config(raw: dict[str, Any], device_id: str) -> dict[str, 
         "log_file": "/root/devicebridge/logs/agent.jsonl",
         "harness_tools": _build_harness_entries(allowed_targets, base_tools),
         "ai": _build_ai_config(raw, device_id, allowed_targets),
+        "pet": pet_cfg,
         "test_tools": False,
         "simulate": False,
     }
@@ -214,7 +247,7 @@ def build_agent_config(raw: dict[str, Any], device_id: str) -> dict[str, Any]:
     allow = raw.get("allow") or {}
     hub_port = int(raw.get("port", DEFAULT_HUB_PORT))
     agent_port = int(raw.get("agent_port", DEFAULT_AGENT_PORT))
-    base_tools = build_tools(False)
+    base_tools = build_tools(False, pet_config=_build_pet_config(raw, device_id))
     peers = [str(peer) for peer in allow.get(device_id, []) if peer in devices]
     return {
         "device_id": device_id,
@@ -226,6 +259,7 @@ def build_agent_config(raw: dict[str, Any], device_id: str) -> dict[str, Any]:
         "log_file": "/root/devicebridge/logs/agent.jsonl",
         "harness_tools": _build_harness_entries(peers, base_tools),
         "ai": _build_ai_config(raw, device_id, peers),
+        "pet": _build_pet_config(raw, device_id),
         "test_tools": False,
         "simulate": False,
     }
@@ -503,8 +537,16 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             failures.append(dev_id)
             continue
 
+        stop_old = (
+            "old=$(cat /root/devicebridge/agent.pid 2>/dev/null || echo ''); "
+            "if [ -n \"$old\" ] && kill -0 \"$old\" 2>/dev/null; then "
+            "kill \"$old\" 2>/dev/null || true; "
+            "i=0; while [ $i -lt 10 ] && kill -0 \"$old\" 2>/dev/null; do sleep 0.2; i=$((i+1)); done; "
+            "if kill -0 \"$old\" 2>/dev/null; then kill -9 \"$old\" 2>/dev/null || true; sleep 0.4; fi; "
+            "fi; "
+        )
         restart_cmd = (
-            "if [ -f /root/devicebridge/agent.pid ]; then kill \"$(cat /root/devicebridge/agent.pid)\" 2>/dev/null || true; sleep 0.4; fi; "
+            stop_old +
             "cd /root/devicebridge || exit 1; "
             "nohup python3 -m dbridge.cli agent --config /root/devicebridge/agent.json >> /root/devicebridge/logs/agent.out 2>&1 </dev/null & "
             "echo $! > /root/devicebridge/agent.pid; "
@@ -539,9 +581,13 @@ def cmd_stop(args: argparse.Namespace) -> int:
         host = str(ssh["host"])
         user = str(ssh.get("user") or "root")
         cmd = (
-            "if [ -f /root/devicebridge/agent.pid ]; then "
-            "pid=$(cat /root/devicebridge/agent.pid); kill \"$pid\" 2>/dev/null || true; sleep 0.4; rm -f /root/devicebridge/agent.pid; echo stopped; "
-            "else echo not-running; fi"
+            "pid=$(cat /root/devicebridge/agent.pid 2>/dev/null || echo ''); "
+            "if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then "
+            "kill \"$pid\" 2>/dev/null || true; "
+            "i=0; while [ $i -lt 10 ] && kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; i=$((i+1)); done; "
+            "if kill -0 \"$pid\" 2>/dev/null; then kill -9 \"$pid\" 2>/dev/null || true; sleep 0.3; fi; "
+            "rm -f /root/devicebridge/agent.pid; echo stopped; "
+            "else rm -f /root/devicebridge/agent.pid; echo not-running; fi"
         )
         result = _ssh_run(host, user, cmd, timeout=20)
         if result.returncode != 0:
@@ -560,13 +606,18 @@ def cmd_harness_config(args: argparse.Namespace) -> int:
     for entry in agent_config["harness_tools"]:
         is_camera = entry["tool"] == "camera.capture"
         is_ai = entry["tool"] == "ai.chat"
+        t_sec = 40 if is_ai else (10 if is_camera else 8)
+        if entry["tool"] == "pet.delegate":
+            t_sec = 58
+        elif entry["tool"] == "pet.social":
+            t_sec = 15
         entries.append(
             {
                 "name": entry["name"],
                 "description": entry["description"],
                 "url": f"http://127.0.0.1:{agent_port}/harness/{entry['name']}",
                 "parameters": entry["parameters"],
-                "timeoutSeconds": 40 if is_ai else (10 if is_camera else 8),
+                "timeoutSeconds": t_sec,
                 "maxResultChars": 80000 if is_camera else 4000,
                 "foreground": True,
                 "background": False,
@@ -574,6 +625,37 @@ def cmd_harness_config(args: argparse.Namespace) -> int:
         )
     snippet = {"tools": {"custom": {"http": entries}}}
     print(f"# 设备 {args.device} 的 O5 Harness 自定义工具片段（先退出 Harness，再备份并合并到 /root/o5_config.json 的 tools.custom.http）")
+    print(json.dumps(snippet, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_pet_harness_config(args: argparse.Namespace) -> int:
+    """生成 O5 Harness 联动本机宠物的自定义工具（走 localhost，不对外开放）。"""
+    if __package__:
+        from .pet_agent import LOCAL_HARNESS_TOOLS
+    else:
+        from dbridge.pet_agent import LOCAL_HARNESS_TOOLS
+
+    raw, _ = _load_raw_config(args.config)
+    agent_config = build_agent_config(raw, args.device)
+    agent_port = int(agent_config["port"])
+    entries = []
+    for alias, spec in LOCAL_HARNESS_TOOLS.items():
+        entries.append(
+            {
+                "name": f"pet_{alias}" if not alias.startswith("pet_") else alias,
+                "description": spec["description"],
+                "url": f"http://127.0.0.1:{agent_port}/harness/local/{alias}",
+                "parameters": spec["schema"],
+                "timeoutSeconds": 15 if alias == "pet_social" else 8,
+                "maxResultChars": 2000,
+                "foreground": True,
+                "background": False,
+            }
+        )
+    snippet = {"tools": {"custom": {"http": entries}}}
+    print(f"# 设备 {args.device} 的 O5 Harness 松果宠物联动工具片段（localhost 调用，无需 token；退出 Harness 后合并到 /root/o5_config.json 的 tools.custom.http）")
+    print("# 另：宠物对端工具别名也已包含在 harness-config 输出的 b_pet_social / b_pet_delegate 等条目中。")
     print(json.dumps(snippet, ensure_ascii=False, indent=2))
     return 0
 
@@ -1069,6 +1151,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config")
     p.add_argument("--device", choices=["a", "b"], required=True)
     p.set_defaults(func=cmd_harness_config)
+
+    p = sub.add_parser("pet-harness-config", help="生成 O5 Harness 联动本机松果宠物的自定义工具片段（localhost）")
+    p.add_argument("--config")
+    p.add_argument("--device", choices=["a", "b"], default="a")
+    p.set_defaults(func=cmd_pet_harness_config)
 
     p = sub.add_parser("logs", help="查看板端 Agent 日志尾部")
     p.add_argument("--config")

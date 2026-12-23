@@ -1,0 +1,8 @@
+id: pineapet
+name: PineaPet
+name[zh]: 松果灵宠
+version: 1.1.0
+icon: icon.png
+author: PineaCAM Pet
+desc: Growing desktop pet agent linked with DeviceBridge
+desc[zh]: 会成长的桌面宠物 Agent，联动设备桥与对端宠物互动

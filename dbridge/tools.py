@@ -53,6 +53,7 @@ class CallContext:
     token: str
     received_mono: float = field(default_factory=time.monotonic)
     forward: Callable[..., dict[str, Any]] | None = None
+    agent: Any = None
 
     @property
     def depth(self) -> int:
@@ -96,7 +97,7 @@ def preload_maix() -> None:
     """
     if _simulate() or not _maix_available() or _preloaded_maix:
         return
-    for name in ("maix", "maix.light", "maix.camera", "maix.image"):
+    for name in ("maix", "maix.light", "maix.camera", "maix.image", "maix.gpio", "maix.pinmap", "maix.pwm", "maix.app"):
         try:
             _preloaded_maix[name] = importlib.import_module(name)
         except Exception:  # pragma: no cover - 仅真机
@@ -545,7 +546,7 @@ def _make_relay(tool_name: str) -> Callable[[dict[str, Any], CallContext | None]
     return handler
 
 
-def build_tools(include_test_tools: bool = False, ai_config: dict[str, Any] | None = None) -> dict[str, ToolSpec]:
+def build_tools(include_test_tools: bool = False, ai_config: dict[str, Any] | None = None, pet_config: dict[str, Any] | None = None) -> dict[str, ToolSpec]:
     tools: dict[str, ToolSpec] = {
         "ping": ToolSpec(
             name="ping",
@@ -665,6 +666,9 @@ def build_tools(include_test_tools: bool = False, ai_config: dict[str, Any] | No
                 handler=_make_relay(name),
                 max_concurrency=2,
             )
+    from .pet_bridge import build_pet_bridge_tools
+
+    tools.update(build_pet_bridge_tools(pet_config))
     return tools
 
 
