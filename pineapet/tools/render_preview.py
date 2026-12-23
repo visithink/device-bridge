@@ -111,6 +111,66 @@ def build_states(out_dir: Path):
     ui5._load_preview(str(sample_path))
     cases.append(("5_photo_preview", ui5))
 
+    # 6. 2.0 对话页：气泡流 + 右侧翻页/朗读/清空 + 快捷指令 + 底行说话
+    ui6 = pet_main.PetApp()
+    ui6.pet = dict(base_pet)
+    ui6.bridge = dict(base_bridge)
+    ui6.connected = True
+    ui6.view = "chat"
+    t0 = time.time()
+    ui6.chat_messages = [
+        {"role": "user", "text": "帮我看看系统状态，再告诉我今天要做什么", "ts": t0 - 240, "title": ""},
+        {"role": "pet", "text": "系统运行正常：CPU 约 48°C，内存还剩 62%。今天 08:00 有一次「喝水」提醒，别忘了哦～", "ts": t0 - 220, "title": "松果灵宠"},
+        {"role": "user", "text": "添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp", "ts": t0 - 120, "title": ""},
+        {"role": "pet", "text": "工具「查温度」登记好啦！以后说「运行工具 查温度」我就能帮你读取 CPU 温度。", "ts": t0 - 110, "title": "松果灵宠"},
+        {"role": "user", "text": "运行工具 查温度", "ts": t0 - 40, "title": ""},
+        {"role": "pet", "text": "查温度 运行完成：48200（约 48.2°C），板子体温很健康～", "ts": t0 - 30, "title": "松果灵宠"},
+    ]
+    cases.append(("6_chat", ui6))
+
+    # 7. 2.0 实时画面页：480×320 取景 + LIVE 徽标 + 帧率 + 3 个 50 高按钮
+    ui7 = pet_main.PetApp()
+    ui7.pet = dict(base_pet)
+    ui7.bridge = dict(base_bridge)
+    ui7.connected = True
+    ui7.view = "live"
+    ui7.live_frame = preview_mock.MockImageModule.load(str(sample_path)).resize(480, 320)
+    ui7.live_fps = 27.0
+    ui7.live_note = "已存本机 · 点「问问宠物」让我看看这张"
+    ui7.live_note_until = time.monotonic() + 60
+    cases.append(("7_live", ui7))
+
+    # 8. 2.0 工具页：自定义工具卡片 + 内建能力 chips + 提示卡
+    ui8 = pet_main.PetApp()
+    ui8.pet = dict(base_pet, custom_tools=[
+        {"id": "t1", "name": "查温度", "description": "读取 CPU 温度", "command": "cat /sys/class/thermal/thermal_zone0/temp", "run_count": 3},
+        {"id": "t2", "name": "看看磁盘", "description": "剩余空间", "command": "df -h /root", "run_count": 1},
+    ])
+    ui8.bridge = dict(base_bridge)
+    ui8.connected = True
+    ui8.view = "tools"
+    ui8.builtin_tools = [
+        {"name": "board_shell", "label": "终端命令"}, {"name": "board_fs", "label": "文件读写"},
+        {"name": "board_process", "label": "进程管理"}, {"name": "board_sys", "label": "系统信息"},
+        {"name": "board_camera", "label": "本机拍照"}, {"name": "board_vision", "label": "云端识图"},
+        {"name": "board_tts", "label": "语音朗读"}, {"name": "board_led", "label": "补光灯"},
+        {"name": "board_gpio", "label": "GPIO/PWM"},
+    ]
+    cases.append(("8_tools", ui8))
+
+    # 9. 2.0 定时页：任务卡片 + 开关/删除 + 快速添加 chips
+    now = time.time()
+    ui9 = pet_main.PetApp()
+    ui9.pet = dict(base_pet, schedules=[
+        {"id": "s1", "title": "喝水", "kind": "daily", "time": "08:00", "enabled": True, "next_ts": now + 3600 * 8, "run_count": 2},
+        {"id": "s2", "title": "起来活动一下", "kind": "interval", "every_min": 30, "enabled": True, "next_ts": now + 1500, "run_count": 5},
+        {"id": "s3", "title": "收衣服", "kind": "once", "enabled": False, "next_ts": now + 300, "run_count": 0},
+    ])
+    ui9.bridge = dict(base_bridge)
+    ui9.connected = True
+    ui9.view = "sched"
+    cases.append(("9_sched", ui9))
+
     imgs = []
     for name, u in cases:
         canvas = preview_mock.MockImageObj(640, 480)

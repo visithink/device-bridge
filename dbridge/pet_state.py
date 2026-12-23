@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import tempfile
 import threading
@@ -50,7 +51,55 @@ BADGES: dict[str, str] = {
 
 SOCIAL_KINDS = ("visit", "play", "gift", "message", "praise")
 
+SCHEDULE_KINDS = ("once", "daily", "interval")
+# 定时任务允许自动调用的只读/低风险工具（高危操作仍需屏幕确认，不能挂到定时器上）
+TASK_TOOLS = ("board_sys", "board_camera", "board_led", "bridge_peers")
+MAX_SCHEDULES = 20
+MAX_CUSTOM_TOOLS = 16
+# 前端工具页展示用：内建能力（真正可调用的 root 工具名见 pet_agent / pet_llm）
+BUILTIN_TOOLS: list[dict[str, str]] = [
+    {"name": "board_shell", "label": "终端命令", "desc": "执行任意 shell 命令（危险命令需屏幕确认）"},
+    {"name": "board_fs", "label": "文件读写", "desc": "列目录 / 读文件 / 写文件"},
+    {"name": "board_process", "label": "进程管理", "desc": "查看进程、结束进程"},
+    {"name": "board_sys", "label": "系统信息", "desc": "CPU/内存/温度/IP/重启/回首页"},
+    {"name": "board_camera", "label": "本机拍照", "desc": "调用摄像头拍一张本地照片"},
+    {"name": "board_vision", "label": "云端识图", "desc": "屏幕确认后上传一张照片让视觉模型描述"},
+    {"name": "board_tts", "label": "语音朗读", "desc": "把回复念出来"},
+    {"name": "board_led", "label": "补光灯", "desc": "打开/关闭/闪烁补光灯"},
+    {"name": "board_gpio", "label": "GPIO/PWM", "desc": "读写引脚、输出 PWM"},
+    {"name": "board_apps", "label": "切换应用", "desc": "列出应用、切换到其他前台应用"},
+    {"name": "bridge_peers", "label": "设备桥状态", "desc": "查看链路与对端在线情况"},
+    {"name": "bridge_call", "label": "调用对端工具", "desc": "经设备桥调用对端 ping/信息/灯/拍照/聊天"},
+    {"name": "pet_social", "label": "跨板社交", "desc": "串门、送礼、传话、夸夸、一起玩"},
+    {"name": "pet_delegate_peer", "label": "委派对端", "desc": "让对端宠物帮忙完成小任务"},
+    {"name": "pet_care", "label": "照顾宠物", "desc": "喂食、抚摸、玩耍、训练、睡觉"},
+    {"name": "pet_memory", "label": "记忆", "desc": "记住 / 回忆主人的偏好"},
+    {"name": "pet_schedule", "label": "定时提醒", "desc": "每天/每隔几分钟/几分钟后提醒"},
+    {"name": "pet_tool", "label": "自定义工具", "desc": "添加、查看、删除、运行自定义工具"},
+]
+
 PRESET_NAMES = ("果仔", "松松", "栗栗", "芽芽", "团子", "墩墩")
+
+
+def parse_hhmm(text: Any) -> tuple[int, int] | None:
+    """把 '8'、'08:00'、'8：30'、'8点'、'8点半' 解析为 (时, 分)。"""
+    s = str(text or "").strip().replace("：", ":").replace("点", ":")
+    if not s:
+        return None
+    half = False
+    if s.endswith("半"):
+        half = True
+        s = s[:-1].rstrip(":")
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{1,2}))?", s)
+    if not m:
+        return None
+    hh = int(m.group(1))
+    mm = int(m.group(2) or 0)
+    if half and m.group(2) is None:
+        mm = 30
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh, mm
+    return None
 
 
 def xp_needed(level: int) -> int:
@@ -134,6 +183,8 @@ class PetState:
             "inbox": [],
             "memory": [],
             "history": [],
+            "schedules": [],
+            "custom_tools": [],
             "achievements": [],
             "seen_events": {},
             "gift_day": {"day": 0, "received": 0},
@@ -497,6 +548,309 @@ class PetState:
             idx = (PRESET_NAMES.index(cur) + 1) % len(PRESET_NAMES) if cur in PRESET_NAMES else 0
             return self.set_name(PRESET_NAMES[idx])
 
+    # --------------------------------------------------- schedules & custom tools
+    @staticmethod
+    def _next_daily_ts(hh: int, mm: int, now: float) -> float:
+        lt = time.localtime(now)
+        cand = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, int(hh), int(mm), 0, 0, 0, -1))
+        if cand <= now + 1.0:
+            cand += 86400.0
+        return float(cand)
+
+    @staticmethod
+    def public_schedule(s: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": s.get("id"),
+            "title": s.get("title"),
+            "kind": s.get("kind"),
+            "time": str(s.get("time") or ""),
+            "every_min": (int(s.get("every_s") or 0) // 60) if s.get("kind") == "interval" else 0,
+            "every_s": int(s.get("every_s") or 0),
+            "next_ts": float(s.get("next_ts") or 0),
+            "enabled": bool(s.get("enabled", True)),
+            "run_count": int(s.get("run_count") or 0),
+            "created_ts": float(s.get("created_ts") or 0),
+            "last_ts": float(s.get("last_ts") or 0),
+            "prompt": str(s.get("prompt") or ""),
+            "tool": str(s.get("tool") or ""),
+            "args": dict(s.get("args") or {}),
+            "last_result": str(s.get("last_result") or "")[:300],
+            "last_ok": s.get("last_ok"),
+        }
+
+    def public_schedules(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return [self.public_schedule(s) for s in self.data.get("schedules", [])]
+
+    @staticmethod
+    def describe_schedule(s: dict[str, Any], now: float | None = None) -> str:
+        now = time.time() if now is None else float(now)
+        kind = s.get("kind")
+        title = str(s.get("title") or "")
+        if kind == "daily":
+            return f"每天 {s.get('time')} 提醒你「{title}」"
+        if kind == "interval":
+            return f"每 {int(s.get('every_min') or 1)} 分钟提醒你「{title}」"
+        nxt = float(s.get("next_ts") or now)
+        left = max(1, int((nxt - now + 59) // 60))
+        return f"约 {left} 分钟后（{time.strftime('%H:%M', time.localtime(nxt))}）提醒你「{title}」一次"
+
+    def add_schedule(
+        self,
+        title: str,
+        kind: str = "daily",
+        time_str: str = "",
+        every_min: Any = 30,
+        after_min: Any = 10,
+        now: float | None = None,
+        prompt: str = "",
+        tool: str = "",
+        args: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else float(now)
+        title = _clean_str(title, 40)
+        kind = str(kind or "daily").strip().lower()
+        if not title:
+            return {"ok": False, "error": "提醒内容不能为空。", "text": "要提醒你什么呀？告诉我内容我再定闹钟～"}
+        if kind not in SCHEDULE_KINDS:
+            return {"ok": False, "error": f"不支持的定时类型：{kind}", "text": "定时类型只支持每天 / 每隔几分钟 / 几分钟后一次哦。"}
+        prompt = _clean_str(prompt, 200)
+        tool = str(tool or "").strip().lower()[:40]
+        if tool and tool not in TASK_TOOLS:
+            return {"ok": False, "error": f"定时任务不支持该工具：{tool}", "text": "这个工具不能挂到定时器上，只能由你在屏幕上确认后执行。"}
+        safe_args = {}
+        if isinstance(args, dict):
+            for key in ("width", "quality", "on", "blink"):
+                if key in args:
+                    safe_args[key] = args[key]
+        sched: dict[str, Any] = {
+            "id": "sch_" + secrets.token_hex(3),
+            "title": title,
+            "kind": kind,
+            "enabled": True,
+            "created_ts": now,
+            "last_ts": 0.0,
+            "run_count": 0,
+            "next_ts": 0.0,
+            "time": "",
+            "every_s": 0,
+            "at_ts": 0.0,
+            "prompt": prompt,
+            "tool": tool,
+            "args": safe_args,
+            "last_result": "",
+            "last_ok": None,
+        }
+        if kind == "daily":
+            hhmm = parse_hhmm(time_str)
+            if not hhmm:
+                return {"ok": False, "error": "每天类型需要 HH:MM 时间，例如 08:00。", "text": "每天几点提醒你呀？可以说「每天 8 点」或「每天 08:30」。"}
+            sched["time"] = f"{hhmm[0]:02d}:{hhmm[1]:02d}"
+            sched["next_ts"] = self._next_daily_ts(hhmm[0], hhmm[1], now)
+        elif kind == "interval":
+            try:
+                minutes = max(1, min(1440, int(float(every_min or 1))))
+            except (TypeError, ValueError):
+                minutes = 30
+            sched["every_s"] = minutes * 60
+            sched["next_ts"] = now + minutes * 60
+        else:
+            try:
+                minutes = max(1, min(10080, int(float(after_min or 1))))
+            except (TypeError, ValueError):
+                minutes = 10
+            sched["at_ts"] = now + minutes * 60
+            sched["next_ts"] = sched["at_ts"]
+        with self.lock:
+            arr = self.data.setdefault("schedules", [])
+            if len(arr) >= MAX_SCHEDULES:
+                return {"ok": False, "error": f"定时任务最多 {MAX_SCHEDULES} 个，请先删掉一些。", "text": f"我的小本本上最多记 {MAX_SCHEDULES} 个定时任务，先删掉几个再定吧～"}
+            arr.append(sched)
+            self.save()
+            pub = self.public_schedule(sched)
+        return {"ok": True, "schedule": pub, "schedules": self.public_schedules(), "text": f"定好啦！{self.describe_schedule(pub, now)}"}
+
+    def _find_schedule_locked(self, key: str) -> dict[str, Any] | None:
+        key = _clean_str(key, 40)
+        if not key:
+            return None
+        arr = self.data.get("schedules", [])
+        for s in arr:
+            if s.get("id") == key:
+                return s
+        for s in arr:
+            if str(s.get("title") or "") == key:
+                return s
+        for s in arr:
+            if key in str(s.get("title") or ""):
+                return s
+        return None
+
+    def remove_schedule(self, key: str) -> dict[str, Any]:
+        with self.lock:
+            arr = self.data.setdefault("schedules", [])
+            hit = self._find_schedule_locked(key)
+            if hit is None:
+                return {"ok": False, "error": "没有找到这条定时任务。", "text": "我没找到这条定时任务，可能已经删掉啦。", "schedules": self.public_schedules()}
+            arr.remove(hit)
+            self.save()
+            return {"ok": True, "removed": self.public_schedule(hit), "schedules": self.public_schedules(), "text": f"删掉啦：{hit.get('title')}。"}
+
+    def toggle_schedule(self, key: str, enabled: Any = None, now: float | None = None) -> dict[str, Any]:
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            s = self._find_schedule_locked(key)
+            if s is None:
+                return {"ok": False, "error": "没有找到这条定时任务。", "text": "我没找到这条定时任务。", "schedules": self.public_schedules()}
+            new_val = (not bool(s.get("enabled", True))) if enabled is None else bool(enabled)
+            s["enabled"] = new_val
+            if new_val:
+                kind = s.get("kind")
+                if kind == "daily":
+                    hhmm = parse_hhmm(str(s.get("time") or "")) or (8, 0)
+                    s["next_ts"] = self._next_daily_ts(hhmm[0], hhmm[1], now)
+                elif kind == "interval":
+                    s["next_ts"] = now + max(60, int(s.get("every_s") or 1800))
+                else:
+                    if float(s.get("at_ts") or 0) <= now:
+                        s["at_ts"] = now + 60
+                    s["next_ts"] = float(s["at_ts"])
+            self.save()
+            pub = self.public_schedule(s)
+        return {"ok": True, "schedule": pub, "schedules": self.public_schedules(), "text": ("已开启：" if new_val else "已暂停：") + f"「{pub.get('title')}」"}
+
+    def due_schedules(self, now: float | None = None) -> list[dict[str, Any]]:
+        """返回已到期的启用定时任务并推进下次时间（关机很久也只补触发一次）。"""
+        now = time.time() if now is None else float(now)
+        fired: list[dict[str, Any]] = []
+        with self.lock:
+            changed = False
+            for s in self.data.get("schedules", []):
+                if not s.get("enabled", True):
+                    continue
+                try:
+                    nxt = float(s.get("next_ts") or 0)
+                except (TypeError, ValueError):
+                    nxt = 0.0
+                if nxt <= 0 or nxt > now:
+                    continue
+                fired.append(self.public_schedule(s))
+                s["last_ts"] = now
+                s["run_count"] = int(s.get("run_count") or 0) + 1
+                kind = s.get("kind")
+                if kind == "once":
+                    s["enabled"] = False
+                    s["next_ts"] = 0.0
+                elif kind == "daily":
+                    hhmm = parse_hhmm(str(s.get("time") or "")) or (8, 0)
+                    s["next_ts"] = self._next_daily_ts(hhmm[0], hhmm[1], now)
+                else:
+                    s["next_ts"] = now + max(60, int(s.get("every_s") or 1800))
+                changed = True
+            if changed:
+                self.save()
+        return fired
+
+    def mark_schedule_result(self, key: str, ok: bool, text: str = "") -> None:
+        """记录定时任务最近一次执行结果（供前台任务页展示）。"""
+        key = _clean_str(key, 40)
+        if not key:
+            return
+        with self.lock:
+            s = self._find_schedule_locked(key)
+            if s is None:
+                return
+            s["last_result"] = str(text or "")[:300]
+            s["last_ok"] = bool(ok)
+            s["last_ts"] = time.time()
+            self.save()
+
+    def public_tool(self, t: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": t.get("id"),
+            "name": t.get("name"),
+            "description": str(t.get("description") or ""),
+            "command": str(t.get("command") or ""),
+            "run_count": int(t.get("run_count") or 0),
+            "created_ts": float(t.get("created_ts") or 0),
+        }
+
+    def public_custom_tools(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return [self.public_tool(t) for t in self.data.get("custom_tools", [])]
+
+    def find_custom_tool(self, key: str) -> dict[str, Any] | None:
+        key = _clean_str(key, 24)
+        if not key:
+            return None
+        with self.lock:
+            for t in self.data.get("custom_tools", []):
+                if t.get("id") == key or str(t.get("name") or "") == key:
+                    return dict(t)
+        return None
+
+    def add_custom_tool(self, name: str, description: str = "", command: str = "", now: float | None = None) -> dict[str, Any]:
+        now = time.time() if now is None else float(now)
+        name = _clean_str(name, 12)
+        description = _clean_str(description, 60)
+        command = str(command or "").strip()[:500]
+        if not name:
+            return {"ok": False, "error": "工具名字不能为空。", "text": "给工具起个短一点的名字吧～"}
+        if not command:
+            return {"ok": False, "error": "工具命令不能为空。", "text": "没有命令工具跑不起来，告诉我要执行什么命令呀。"}
+        with self.lock:
+            arr = self.data.setdefault("custom_tools", [])
+            if any(str(t.get("name")) == name for t in arr):
+                return {"ok": False, "error": f"已经有叫「{name}」的工具了。", "text": f"已经有个叫「{name}」的工具啦，换个名字或者直接运行它。", "tools": self.public_custom_tools()}
+            if len(arr) >= MAX_CUSTOM_TOOLS:
+                return {"ok": False, "error": f"自定义工具最多 {MAX_CUSTOM_TOOLS} 个，请先删掉一些。", "text": f"我的工具箱最多放 {MAX_CUSTOM_TOOLS} 个小工具，先删掉几个吧～", "tools": self.public_custom_tools()}
+            tool = {
+                "id": "tool_" + secrets.token_hex(3),
+                "name": name,
+                "description": description,
+                "command": command,
+                "created_ts": now,
+                "run_count": 0,
+                "last_ts": 0.0,
+            }
+            arr.append(tool)
+            self.save()
+            pub = self.public_tool(tool)
+            return {"ok": True, "tool": pub, "tools": self.public_custom_tools(), "text": f"做好啦！以后对我说「运行工具 {name}」我就执行它，也可以到工具页点「运行」。"}
+
+    def remove_custom_tool(self, key: str) -> dict[str, Any]:
+        key = _clean_str(key, 24)
+        with self.lock:
+            arr = self.data.setdefault("custom_tools", [])
+            hit = next((t for t in arr if key and (t.get("id") == key or str(t.get("name") or "") == key)), None)
+            if hit is None:
+                return {"ok": False, "error": "没有找到这个工具。", "text": "我没找到这个工具，可能已经删掉啦。", "tools": self.public_custom_tools()}
+            arr.remove(hit)
+            self.save()
+            return {"ok": True, "removed": self.public_tool(hit), "tools": self.public_custom_tools(), "text": f"已删除工具「{hit.get('name')}」。"}
+
+    def mark_tool_run(self, tool_id: str) -> None:
+        with self.lock:
+            for t in self.data.get("custom_tools", []):
+                if t.get("id") == tool_id:
+                    t["run_count"] = int(t.get("run_count") or 0) + 1
+                    t["last_ts"] = time.time()
+                    self.save()
+                    break
+
+    def recent_history(self, limit: int = 16) -> list[dict[str, Any]]:
+        try:
+            limit = max(1, min(16, int(limit or 16)))
+        except (TypeError, ValueError):
+            limit = 16
+        with self.lock:
+            hist = self.data.get("history", [])
+            return [
+                {"role": h.get("role"), "content": str(h.get("content") or "")[:600], "ts": float(h.get("ts") or 0)}
+                for h in hist[-limit:]
+                if h.get("role") in ("user", "assistant")
+            ]
+
     # ------------------------------------------------------------------ social
     @staticmethod
     def _friend_key(board_id: str) -> str:
@@ -791,5 +1145,9 @@ class PetState:
                 "inbox": inbox_preview,
                 "unread": unread,
                 "memory_count": len(d["memory"]),
+                "schedules": [self.public_schedule(s) for s in d.get("schedules", [])],
+                "schedule_count": sum(1 for s in d.get("schedules", []) if s.get("enabled", True)),
+                "custom_tools": [self.public_tool(t) for t in d.get("custom_tools", [])],
+                "tool_count": len(d.get("custom_tools", [])),
                 "board_device_id": str(board_device_id or ""),
             }

@@ -127,18 +127,55 @@ class PureLogicTests(unittest.TestCase):
         self.assertFalse(pet_main.hit_rect(10, 5, (0, 0, 10, 10)))
 
     def test_03_rects_disjoint_and_in_screen(self):
+        # 2.0：每个视图的可点热区两两不重叠；容器底板（stage/chat_panel/viewfinder）不参与互斥
+        containers = {"stage", "chat_panel", "viewfinder"}
         for name, (x, y, w, h) in pet_main.RECTS.items():
             self.assertGreaterEqual(x, 0, name)
             self.assertGreaterEqual(y, 0, name)
             self.assertLessEqual(x + w, pet_main.SCREEN_W, name)
             self.assertLessEqual(y + h, pet_main.SCREEN_H, name)
-        keys = [k for k in pet_main.RECTS if k not in ("dialog_card", "speak")]
-        for i, k1 in enumerate(keys):
-            for k2 in keys[i + 1:]:
-                self.assertFalse(rects_overlap(pet_main.RECTS[k1], pet_main.RECTS[k2]), f"{k1} 与 {k2} 热区重叠")
-        for k, r in pet_main.RECTS.items():
-            if k not in ("inbox_btn", "close_preview", "stats_card"):
-                self.assertFalse(rects_overlap(pet_main.PET_HIT_RECT, r), f"宠物热区与 {k} 重叠")
+        view_names = set()
+        for view, keys in pet_main.VIEW_RECTS.items():
+            view_names.update(keys)
+            for i, k1 in enumerate(keys):
+                for k2 in keys[i + 1:]:
+                    self.assertFalse(rects_overlap(pet_main.RECTS[k1], pet_main.RECTS[k2]), f"[{view}] {k1} 与 {k2} 热区重叠")
+        self.assertEqual(view_names | containers, set(pet_main.RECTS), "每个 RECTS 热区都应归属于某个视图或容器")
+
+        # 底部 5 Tab：在屏内、两两不重叠、与所有视图热区不重叠、高度 ≥46
+        tabs = pet_main.TAB_RECTS
+        self.assertEqual(set(tabs), {"home", "chat", "live", "tools", "sched"})
+        for name, (x, y, w, h) in tabs.items():
+            self.assertLessEqual(x + w, pet_main.SCREEN_W, name)
+            self.assertLessEqual(y + h, pet_main.SCREEN_H, name)
+            self.assertGreaterEqual(h, 46, f"{name} Tab 触控高度不足 46px")
+            self.assertGreaterEqual(w, 100, f"{name} Tab 触控宽度不足")
+            for rk, rr in pet_main.RECTS.items():
+                self.assertFalse(rects_overlap(tabs[name], rr), f"{name} Tab 与 {rk} 重叠")
+        tab_items = list(tabs.items())
+        for i, (n1, r1) in enumerate(tab_items):
+            for n2, r2 in tab_items[i + 1:]:
+                self.assertFalse(rects_overlap(r1, r2), f"{n1} 与 {n2} Tab 重叠")
+
+        # 陪伴页：除 收件箱/关闭预览/状态条 外，任何按钮都不压到宠物身体热区
+        for k in pet_main.VIEW_RECTS["home"]:
+            if k in ("inbox_btn", "close_preview", "stats_card"):
+                continue
+            self.assertFalse(rects_overlap(pet_main.PET_HIT_RECT, pet_main.RECTS[k]), f"宠物热区与 {k} 重叠")
+        # 主要操作按钮高度 ≥ 46px（小屏触控可达性）
+        for k in ("feed", "play", "train", "sleep", "mic", "photo", "vision", "social", "chat_mic", "chat_speak_bottom", "chat_latest",
+                  "chip_status", "chip_photo", "chip_social", "chip_vision", "live_snap", "live_ask", "live_close",
+                  "sched_chip1", "sched_chip2", "sched_chip3"):
+            self.assertGreaterEqual(pet_main.RECTS[k][3], 42, k)
+        for k in ("feed", "play", "train", "sleep", "mic", "photo", "vision", "social", "chat_mic", "live_snap", "live_ask", "live_close",
+                  "sched_chip1", "sched_chip2", "sched_chip3"):
+            self.assertGreaterEqual(pet_main.RECTS[k][3], 46, k)
+        # 场景视口居中于舞台卡片内
+        sx, sy, sw, sh = pet_main.RECTS["stage"]
+        self.assertGreater(pet_main.SCENE_VIEW_X, sx)
+        self.assertLess(pet_main.SCENE_VIEW_X + pet_main.SCENE_VIEW_W, sx + sw)
+        self.assertGreater(pet_main.SCENE_VIEW_Y, sy)
+        self.assertLess(pet_main.SCENE_VIEW_Y + pet_main.SCENE_VIEW_H, sy + sh)
 
 
 class UIBehaviorTests(unittest.TestCase):
@@ -794,8 +831,9 @@ class RemoteInstallerSimulationTests(unittest.TestCase):
             # 轮询带来的重复 photo_ready 不应重复加载或打断
             self.assertFalse(ui._handle_photo_ready_event("/root/devicebridge/pet/captures/photo-111.jpg"))
             self.assertIsNotNone(ui.preview_img)
-            # 用户点击右上角 × 关闭预览
-            ui.handle_touch(362, 84, False, True, False)
+            # 用户点击舞台预览右上角 × 关闭预览
+            cx, cy, cw, ch = pet_main.RECTS["close_preview"]
+            ui.handle_touch(cx + cw // 2, cy + ch // 2, False, True, False)
             self.assertIsNone(ui.preview_img)
             # 稍后同一张照片的迟到事件不得把预览重新弹开
             self.assertFalse(ui._handle_photo_ready_event("/root/devicebridge/pet/captures/photo-111.jpg"))
@@ -843,7 +881,8 @@ class RemoteInstallerSimulationTests(unittest.TestCase):
         self.assertEqual(pet_main.PALETTE_RGB["panel"], (19, 31, 48))
         self.assertEqual(pet_main.PALETTE_RGB["mint"], (45, 212, 191))
         self.assertEqual(pet_main.PALETTE_RGB["amber"], (251, 191, 36))
-        self.assertEqual(pet_main.SCENE_VIEW_X, 22)
+        self.assertEqual(pet_main.SCENE_VIEW_X, 142)
+        self.assertEqual(pet_main.SCENE_VIEW_Y, 58)
 
         from unittest import mock
         dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
@@ -926,6 +965,401 @@ class RemoteInstallerSimulationTests(unittest.TestCase):
                 u_cache.render(c1)
             self.assertEqual(len(paint_calls), 2, "数值变化应触发一次底板重绘")
             self.assertTrue(d1._img.tobytes() == c1._img.tobytes(), "缓存刷新后应与直绘一致")
+
+
+# ---------------------------------------------------------------------------
+# 2.0 小屏 UI / 对话 / 实时画面 / 工具 / 定时 行为测试
+# ---------------------------------------------------------------------------
+def _center(rect):
+    x, y, w, h = rect
+    return (int(x + w // 2), int(y + h // 2))
+
+
+class _FakeCam:
+    def __init__(self, w=480, h=320):
+        self.w, self.h = w, h
+        self.closed = False
+        self.reads = 0
+
+    def read(self, block=False):
+        self.reads += 1
+        return preview_mock.MockImageModule.Image(self.w, self.h)
+
+    def close(self):
+        self.closed = True
+
+
+class SmallScreenAgentUITests(unittest.TestCase):
+    def setUp(self):
+        self.ui = pet_main.PetApp()
+        self.ui.pet = {
+            "name": "果仔", "level": 2, "xp": 10, "xp_need": 60, "xp_ratio": 0.16,
+            "satiety": 70, "mood": 80, "energy": 60, "affection": 50, "nuts": 12,
+            "mood_face": "happy", "mood_label": "开心", "resting": False, "form": 1,
+            "stage_name": "松果崽", "top_skill": "社交 Lv.2", "next_stage": {"level": 5, "name": "松果精灵"},
+            "unread": 0, "friend_count": 0,
+        }
+        self.ui.connected = True
+        self.calls = []
+        self.stub_response = {"ok": True, "reply": "好耶", "message_id": "m-default"}
+
+        def fake_action(body, timeout=15.0):
+            self.calls.append(dict(body))
+            return self.stub_response
+
+        self.ui.client.pet_action = fake_action
+        self.ui.client.pet_get = lambda path, timeout=3.0: {"ok": True}
+        self.ui.client.ensure_agent = lambda timeout=10.0: True
+
+    def _flush(self, timeout=2.5):
+        t0 = time.monotonic()
+        while self.ui.busy_op is not None and time.monotonic() - t0 < timeout:
+            self.ui.advance()
+            time.sleep(0.01)
+        self.ui.advance()
+
+    def _tap(self, xy):
+        x, y = xy
+        self.ui.handle_touch(x, y, False, True, False)
+        self.ui.handle_touch(x, y, False, False, True)
+
+    def _wait_call(self, op, timeout=2.0):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if any(c.get("op") == op for c in self.calls):
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_50_tabbar_navigation_camera_lifecycle_and_render_all_views(self):
+        from unittest import mock
+
+        # 所有视图（含空数据）都能安全渲染
+        for view in pet_main.TAB_RECTS:
+            self.ui.view = view
+            canvas = preview_mock.MockImageModule.Image(640, 480)
+            self.ui.render(canvas)
+            self.assertEqual(canvas._img.size, (640, 480))
+
+        # 点底部 Tab 切页
+        self._tap(_center(pet_main.TAB_RECTS["chat"]))
+        self.assertEqual(self.ui.view, "chat")
+        self._tap(_center(pet_main.TAB_RECTS["tools"]))
+        self.assertEqual(self.ui.view, "tools")
+        self.assertTrue(self._wait_call("tool_list"), "进入工具页应在后台静默拉取内建能力列表")
+        self._flush()
+
+        # 工具列表结果回填
+        self.ui._inbox.put(("result", "刷新工具", {"ok": True, "tools": [{"id": "t1", "name": "查温度", "command": "echo 42"}], "builtin": [{"name": "board_shell", "label": "终端命令"}, {"name": "board_sys", "label": "系统信息"}]}, None))
+        self.ui.advance()
+        self.assertEqual(self.ui.builtin_tools[0]["label"], "终端命令")
+        self.assertEqual(self.ui.pet["custom_tools"][0]["name"], "查温度")
+
+        # 无摄像头模块：进入画面页显示友好错误，不崩
+        with mock.patch.object(pet_main, "M_CAMERA", None):
+            self._tap(_center(pet_main.TAB_RECTS["live"]))
+            self.assertEqual(self.ui.view, "live")
+            self.assertIsNone(self.ui.live_cam)
+            self.assertTrue(self.ui.live_err)
+            self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+
+        # 有摄像头：进入打 480×320，主循环抓帧；切走 Tab 必须释放相机
+        class FakeCamMod:
+            made = []
+
+            @staticmethod
+            def Camera(w, h):
+                cam = _FakeCam(w, h)
+                FakeCamMod.made.append(cam)
+                return cam
+
+        self._tap(_center(pet_main.TAB_RECTS["home"]))
+        self.assertEqual(self.ui.view, "home")
+        with mock.patch.object(pet_main, "M_CAMERA", FakeCamMod):
+            self._tap(_center(pet_main.TAB_RECTS["live"]))
+            self.assertIsNotNone(self.ui.live_cam)
+            self.assertEqual((self.ui.live_cam.w, self.ui.live_cam.h), (480, 320))
+            self.ui.advance()
+            self.assertIsNotNone(self.ui.live_frame)
+            self.assertEqual((self.ui.live_frame.width(), self.ui.live_frame.height()), (480, 320))
+            time.sleep(0.02)
+            self.ui.advance()
+            self.assertGreater(self.ui.live_fps, 0.0)
+            cam = self.ui.live_cam
+            self._tap(_center(pet_main.TAB_RECTS["home"]))
+            self.assertEqual(self.ui.view, "home")
+            self.assertTrue(cam.closed, "离开画面页必须关闭相机")
+            self.assertIsNone(self.ui.live_frame)
+            self.assertIsNone(self.ui.live_cam)
+
+        # 480×320 打开失败时回退 640×480，帧自动缩放到 480×320 展示
+        class FallbackCamMod:
+            made = []
+
+            @staticmethod
+            def Camera(w, h):
+                if (w, h) == (480, 320):
+                    raise RuntimeError("busy")
+                cam = _FakeCam(640, 480)
+                FallbackCamMod.made.append(cam)
+                return cam
+
+        with mock.patch.object(pet_main, "M_CAMERA", FallbackCamMod):
+            self.ui.switch_view("live")
+            self.assertIsNotNone(self.ui.live_cam)
+            self.assertEqual((self.ui.live_cam.w, self.ui.live_cam.h), (640, 480))
+            self.ui.advance()
+            self.assertEqual((self.ui.live_frame.width(), self.ui.live_frame.height()), (480, 320))
+            self.assertEqual(FallbackCamMod.made[0].reads, 1)
+            self.ui.switch_view("home")
+            self.assertTrue(FallbackCamMod.made[0].closed)
+
+    def test_51_chat_messages_history_scroll_clear_and_chips(self):
+        self.ui.view = "chat"
+        # 首次 status 里的 history 回填气泡流
+        hist = [
+            {"role": "user", "content": "你好呀", "ts": time.time() - 30},
+            {"role": "assistant", "content": "主人你好！今天也要开心哦～", "ts": time.time() - 28},
+        ]
+        self.ui._inbox.put(("status", {
+            "ok": True, "pet": dict(self.ui.pet), "bridge": {}, "ai": {}, "pending": [],
+            "history": hist, "last_reply": None, "ts": time.time(),
+        }))
+        self.ui.advance()
+        self.assertEqual([m["role"] for m in self.ui.chat_messages], ["user", "pet"])
+        self.assertEqual(self.ui.chat_messages[1]["text"], "主人你好！今天也要开心哦～")
+        # 后续 status 不再重复回填
+        self.ui._inbox.put(("status", {"ok": True, "pet": dict(self.ui.pet), "bridge": {}, "ai": {}, "pending": [], "history": hist, "ts": time.time()}))
+        self.ui.advance()
+        self.assertEqual(len(self.ui.chat_messages), 2)
+
+        # 追加多条长消息 → 可滚动
+        for i in range(6):
+            self.ui._push_chat("user", f"第 {i} 条：" + "这是一段比较长的测试消息，用来确认气泡会自动换行并且可以翻页。" * 2)
+            self.ui._push_chat("pet", f"收到第 {i} 条，我来帮你看看。" + "好的，马上处理，请稍等片刻。" * (i + 1))
+        items, total = self.ui._chat_layout()
+        self.assertEqual(len(items), 14)
+        self.assertGreater(total, 240)
+        self.assertGreater(self.ui._chat_max_scroll(), 0)
+
+        self._tap(_center(pet_main.RECTS["chat_page_up"]))
+        self.assertGreater(self.ui.chat_scroll, 0)
+        self._tap(_center(pet_main.RECTS["chat_latest"]))
+        self.assertEqual(self.ui.chat_scroll, 0)
+        self._tap(_center(pet_main.RECTS["chat_page_up"]))
+        self._tap(_center(pet_main.RECTS["chat_page_down"]))
+        self.assertEqual(self.ui.chat_scroll, 0)
+        self.assertEqual(self.ui._last_pet_text().startswith("收到第 5 条"), True)
+        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+
+        # 清空
+        self._tap(_center(pet_main.RECTS["chat_clear"]))
+        self.assertEqual(self.ui.chat_messages, [])
+        self.assertEqual(self.ui._chat_max_scroll(), 0)
+
+        # 快捷指令 chips 与默认对话回路
+        self._tap(_center(pet_main.RECTS["chip_status"]))
+        self._flush()
+        self.assertTrue(any(c.get("op") == "chat" and c.get("text") == "看看系统状态" for c in self.calls))
+        self.assertEqual(self.ui.chat_messages[0], {**self.ui.chat_messages[0], "role": "user", "text": "看看系统状态"})
+        self.assertEqual(self.ui.chat_messages[-1]["role"], "pet")
+        self.assertEqual(self.ui.chat_messages[-1]["text"], "好耶")
+        self._tap(_center(pet_main.RECTS["chip_photo"]))
+        self._flush()
+        self.assertTrue(any(c.get("op") == "capture" for c in self.calls))
+        self._tap(_center(pet_main.RECTS["chip_social"]))
+        self._flush()
+        self.assertTrue(any(c.get("op") == "social" for c in self.calls))
+        self._tap(_center(pet_main.RECTS["chip_vision"]))
+        self._flush()
+        self.assertTrue(any(c.get("op") == "vision_start" for c in self.calls))
+
+        # 重复 message_id 不重复入气泡
+        before = len(self.ui.chat_messages)
+        self.ui.message_id = "dup-1"
+        self.ui._handle_reply_message("只记一次", "local_reflex", "dup-1")
+        self.ui._handle_reply_message("只记一次", "local_reflex", "dup-1")
+        self.assertEqual(len(self.ui.chat_messages), before + 1)
+
+    def test_52_tools_view_cards_hits_run_delete_and_pager(self):
+        tools = [
+            {"id": "t1", "name": "查温度", "description": "读取 CPU 温度", "command": "cat /sys/class/thermal/thermal_zone0/temp", "run_count": 3},
+            {"id": "t2", "name": "看看磁盘", "description": "", "command": "df -h /root", "run_count": 0},
+            {"id": "t3", "name": "回声", "description": "重复参数", "command": "echo {args}", "run_count": 9},
+        ]
+        self.ui.pet["custom_tools"] = list(tools)
+        self.ui.view = "tools"
+        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+
+        # 第 0 页第 0 张：运行
+        self._tap(_center((418, 80 + 11, 82, 44)))
+        self._flush()
+        run_call = [c for c in self.calls if c.get("op") == "tool_run"]
+        self.assertEqual(run_call[-1].get("name"), "t1")
+        self.assertTrue(any(m["text"] == "好耶" for m in self.ui.chat_messages))
+
+        # 第 0 页第 1 张（cy=152）：删除
+        self._tap(_center((506, 152 + 11, 48, 44)))
+        self._flush()
+        del_call = [c for c in self.calls if c.get("op") == "tool_remove"]
+        self.assertEqual(del_call[-1].get("name"), "t2")
+
+        # 翻页：3 条 → 2 页；上页不越界
+        self._tap(_center(pet_main.RECTS["tools_page_up"]))
+        self.assertEqual(self.ui.tools_page, 0)
+        self._tap(_center(pet_main.RECTS["tools_page_down"]))
+        self.assertEqual(self.ui.tools_page, 1)
+        # 第 1 页只剩 t3：点第 0 张运行应作用于 t3
+        self._tap(_center((418, 80 + 11, 82, 44)))
+        self._flush()
+        run_call = [c for c in self.calls if c.get("op") == "tool_run"]
+        self.assertEqual(run_call[-1].get("name"), "t3")
+        # 第 1 页卡片 1 为空位，点击不应触发请求
+        n_before = len(self.calls)
+        self._tap(_center((418, 152 + 11, 82, 44)))
+        self.assertEqual(len(self.calls), n_before)
+        self._tap(_center(pet_main.RECTS["tools_page_down"]))
+        self.assertEqual(self.ui.tools_page, 1)
+        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+
+        # 空工具箱与结果回填
+        self.ui.pet["custom_tools"] = []
+        self.ui.tools_page = 0
+        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+        self.ui._inbox.put(("result", "删除工具", {"ok": True, "reply": "已删除", "tools": tools[:2]}, None))
+        self.ui.advance()
+        self.assertEqual([t["name"] for t in self.ui.pet["custom_tools"]], ["查温度", "看看磁盘"])
+        self.assertTrue(any(m["text"] == "已删除" for m in self.ui.chat_messages))
+
+    def test_53_schedule_view_hits_quick_add_and_describe(self):
+        now = time.mktime((2026, 12, 23, 7, 30, 0, 0, 0, -1))
+        self.assertIn("每天 08:00", pet_main.describe_schedule_local({"kind": "daily", "time": "08:00", "next_ts": now + 1800, "enabled": True}, now=now))
+        self.assertIn("每 30 分钟", pet_main.describe_schedule_local({"kind": "interval", "every_min": 30, "next_ts": now + 600, "enabled": True}, now=now))
+        once_txt = pet_main.describe_schedule_local({"kind": "once", "next_ts": now + 125, "enabled": True}, now=now)
+        self.assertIn("02:05 后一次", once_txt)
+        self.assertTrue(pet_main.describe_schedule_local({"kind": "daily", "time": "08:00", "next_ts": now, "enabled": False}, now=now).startswith("已暂停"))
+
+        scheds = [
+            {"id": "s1", "title": "喝水", "kind": "daily", "time": "08:00", "enabled": True, "next_ts": now + 1800, "run_count": 2},
+            {"id": "s2", "title": "起来活动一下", "kind": "interval", "every_min": 30, "enabled": True, "next_ts": now + 600, "run_count": 5},
+            {"id": "s3", "title": "收衣服", "kind": "once", "enabled": False, "next_ts": now + 125, "run_count": 0},
+            {"id": "s4", "title": "第四页", "kind": "once", "enabled": True, "next_ts": now + 125, "run_count": 0},
+        ]
+        self.ui.pet["schedules"] = list(scheds)
+        self.ui.view = "sched"
+        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+        # 4 条 → 2 页
+        self._tap(_center(pet_main.RECTS["sched_page_down"]))
+        self.assertEqual(self.ui.sched_page, 1)
+        self._tap(_center(pet_main.RECTS["sched_page_up"]))
+        self.assertEqual(self.ui.sched_page, 0)
+
+        # 第 0 张 cy=80：开关（True→False）
+        self._tap(_center((398, 80 + 11, 86, 44)))
+        self._flush()
+        tg = [c for c in self.calls if c.get("op") == "schedule_toggle"]
+        self.assertEqual((tg[-1].get("id"), tg[-1].get("enabled")), ("s1", False))
+        # 第 0 张：删除
+        self._tap(_center((492, 80 + 11, 50, 44)))
+        self._flush()
+        rm = [c for c in self.calls if c.get("op") == "schedule_remove"]
+        self.assertEqual(rm[-1].get("id"), "s1")
+        # 第 2 张 cy=224：开关（enabled=False → True）
+        self._tap(_center((398, 224 + 11, 86, 44)))
+        self._flush()
+        tg = [c for c in self.calls if c.get("op") == "schedule_toggle"]
+        self.assertEqual((tg[-1].get("id"), tg[-1].get("enabled")), ("s3", True))
+
+        # 快速添加 chips
+        self._tap(_center(pet_main.RECTS["sched_chip1"]))
+        self._flush()
+        self._tap(_center(pet_main.RECTS["sched_chip2"]))
+        self._flush()
+        self._tap(_center(pet_main.RECTS["sched_chip3"]))
+        self._flush()
+        adds = [c for c in self.calls if c.get("op") == "schedule_add"]
+        self.assertEqual(len(adds), 3)
+        self.assertEqual((adds[0].get("kind"), adds[0].get("after_min"), adds[0].get("title")), ("once", 1, "喝水"))
+        self.assertEqual((adds[1].get("kind"), adds[1].get("every_min")), ("interval", 30))
+        self.assertEqual((adds[2].get("kind"), adds[2].get("time")), ("daily", "08:00"))
+
+        # 后台结果回写 schedules（状态轮询/操作结果即时刷新卡片）
+        new_list = [dict(scheds[1], enabled=False)]
+        self.ui._inbox.put(("result", "添加定时", {"ok": True, "reply": "已暂停", "schedules": new_list}, None))
+        self.ui.advance()
+        self.assertEqual(self.ui.pet["schedules"], new_list)
+
+        # 空列表渲染
+        self.ui.pet["schedules"] = []
+        self.ui.sched_page = 0
+        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+
+    def test_54_live_snap_ask_and_close_flow(self):
+        from unittest import mock
+
+        tmp = Path(tempfile.mkdtemp(prefix="pineapet_live_"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        self.ui.view = "live"
+        self.ui.live_cam = _FakeCam(480, 320)
+        self.ui.advance()
+        self.assertIsNotNone(self.ui.live_frame)
+        self.ui.live_cam.closed = True
+        self.ui.live_cam = None  # 冻结当前帧，避免 advance 再覆盖
+
+        with mock.patch.object(pet_main, "CAPTURE_DIR", str(tmp / "captures")):
+            # 拍一张：存到本机 captures/live_<ts>.jpg，并提示
+            self._tap(_center(pet_main.RECTS["live_snap"]))
+            self.assertTrue(self.ui._live_snap_path.startswith(str(tmp / "captures")))
+            self.assertTrue(os.path.isfile(self.ui._live_snap_path))
+            raw = Path(self.ui._live_snap_path).read_bytes()
+            self.assertTrue(raw[:2] == b"\xff\xd8" and raw[-2:] == b"\xff\xd9", "应保存为有效 JPEG")
+            self.assertIn("已存本机", self.ui.live_note)
+            self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+
+            # 问问宠物：走 vision_frame 且带上刚保存的帧路径
+            self._tap(_center(pet_main.RECTS["live_ask"]))
+            self._flush()
+            vf = [c for c in self.calls if c.get("op") == "vision_frame"]
+            self.assertEqual(len(vf), 1)
+            self.assertEqual(vf[0].get("photo_path"), self.ui._live_snap_path)
+            self.assertIn("question", vf[0])
+            self.assertTrue(any(m["text"] == "好耶" for m in self.ui.chat_messages))
+
+            # 无画面时点拍一张：给出提示而不是崩
+            self.ui.live_frame = None
+            self.ui._live_snap_path = ""
+            self._tap(_center(pet_main.RECTS["live_snap"]))
+            self.assertIn("还没准备好", self.ui.live_note)
+
+        # 关闭按钮返回陪伴页
+        self._tap(_center(pet_main.RECTS["live_close"]))
+        self.assertEqual(self.ui.view, "home")
+
+        # 错误态渲染
+        self.ui.view = "live"
+        self.ui.live_err = "摄像头暂不可用：RuntimeError（可能有别的应用在占用）"
+        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+
+    def test_55_base_cache_only_used_on_home_view(self):
+        from unittest import mock
+
+        calls = []
+        orig = pet_main.PetApp._get_cached_base
+
+        def spy(self, *a, **kw):
+            calls.append(self.view)
+            return orig(self, *a, **kw)
+
+        with mock.patch.object(pet_main.PetApp, "_get_cached_base", spy):
+            for view in ("home", "chat", "live", "tools", "sched"):
+                self.ui.view = view
+                self.ui.live_cam = None
+                self.ui.live_frame = None
+                dst = preview_mock.MockImageModule.Image(640, 480)
+                dst.to_jpeg = lambda *a, **kw: b""
+                self.ui.render(dst)
+        self.assertEqual(calls, ["home"], "离屏底板缓存只用于陪伴页，其余视图必须直绘")
+        self.assertEqual(self.ui.view, "sched")
 
 
 if __name__ == "__main__":

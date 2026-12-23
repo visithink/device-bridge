@@ -1,9 +1,5 @@
 # DeviceBridge：两台 MaixCAM2 同步互调工具
 
-> 作者：**刘平** · 独立开发者 ｜ GitHub: <https://github.com/visithink/device-bridge> ｜ Gitee: <https://gitee.com/1062752411/device-bridge>
->
-> 演示视频：[`docs/devicebridge-demo.mp4`](docs/devicebridge-demo.mp4)
-
 让两块 MaixCAM2 像调用本地函数一样同步调用对方设备上的工具，支持两种连接方式：
 
 - **同网直连（推荐）**：两块板连接同一个 Wi-Fi/热点并可互相访问时，板端 Agent 直接调用对端，**不需要电脑 Hub、SSH 隧道，也不需要在电脑上常驻任何程序**。
@@ -12,18 +8,6 @@
 现在提供**板端可视化应用**：装到两块板子的首页后，直接点按钮或按住麦克风说中文（如“测试一下”“看下系统信息”“拍张照片”“开灯”），即可同步调用对端工具，不用再敲命令。
 
 还支持**AI 对话互通**：每块板可配置一个 OpenAI 兼容的 AI 助手，点「AI互聊」让两个 AI 助手自动交替对话 2 轮，或按住麦克风说“问对端AI：你好”，把问题经直连发给对端 AI 并显示回复。
-
-## 界面预览
-
-| AI 互聊 · 2 轮完成 | 语音问对端 AI |
-| --- | --- |
-| ![AI 互聊](docs/images/ai-auto-demo.png) | ![语音问对端 AI](docs/images/ai-voice-reply.png) |
-
-**联动桌面灵宠「松果灵宠」（`pineapet`）**——住在板子里的桌面宠物 Agent：可成长进化、语音对话、用 root 工具帮你干活（高危操作必须屏幕确认）、跨板宠物串门互动，并能与设备桥双向跳转（详见 [`pineapet/README.md`](pineapet/README.md)）：
-
-| 灵宠主界面（形态/成长/四维） | 抚摸爱心与说话气泡 |
-| --- | --- |
-| ![松果灵宠主界面](docs/images/pet-main.jpg) | ![抚摸互动](docs/images/pet-pat.jpg) |
 
 ## 同网直连模式（推荐，不需要中继 PC）
 
@@ -36,10 +20,10 @@
 
 ```powershell
 # 情况 A：电脑也在同一个 Wi-Fi/热点，直接用两块板的局域网 IP
-python -B dbridge/cli.py direct-init --a-host <板A局域网IP> --b-host <板B局域网IP>
+python -B device_bridge/dbridge/cli.py direct-init --a-host <板A局域网IP> --b-host <板B局域网IP>
 
 # 情况 B：电脑通过 USB 登录两块板，但两块板通过手机热点互通
-python -B dbridge/cli.py direct-init --a-host 10.145.25.1 --b-host <板B的USB地址> --a-lan <板A的热点IP> --b-lan <板B的热点IP>
+python -B device_bridge/dbridge/cli.py direct-init --a-host 10.145.25.1 --b-host <板B的USB地址> --a-lan <板A的热点IP> --b-lan <板B的热点IP>
 ```
 
 - `--a-host` / `--b-host`：电脑 SSH 登录板子的地址（USB 或局域网地址）。
@@ -51,7 +35,7 @@ python -B dbridge/cli.py direct-init --a-host 10.145.25.1 --b-host <板B的USB�
 ### 2. 一键下发并安装应用（不启动 Hub）
 
 ```powershell
-python -B dbridge/cli.py direct-setup --config .maixpy/device_bridge.direct.json
+python -B device_bridge/dbridge/cli.py direct-setup --config .maixpy/device_bridge.direct.json
 ```
 
 `direct-setup` 会依次完成：给两块板下发直连模式 Agent（`bind: 0.0.0.0`、写入对端 `peers` 地址与 `allowed_callers`，并带上默认的 `ai` 助手配置）并启动 → 安装板端「设备桥」应用。**之后日常使用不需要电脑，也不需要 `up`。**
@@ -59,7 +43,7 @@ python -B dbridge/cli.py direct-setup --config .maixpy/device_bridge.direct.json
 ### 3. 配置 AI 助手个人 Key（使用 AI 对话互通时需要）
 
 ```powershell
-python -B dbridge/cli.py set-ai-key --config .maixpy/device_bridge.direct.json --device all
+python -B device_bridge/dbridge/cli.py set-ai-key --config .maixpy/device_bridge.direct.json --device all
 ```
 
 命令会在终端用**不回显**方式提示输入个人 API Key，写入两台板子的 `/root/devicebridge/ai.key`（权限 0600），**不打印 Key，也不把 Key 写进 agent.json 或日志**。Key 可随时重跑本命令覆盖，不需要重新 deploy。
@@ -91,19 +75,19 @@ python -B dbridge/cli.py set-ai-key --config .maixpy/device_bridge.direct.json -
 同网直连模式：
 
 ```powershell
-python -B dbridge/cli.py direct-setup --config .maixpy/device_bridge.direct.json
+python -B device_bridge/dbridge/cli.py direct-setup --config .maixpy/device_bridge.direct.json
 ```
 
 电脑中继模式：
 
 ```powershell
-python -B dbridge/cli.py setup --config .maixpy/device_bridge.json
+python -B device_bridge/dbridge/cli.py setup --config .maixpy/device_bridge.json
 ```
 
 两种模式都会完成：
 
 1. 把 `dbridge` Agent 下发到两块板并启动（`deploy --device all`）；
-2. 把 `app/` 安装到两块板的 `/maixapp/apps/device_bridge/` 并刷新首页（`install-app --device all`）；
+2. 把 `device_bridge/app/` 安装到两块板的 `/maixapp/apps/device_bridge/`，并运行 `gen_app_info.py` 刷新首页（`install-app --device all`）；
 3. 仅中继模式会执行第 3 步：在电脑后台启动 Hub 与 SSH 隧道（`up`），关闭终端后仍保持运行；直连模式到此结束，不需要电脑常驻。
 
 完成后在板子首页点「设备桥」图标即可打开应用；中继模式可用电脑端 `status` 查看状态、`down` 停止后台 Hub。
@@ -111,7 +95,7 @@ python -B dbridge/cli.py setup --config .maixpy/device_bridge.json
 ### 应用界面能做什么
 
 - 顶部状态灯：`本机 A`、`链路`（中继模式显示 `中继 PC`）、`对端 B`，绿色在线 / 红色离线 / 黄色检测中。顶栏还新增琥珀色「宠物」胶囊按钮，点击直接跳到「松果灵宠」应用。
-- 右侧 7 个按钮：`测试`、`信息`、`拍照`、`刷新`、`开灯`、`关灯`、`AI互聊`；拍照会把对端画面显示在左侧。
+- **2.0 小屏布局（面向 640×480 触屏）**：左侧预览卡放大到 368×222、结果卡精简为 122 高；右侧单列操作区：`按住说话` 212×96 → `AI 互聊 ›` 主按钮 212×62 → 2×2 功能键（`测试`/`信息`/`拍照`/`刷新` 各 102×56，上下两排）→ 单键 `补光灯` 212×46（圆点指示开关状态，点按一次切换，失败自动回滚）→ `退出应用` 212×40。所有主操作热区高度 ≥46px，且热区两两不重叠；`device_bridge/tools/render_preview.py` 可在电脑端渲染 4 个状态的真实界面预览（`tools/previews/db_ui_contact_sheet.png`）。
 - AI 对话互通：
   - 点「AI互聊」：本端 AI 先生成一句开场白，经直连发给对端 `ai.chat`，对端 AI 回复后再来回 2 轮，最终显示 `AI 互聊完成 · 2 轮` 和对端最后一句回复。
   - 按住麦克风说“问对端AI：你好”：本端离线语音识别出文字后，经直连调用对端 AI，在「最近操作」显示 `对端 b 的 AI 回复` 与回复内容；本机保留最近 8 条问答上下文，可接着说“再来一次”重复上一问。
@@ -141,26 +125,26 @@ python -B dbridge/cli.py setup --config .maixpy/device_bridge.json
 
 ```powershell
 # 只更新板端 Agent（直连模式把配置路径换成 .maixpy/device_bridge.direct.json）
-python -B dbridge/cli.py deploy --config .maixpy/device_bridge.json --device a
+python -B device_bridge/dbridge/cli.py deploy --config .maixpy/device_bridge.json --device a
 
-# 只更新板端可视化应用（例如修改了 app/）
-python -B dbridge/cli.py install-app --config .maixpy/device_bridge.json --device a
+# 只更新板端可视化应用（例如修改了 device_bridge/app/）
+python -B device_bridge/dbridge/cli.py install-app --config .maixpy/device_bridge.json --device a
 
 # 电脑后台 Hub（仅中继模式）
-python -B dbridge/cli.py up --config .maixpy/device_bridge.json
-python -B dbridge/cli.py status --config .maixpy/device_bridge.json
-python -B dbridge/cli.py down --config .maixpy/device_bridge.json
+python -B device_bridge/dbridge/cli.py up --config .maixpy/device_bridge.json
+python -B device_bridge/dbridge/cli.py status --config .maixpy/device_bridge.json
+python -B device_bridge/dbridge/cli.py down --config .maixpy/device_bridge.json
 ```
 
 ## 与松果灵宠（PineaPet）联动
 
-「松果灵宠」（应用 id `pineapet`，位于本仓库根目录 [`pineapet/`](pineapet/) 子目录）是跑在 `dbridge` 常驻 Agent 之上的桌面宠物 Agent：宠物成长状态、长期记忆、16 个本机 `root` 工具和 LLM Function Calling 循环都放在后台 `PetEngine` 中；前台 `pineapet` 应用只负责绘制界面、触摸和按住说话。详细玩法、进化表、权限矩阵与真机验收清单见 [`pineapet/README.md`](pineapet/README.md)。
+「松果灵宠」（应用 id `pineapet`，位于开发包根目录 `pineapet/`）是跑在 `dbridge` 常驻 Agent 之上的桌面宠物 Agent：宠物成长状态、长期记忆、16 个本机 `root` 工具和 LLM Function Calling 循环都放在后台 `PetEngine` 中；前台 `pineapet` 应用只负责绘制界面、触摸和按住说话。详细玩法、进化表、权限矩阵与真机验收清单见 [`pineapet/README.md`](../pineapet/README.md)。
 
 ### 双向应用跳转
 
 - `device_bridge` → `pineapet`：顶栏「宠物」按钮或语音指令 `open_pet`；`BridgeApp` 在 `run()` 的 `finally` 中关闭麦克风/触摸/屏幕、恢复 `ai_isp`、释放 `busy` 后才调用 `app.switch_app("pineapet")`（官方 `switch_app` 只设置退出标志并由 launcher 接力，必须放在资源释放之后）。
 - `pineapet` → `device_bridge`：宠物界面 `[设备桥]` 按钮或说「设备桥」，同样在 `finally` 释放硬件与 `busy` 后调用 `app.switch_app("device_bridge")`。
-- 多板部署前请在配置文件中填写两块实体板各自可达的局域网 IP（详见 `pineapet/README.md` 第 5 节）。
+- 注意：`.maixpy/device_bridge.direct.dev.json` 里的 `devices.b.ssh.host` 目前是早期本机模拟遗留的 `127.0.0.1`，接两块实体板前请先改成真实板 B 的局域网 IP（详见 `pineapet/README.md` 第 5 节）。
 
 ### 后台新增接口与工具
 
@@ -168,7 +152,7 @@ python -B dbridge/cli.py down --config .maixpy/device_bridge.json
 - **localhost 宠物控制接口（仅 `127.0.0.1` / `::1`）**：`GET /pet/status`、`GET /pet/events`、`POST /pet/action`（前台 `pineapet` 使用）；`POST /harness/local/pet_status|pet_care|pet_social` 专供本机 O5 Harness 自定义 HTTP 工具使用（返回纯文本，只开放看状态、照顾和社交，**不开放 shell**），用以下命令生成可合并进 `/root/o5_config.json` 的配置片段：
 
   ```bash
-  python -B dbridge/cli.py pet-harness-config --config .maixpy/device_bridge.direct.json --device a
+  python -B device_bridge/dbridge/cli.py pet-harness-config --config .maixpy/device_bridge.direct.dev.json --device a
   ```
 
 - **权限与隐私边界**：
@@ -179,9 +163,9 @@ python -B dbridge/cli.py down --config .maixpy/device_bridge.json
 ### 一起部署（需先把开发板退回首页）
 
 ```powershell
-python -B dbridge/cli.py deploy --config .maixpy/device_bridge.direct.json --device all
-python -B dbridge/cli.py install-app --config .maixpy/device_bridge.direct.json --device all
-python -B pineapet/tools/install_app.py --config .maixpy/device_bridge.direct.json --device all
+python -B device_bridge/dbridge/cli.py deploy --config .maixpy/device_bridge.direct.dev.json --device all
+python -B device_bridge/dbridge/cli.py install-app --config .maixpy/device_bridge.direct.dev.json --device all
+python -B pineapet/tools/install_app.py --config .maixpy/device_bridge.direct.dev.json --device all
 ```
 
 ## 架构
@@ -215,50 +199,40 @@ python -B pineapet/tools/install_app.py --config .maixpy/device_bridge.direct.js
 ## 目录
 
 ```
-app/
-  main.py      板端可视化应用：640×480 触控 UI、本地 SenseVoice 语音、自然语言指令解析、Agent 自动拉起、顶栏「宠物」跳转
-  app.yaml     应用元信息（id: device_bridge，中文名“设备桥”）
-  icon.png     首页图标（160×160）
-dbridge/
-  common.py    常量、HMAC 鉴权、ReplayCache、HTTP 客户端、Schema 校验、JSONL 日志
-  tools.py     板端/本地工具实现（ping / sys.info / led.set / camera.capture / ai.chat + 测试工具）
-  agent.py     板端 Agent：/health /tools /stats /call /harness/<alias> /ai/chat /ui/status（本机接口仅 127.0.0.1）；支持 Hub 与同网直连
-  hub.py       电脑 Hub（中继模式）：路由、ACL、环路/深度保护、超时预算、统计与日志
-  client.py    BridgeClient：从电脑或工具内部调用 Hub
-  tunnels.py   基于 OpenSSH 的 -L / -R 隧道管理（中继模式）
-  cli.py       命令行入口（direct-init/direct-setup/init/deploy/install-app/set-ai-key/up/down/status/setup/pet-harness-config/...）
-  pet_state.py 松果灵宠成长/四维/技能/好友/社交/记忆/幂等持久化
-  pet_policy.py 松果灵宠 shell/GPIO/删除/密钥路径策略与脱敏
-  pet_board.py  松果灵宠 root 板级执行器（shell/fs/process/sys/led/gpio/camera/vision/tts/apps）
-  pet_llm.py    松果灵宠 16 个工具 schema、提示词构建与 OpenAI 兼容工具调用解析
-  pet_agent.py  松果灵宠 PetEngine（Function Calling 循环、本地反射、屏幕 HITL、tick 与事件流）
-  pet_bridge.py 松果灵宠 pet.* 跨板签名工具与 localhost /pet/*、/harness/local/* 处理
-pineapet/                桌面宠物「松果灵宠」前台应用（安装到 /maixapp/apps/pineapet）
-  app/main.py            前台 MaixPy 应用（深海军蓝卡片 UI、离屏底板缓存、本地离线语音、触摸交互）
-  app/app.yaml           应用元信息（id: pineapet，中文名「松果灵宠」，version 1.1.0）
-  app/icon.png           新版松果精灵首页图标
-  app/assets/            72 张预合成角色场景插画（4 形态 × 9 表情 × 2 呼吸帧）+ bg.jpg + badge.png
-  tools/install_app.py   安装/卸载/查询脚本（支持 assets 原子安装与回滚，--device a/b/all，--dry-run）
-  tools/make_assets.py   电脑端角色场景插画与图标生成器（PIL 3 倍超采样）
-  test_pet_ui.py         前台 UI/联动/素材缓存/安装器仿真测试（25 项）
-test_local.py       电脑单机双实例自测：Hub 中继模式（13 项）
-test_direct.py      同网直连模式自测：双 Agent 直连互调（8 项）
-test_ai.py          AI 对话互通自测：mock OpenAI 兼容服务、ai.chat、/ai/chat、Key 权限与错误（6 项）
-test_app_logic.py   板端应用纯逻辑自测（自然语言解析、AI 对话、结果格式化，25 项）
-test_pet.py         松果灵宠后台内核、权限/HITL、LLM 循环与双 Agent HTTP 互调自测（34 项）
-docs/
-  images/             真机界面截图（含松果灵宠界面）
-  devicebridge-demo.mp4  演示视频
+device_bridge/
+  app/
+    main.py      板端可视化应用：640×480 触控 UI、本地 SenseVoice 语音、自然语言指令解析、Agent 自动拉起
+    app.yaml     应用元信息（id: device_bridge，中文名“设备桥”）
+    icon.png     首页图标（160×160）
+  dbridge/
+    common.py    常量、HMAC 鉴权、ReplayCache、HTTP 客户端、Schema 校验、JSONL 日志
+    tools.py     板端/本地工具实现（ping / sys.info / led.set / camera.capture / ai.chat + 测试工具）
+    agent.py     板端 Agent：/health /tools /stats /call /harness/<alias> /ai/chat /ui/status（本机接口仅 127.0.0.1）；支持 Hub 与同网直连
+    hub.py       电脑 Hub（中继模式）：路由、ACL、环路/深度保护、超时预算、统计与日志
+    client.py    BridgeClient：从电脑或工具内部调用 Hub
+    tunnels.py   基于 OpenSSH 的 -L / -R 隧道管理（中继模式）
+    cli.py       命令行入口（direct-init/direct-setup/init/deploy/install-app/set-ai-key/up/down/status/setup/pet-harness-config/...）
+    pet_state.py 松果灵宠成长/四维/技能/好友/社交/记忆/幂等持久化
+    pet_policy.py 松果灵宠 shell/GPIO/删除/密钥路径策略与脱敏
+    pet_board.py  松果灵宠 root 板级执行器（shell/fs/process/sys/led/gpio/camera/vision/tts/apps）
+    pet_llm.py    松果灵宠 16 个工具 schema、提示词构建与 OpenAI 兼容工具调用解析
+    pet_agent.py  松果灵宠 PetEngine（Function Calling 循环、本地反射、屏幕 HITL、tick 与事件流）
+    pet_bridge.py 松果灵宠 pet.* 跨板签名工具与 localhost /pet/*、/harness/local/* 处理
+  test_local.py       电脑单机双实例自测：Hub 中继模式（13 项）
+  test_direct.py      同网直连模式自测：双 Agent 直连互调（8 项）
+  test_ai.py          AI 对话互通自测：mock OpenAI 兼容服务、ai.chat、/ai/chat、Key 权限与错误（6 项）
+  test_app_logic.py   板端应用纯逻辑自测（自然语言解析、AI 对话、结果格式化、2.0 小屏热区与补光单键，31 项）
+  test_pet.py         松果灵宠后台内核、权限/HITL、LLM 循环、定时/工具/画面问答与双 Agent HTTP 互调自测（40 项）
 ```
 
 ## 快速开始（电脑中继模式：两块板不同网时使用）
 
-以下命令在仓库根目录执行。
+以下命令在开发包根目录 `D:\workspace\MinCPM\PineaCAM-开发包\开发包` 执行。
 
 ### 1. 生成配置
 
 ```powershell
-python -B dbridge/cli.py init --a-host <板A地址> --b-host <板B地址>
+python -B device_bridge/dbridge/cli.py init --a-host <板A地址> --b-host <板B地址>
 ```
 
 生成 `.maixpy/device_bridge.json`（含随机 token，权限 0600）。默认：
@@ -272,9 +246,9 @@ python -B dbridge/cli.py init --a-host <板A地址> --b-host <板B地址>
 ### 2. 下发并启动板端 Agent
 
 ```powershell
-python -B dbridge/cli.py deploy --config .maixpy/device_bridge.json
+python -B device_bridge/dbridge/cli.py deploy --config .maixpy/device_bridge.json
 # 只部署某一台：
-python -B dbridge/cli.py deploy --device a
+python -B device_bridge/dbridge/cli.py deploy --device a
 ```
 
 会把 `dbridge` 代码经 SSH tar 流解包到板上 `/root/devicebridge/`，写 `/root/devicebridge/agent.json`（0600），
@@ -284,10 +258,10 @@ python -B dbridge/cli.py deploy --device a
 
 ```powershell
 # 推荐：后台启动，关闭终端不会停
-python -B dbridge/cli.py up --config .maixpy/device_bridge.json
+python -B device_bridge/dbridge/cli.py up --config .maixpy/device_bridge.json
 
 # 或前台运行（调试用）
-python -B dbridge/cli.py hub --config .maixpy/device_bridge.json
+python -B device_bridge/dbridge/cli.py hub --config .maixpy/device_bridge.json
 ```
 
 > 装好板端可视化应用后，日常只需保证电脑后台 Hub 在运行（`up` / `status` / `down`）。
@@ -296,14 +270,14 @@ python -B dbridge/cli.py hub --config .maixpy/device_bridge.json
 
 ```powershell
 # 设备列表 / 工具清单 / 连通性
-python -B dbridge/cli.py devices --config .maixpy/device_bridge.json
-python -B dbridge/cli.py tools --config .maixpy/device_bridge.json --target a
-python -B dbridge/cli.py ping --config .maixpy/device_bridge.json --target a --message hi
+python -B device_bridge/dbridge/cli.py devices --config .maixpy/device_bridge.json
+python -B device_bridge/dbridge/cli.py tools --config .maixpy/device_bridge.json --target a
+python -B device_bridge/dbridge/cli.py ping --config .maixpy/device_bridge.json --target a --message hi
 
 # 同步调用工具
-python -B dbridge/cli.py call --config .maixpy/device_bridge.json --target a --tool sys.info
-python -B dbridge/cli.py call --config .maixpy/device_bridge.json --target a --tool led.set --args '{"on": true}'
-python -B dbridge/cli.py call --config .maixpy/device_bridge.json --target a --tool camera.capture --args '{"width": 320, "quality": 70, "inline": false}' --timeout-ms 15000
+python -B device_bridge/dbridge/cli.py call --config .maixpy/device_bridge.json --target a --tool sys.info
+python -B device_bridge/dbridge/cli.py call --config .maixpy/device_bridge.json --target a --tool led.set --args '{"on": true}'
+python -B device_bridge/dbridge/cli.py call --config .maixpy/device_bridge.json --target a --tool camera.capture --args '{"width": 320, "quality": 70, "inline": false}' --timeout-ms 15000
 ```
 
 ### 5. 板 A 主动调板 B（Harness 自定义工具）
@@ -313,7 +287,7 @@ python -B dbridge/cli.py call --config .maixpy/device_bridge.json --target a --t
 生成可直接粘贴到 O5 Harness 配置（`~/.o5-harness/config.json` 的 `customTools`）的片段：
 
 ```powershell
-python -B dbridge/cli.py harness-config --config .maixpy/device_bridge.json --device a
+python -B device_bridge/dbridge/cli.py harness-config --config .maixpy/device_bridge.json --device a
 ```
 
 Harness 端点只接受来自板内 `127.0.0.1` 的请求，请求体就是目标工具的参数字典，返回目标工具结果的 JSON 文本：
@@ -367,12 +341,10 @@ ssh root@<板A地址> "curl -s -X POST http://127.0.0.1:17800/harness/b_ping -H 
 
 ## 自测与已完成的真机验证（2026-12-22）
 
-- **松果灵宠与联动本地自测（2026-12-23 新增）**：`python -B test_pet.py`（34 项）与 `python -B pineapet/test_pet_ui.py`（25 项）全部通过；连同上方设备桥测试共 **111 项**本地自动化测试全部通过（不连开发板、不访问云端）。
-- **松果灵宠板端真机验证（2026-12-23，板 A `10.145.25.1`）**：安装 `pineapet` v1.1.0 美化版（含 74 个素材文件），Run A 真机全链路 **16/16** 通过（真实录音本地 ASR、抚摸/喂食/睡觉交互、HITL `reboot` 弹窗隔离与取消、审批执行自建测试目录、本机拍照预览关闭、离线串门超时友好降级、退出完整释放 `busy`/`ai_isp`/麦克风）；离屏静态底板缓存使稳态帧率达 **33.0 FPS**；随后退出开发模式并在正常 `launcher_daemon` 下驻留灵宠成功。未触发云端识图上传与语音朗读（均由主人自行确认）。
-- 中继模式单机自测：`python -B test_local.py -v`，13 项全部通过（双向 relay、超时、busy、参数校验、ACL/鉴权、深度/环路、重放/篡改、Harness 代理、trace 日志、隧道命令形状）。
-- 同网直连模式单机自测：`python -B test_direct.py -v`，8 项全部通过（direct-init 配置生成、双 Agent 直连互调、`/ui/status` 链路状态、Harness 本地代理、嵌套 relay 环路/深度、超时、ACL/鉴权/防冒充、离线对端）。
-- AI 对话互通单测：`python -B test_ai.py -v`，6 项全部通过（direct-init AI 配置与 `b_ai_chat` Harness 超时；A/B 双向 `ai.chat` 与 history/系统提示词/请求头/model/max_tokens/stream；Harness 与 `/ai/chat`；缺 Key/错误 Key/权限过宽/未配置；超时/HTTP 500/非 JSON/非法 history；日志与结果不泄漏 Key）。
-- 板端应用逻辑自测：`python -B test_app_logic.py`，25 项全部通过（既有自然语言指令/否定词/工具别名/结果格式化/直连状态与文案，新增 AI 互聊指令、`parse_ai_message` 多种说法、AI 错误文案、AI payload 格式化、FakeAIClient 驱动的语音提问/history/repeat/空消息/错误、2 轮 AI 互聊 history 与最终状态、本地与对端 AI 错误、互聊重复）。
+- 中继模式单机自测：`python -B device_bridge/test_local.py -v`，13 项全部通过（双向 relay、超时、busy、参数校验、ACL/鉴权、深度/环路、重放/篡改、Harness 代理、trace 日志、隧道命令形状）。
+- 同网直连模式单机自测：`python -B device_bridge/test_direct.py -v`，8 项全部通过（direct-init 配置生成、双 Agent 直连互调、`/ui/status` 链路状态、Harness 本地代理、嵌套 relay 环路/深度、超时、ACL/鉴权/防冒充、离线对端）。
+- AI 对话互通单测：`python -B device_bridge/test_ai.py -v`，6 项全部通过（direct-init AI 配置与 `b_ai_chat` Harness 超时；A/B 双向 `ai.chat` 与 history/系统提示词/请求头/model/max_tokens/stream；Harness 与 `/ai/chat`；缺 Key/错误 Key/权限过宽/未配置；超时/HTTP 500/非 JSON/非法 history；日志与结果不泄漏 Key）。
+- 板端应用逻辑自测：`python -B device_bridge/test_app_logic.py`，25 项全部通过（既有自然语言指令/否定词/工具别名/结果格式化/直连状态与文案，新增 AI 互聊指令、`parse_ai_message` 多种说法、AI 错误文案、AI payload 格式化、FakeAIClient 驱动的语音提问/history/repeat/空消息/错误、2 轮 AI 互聊 history 与最终状态、本地与对端 AI 错误、互聊重复）。
 - 真机 AI 对话互通验证（2026-12-22，`maixcam2-943c` 经 USB `10.145.25.1` 作为板 A；电脑同时运行模拟 B Agent 与本地 mock OpenAI 兼容服务，使用测试假 Key；全程直连，不启动 Hub）：
   - 板 A `/health`：`mode: direct`、工具含 `ai.chat`、`peers: ["b"]`；本机 `POST /ai/chat` 返回 `device: a` 的 mock 回复；经 `harness/b_ai_chat` 调对端 AI 成功，带 2 条 history 的请求返回 `turns: 3`；mock 日志显示 4 次请求 `auth_ok: true`，分别按系统提示词识别为设备 a/b，Key 未出现在日志或响应中。
   - 新版应用（7 按钮）已安装到 `/maixapp/apps/device_bridge/`；helper 真机运行已安装 `main.py`（run `20261222-170611-e2e_ai`，`exit_code: 0`，`E2E_AI_PASS`）：合成触摸点「AI互聊」后依次显示 `AI 互聊 1/2 · 本端思考`、`AI 互聊 1/2 · 本端 AI`、`AI 互聊 2/2 · 本端 AI`，最终标题 `AI 互聊完成 · 2 轮`、正文为对端 AI 最后一句回复；随后本地 SenseVoice 模型 18.2 秒就绪并完成真实录音（0.52 秒 / 16640 字节，送入语音识别；E2E 为稳定复现把识别结果脚本化为“问对端AI：你好”），界面显示标题 `对端 b 的 AI 回复`、正文 `B方AI收到：你好`、`ai_history` 记录 2 条。
@@ -385,8 +357,8 @@ ssh root@<板A地址> "curl -s -X POST http://127.0.0.1:17800/harness/b_ping -H 
 ## 其他命令
 
 ```powershell
-python -B dbridge/cli.py stop --config .maixpy/device_bridge.json --device a
-python -B dbridge/cli.py logs --config .maixpy/device_bridge.json --device a
+python -B device_bridge/dbridge/cli.py stop --config .maixpy/device_bridge.json --device a
+python -B device_bridge/dbridge/cli.py logs --config .maixpy/device_bridge.json --device a
 ```
 
 ## 已知限制与后续

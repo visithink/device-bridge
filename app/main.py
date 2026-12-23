@@ -43,17 +43,23 @@ MAX_RECORD_SECONDS = 8.0
 MIN_RECORD_SECONDS = 0.32
 SAMPLE_RATE = 16000
 
-MIC_RECT = (414, 76, 212, 112)
-EXIT_RECT = (414, 386, 212, 34)
+# 2.0 小屏布局：右侧单列主操作区（主按钮 212×62、2×2 功能键 102×56、补光灯开关 212×46、退出 212×40），
+# 左侧预览放大到 368×222、结果卡精简为 122 高；所有可点热区高度 ≥40px（主操作 ≥46px）。
+RIGHT_X = 414
+RIGHT_W = 212
+MIC_RECT = (RIGHT_X, 76, RIGHT_W, 96)
+EXIT_RECT = (RIGHT_X, 426, RIGHT_W, 40)
 PET_BTN_RECT = (206, 16, 92, 32)
+PREVIEW_CARD_RECT = (14, 76, 388, 262)
+PREVIEW_BOX = (24, 106, 368, 222)
+RESULT_CARD_RECT = (14, 344, 388, 122)
 ACTION_BUTTONS = [
-    ("ping", "测试", "连通检测", (414, 194, 102, 42)),
-    ("info", "信息", "系统状态", (524, 194, 102, 42)),
-    ("capture", "拍照", "对端画面", (414, 242, 102, 42)),
-    ("refresh", "刷新", "同步状态", (524, 242, 102, 42)),
-    ("led_on", "开灯", "打开对端灯", (414, 290, 102, 42)),
-    ("led_off", "关灯", "关闭对端灯", (524, 290, 102, 42)),
-    ("ai_auto", "AI互聊", "双 AI 对话", (414, 338, 212, 42)),
+    ("ai_auto", "AI 互聊", "双 AI 对话", (RIGHT_X, 180, RIGHT_W, 62)),
+    ("ping", "测试", "连通检测", (RIGHT_X, 250, 102, 56)),
+    ("info", "信息", "系统状态", (RIGHT_X + 110, 250, 102, 56)),
+    ("capture", "拍照", "对端画面", (RIGHT_X, 312, 102, 56)),
+    ("refresh", "刷新", "同步状态", (RIGHT_X + 110, 312, 102, 56)),
+    ("led_toggle", "补光灯", "开 / 关对端灯", (RIGHT_X, 374, RIGHT_W, 46)),
 ]
 
 PALETTE_RGB = {
@@ -825,6 +831,7 @@ class BridgeApp:
         self.ai_history = []
         self.ai_auto_rounds = 2
         self.pending_exit_until = 0.0
+        self.led_on = False  # 对端补光灯当前状态（单键切换用）
         self.preview_path = None
         self.preview_image = None
         self.preview_caption = ""
@@ -1143,6 +1150,11 @@ class BridgeApp:
                     )
                     self.ai_history = self.ai_history[-8:]
                 title, body = format_payload(action["kind"], payload, peer=peer, elapsed_ms=elapsed)
+                if action["kind"] in ("led_on", "led_off"):
+                    if isinstance(payload, dict) and "on" in payload:
+                        self.led_on = bool(payload.get("on"))
+                    else:
+                        self.led_on = action["kind"] == "led_on"
                 self._apply_preview(action, payload, peer, preview_path)
                 self.set_message(title, body)
             elif tag == "ai_progress":
@@ -1159,6 +1171,8 @@ class BridgeApp:
                 _, action, exc, source = item
                 self.busy_kind = None
                 code, _ = parse_harness_error(exc.raw)
+                if action["kind"] in ("led_on", "led_off"):
+                    self.led_on = action["kind"] == "led_off"  # 回滚乐观切换
                 if code in ("unavailable", "timeout"):
                     self.peer_online = False
                     if self.mode == "direct":
@@ -1168,6 +1182,8 @@ class BridgeApp:
             elif tag == "action_fail":
                 _, action, message, source = item
                 self.busy_kind = None
+                if action["kind"] in ("led_on", "led_off"):
+                    self.led_on = action["kind"] == "led_off"
                 if "Agent" in message or "部署" in message:
                     self.agent_ok = False
                 title = "本端 AI 不可用" if str(message).startswith("本端 AI") else "无法执行"
@@ -1234,6 +1250,9 @@ class BridgeApp:
             self.busy_since = time.monotonic()
             self._start_worker(self._worker_call, action, source, text)
             return
+        if kind == "led_toggle":
+            kind = "led_off" if self.led_on else "led_on"
+            self.led_on = (kind == "led_on")
         action = build_action(kind)
         if action is None:
             return
@@ -1340,7 +1359,7 @@ class BridgeApp:
     def _draw_header(self, dst, pal):
         draw_text(dst, 20, 8, "设备桥", pal["text"], "db24")
         draw_text(dst, 104, 15, "DeviceBridge", pal["accent"], "db16")
-        draw_text(dst, 20, 42, "两块 MaixCAM2 · 自然语言同步互调", pal["muted"], "db12")
+        draw_text(dst, 20, 44, "MaixCAM2 · 自然语言同步互调", pal["muted"], "db12")
         dst.draw_line(16, 66, 624, 66, pal["border"], 1)
 
         # 松果灵宠入口（顶部空位 x=206~298，不遮挡右侧状态胶囊）
@@ -1371,10 +1390,14 @@ class BridgeApp:
             draw_text(dst, px + 23, 24, label, pal["text"], "db14")
 
     def _draw_preview(self, dst, pal):
-        round_rect(dst, 28, 110, 364, 200, 10, pal["panel_dark"])
-        dst.draw_rect(28, 110, 364, 200, pal["border"], 1)
+        bx, by, bw, bh = PREVIEW_BOX
+        round_rect(dst, bx, by, bw, bh, 10, pal["panel_dark"])
+        dst.draw_rect(bx, by, bw, bh, pal["border"], 1)
+        draw_text(dst, 28, 84, "对端画面", pal["text"], "db16")
+        caption = self.preview_caption or f"对端 {self.peer_id} · 画面预览"
+        draw_right(dst, PREVIEW_CARD_RECT[0] + PREVIEW_CARD_RECT[2] - 10, 86, caption, pal["muted"], "db12")
         self._ensure_preview_loaded()
-        box_x, box_y, box_w, box_h = 34, 116, 352, 188
+        box_x, box_y, box_w, box_h = bx + 4, by + 4, bw - 8, bh - 8
         drawn = False
         if self.preview_image is not None:
             try:
@@ -1391,23 +1414,20 @@ class BridgeApp:
             except Exception as exc:  # noqa: BLE001
                 print(f"[preview] draw failed: {type(exc).__name__}: {exc}")
         if not drawn:
-            cx, cy = 320, 194
+            cx, cy = bx + bw // 2, by + bh // 2 - 16
             round_rect(dst, cx - 30, cy - 14, 60, 40, 9, pal["surface_hi"])
             round_rect(dst, cx - 14, cy - 22, 28, 12, 5, pal["surface_hi"])
             dst.draw_circle(cx, cy + 6, 13, pal["accent2"], -1)
             dst.draw_circle(cx, cy + 6, 7, pal["panel_dark"], -1)
             dst.draw_circle(cx + 5, cy + 1, 2, pal["white"], -1)
-            draw_center(dst, 320, 238, "还没有画面", pal["text"], "db16")
-            draw_center(dst, 320, 264, "点「拍照」或说“拍张照片”", pal["muted"], "db12")
-        # 角标：预览来源
-        caption = self.preview_caption or f"对端 {self.peer_id} · 画面预览"
-        draw_text(dst, 28, 88, "对端画面", pal["text"], "db16")
-        draw_right(dst, 392, 90, caption, pal["muted"], "db12")
+            draw_center(dst, cx, cy + 40, "还没有画面", pal["text"], "db16")
+            draw_center(dst, cx, cy + 64, "点「拍照」或说“拍张照片”", pal["muted"], "db12")
 
     def _draw_result(self, dst, pal):
-        draw_card(dst, 28, 320, 364, 130, 12, pal["panel_dark"], pal["border_soft"], pal)
-        dst.draw_rect(40, 333, 3, 14, pal["accent"], -1)
-        draw_text(dst, 50, 331, "最近操作", pal["muted"], "db14")
+        rx, ry, rw, rh = RESULT_CARD_RECT
+        draw_card(dst, rx, ry, rw, rh, 12, pal["panel_dark"], pal["border_soft"], pal)
+        dst.draw_rect(rx + 12, ry + 12, 3, 14, pal["accent"], -1)
+        draw_text(dst, rx + 22, ry + 10, "最近操作", pal["muted"], "db14")
         now = time.monotonic()
         if self.busy_kind == "ai_auto":
             title = self.message_title
@@ -1423,68 +1443,64 @@ class BridgeApp:
         else:
             title = self.message_title
             body = self.message_body
-        title_lines = wrap_lines(title, "db20", 340, 1)
-        draw_text(dst, 40, 350, title_lines[0] if title_lines else "", pal["text"], "db20")
-        lines = wrap_lines(body, "db14", 336, 3)
-        y = 380
+        title_lines = wrap_lines(title, "db20", rw - 40, 1)
+        draw_text(dst, rx + 22, ry + 30, title_lines[0] if title_lines else "", pal["text"], "db20")
+        lines = wrap_lines(body, "db14", rw - 44, 3)
+        y = ry + 58
         for line in lines:
-            draw_text(dst, 40, y, line, pal["muted"], "db14")
-            y += 20
+            draw_text(dst, rx + 22, y, line, pal["muted"], "db14")
+            y += 19
 
     def _draw_voice_card(self, dst, pal, now):
+        mx, my, mw, mh = MIC_RECT
         border = pal["accent"] if self.recording else pal["border"]
-        draw_card(dst, 414, 76, 212, 112, 14, pal["surface"], border, pal)
+        draw_card(dst, mx, my, mw, mh, 14, pal["surface"], border, pal)
         state = self.voice.state
+        cx, cy = mx + 34, my + mh // 2
+        tx = mx + 66
         if self.recording:
-            cx, cy = 452, 122
             pulse = 3 + int((1 + (now * 5) % 1.0) * 2)
-            dst.draw_circle(cx, cy, 26 + pulse, pal["red"], 2)
-            dst.draw_circle(cx, cy, 26, pal["red"], -1)
+            dst.draw_circle(cx, cy, 22 + pulse, pal["red"], 2)
+            dst.draw_circle(cx, cy, 22, pal["red"], -1)
             self._draw_mic_glyph(dst, cx, cy, pal["mic_dark"])
-            draw_text(dst, 488, 93, "正在聆听…", pal["text"], "db16")
+            draw_text(dst, tx, my + 14, "正在聆听…", pal["text"], "db16")
             elapsed = max(0.0, now - self.record_started)
-            draw_text(dst, 488, 117, f"{elapsed:.1f}s 松开结束", pal["muted"], "db12")
+            draw_text(dst, tx, my + 38, f"{elapsed:.1f}s 松开结束", pal["muted"], "db12")
         elif state == "ready":
-            cx, cy = 452, 122
-            dst.draw_circle(cx, cy, 26, pal["accent"], -1)
+            dst.draw_circle(cx, cy, 22, pal["accent"], -1)
             self._draw_mic_glyph(dst, cx, cy, pal["mic_dark"])
-            draw_text(dst, 488, 93, "按住说话", pal["text"], "db16")
-            draw_text(dst, 488, 117, "本地离线识别", pal["muted"], "db12")
+            draw_text(dst, tx, my + 14, "按住说话", pal["text"], "db16")
+            draw_text(dst, tx, my + 38, "本地离线识别", pal["muted"], "db12")
         elif state == "loading":
-            cx, cy = 452, 122
-            dst.draw_circle(cx, cy, 26, pal["surface_hi"], -1)
-            dst.draw_circle(cx, cy, 26, pal["amber"], 2)
+            dst.draw_circle(cx, cy, 22, pal["surface_hi"], -1)
+            dst.draw_circle(cx, cy, 22, pal["amber"], 2)
             self._draw_mic_glyph(dst, cx, cy, pal["amber"])
-            draw_text(dst, 488, 93, "语音加载中", pal["text"], "db16")
-            draw_text(dst, 488, 117, f"约 {self.voice.loading_seconds()} 秒", pal["muted"], "db12")
+            draw_text(dst, tx, my + 14, "语音加载中", pal["text"], "db16")
+            draw_text(dst, tx, my + 38, f"约 {self.voice.loading_seconds()} 秒", pal["muted"], "db12")
             progress = min(1.0, self.voice.loading_seconds() / 22.0)
-            dst.draw_rect(430, 181, 180, 3, pal["panel_dark"], -1)
+            dst.draw_rect(mx + 14, my + mh - 8, mw - 28, 3, pal["panel_dark"], -1)
             if progress > 0:
-                dst.draw_rect(430, 181, max(2, int(180 * progress)), 3, pal["accent"], -1)
+                dst.draw_rect(mx + 14, my + mh - 8, max(2, int((mw - 28) * progress)), 3, pal["accent"], -1)
         elif state == "error":
-            cx, cy = 452, 122
-            dst.draw_circle(cx, cy, 26, pal["surface_hi"], -1)
-            dst.draw_circle(cx, cy, 26, pal["red"], 2)
+            dst.draw_circle(cx, cy, 22, pal["surface_hi"], -1)
+            dst.draw_circle(cx, cy, 22, pal["red"], 2)
             self._draw_mic_glyph(dst, cx, cy, pal["red"])
-            draw_text(dst, 488, 93, "语音不可用", pal["red"], "db16")
-            draw_text(dst, 488, 117, "请用下方按钮", pal["muted"], "db12")
+            draw_text(dst, tx, my + 14, "语音不可用", pal["red"], "db16")
+            draw_text(dst, tx, my + 38, "请用右侧按钮", pal["muted"], "db12")
         else:
-            cx, cy = 452, 122
-            dst.draw_circle(cx, cy, 26, pal["surface_hi"], -1)
+            dst.draw_circle(cx, cy, 22, pal["surface_hi"], -1)
             self._draw_mic_glyph(dst, cx, cy, pal["muted"])
-            draw_text(dst, 488, 93, "语音未启动", pal["text"], "db16")
-            draw_text(dst, 488, 117, "请用下方按钮", pal["muted"], "db12")
+            draw_text(dst, tx, my + 14, "语音未启动", pal["text"], "db16")
+            draw_text(dst, tx, my + 38, "请用右侧按钮", pal["muted"], "db12")
         transcript = self.voice_text.strip()
         if transcript:
             line = "你说：" + transcript
-            while text_width(line, "db12") > 180 and len(transcript) > 1:
+            while text_width(line, "db12") > mw - 28 and len(transcript) > 1:
                 transcript = transcript[:-1]
                 line = "你说：" + transcript + "…"
-            draw_text(dst, 430, 161, line, pal["accent"], "db12")
+            draw_text(dst, mx + 14, my + mh - 26, line, pal["accent"], "db12")
         else:
-            draw_text(dst, 430, 161, "你说：（点按钮或说话）", pal["dim"], "db12")
-        if state == "error" and self.voice.error:
-            pass  # 错误详情在首次尝试语音时展示到结果卡片，保持按钮区简洁
+            draw_text(dst, mx + 14, my + mh - 26, "你说：（点按钮或说话）", pal["dim"], "db12")
 
     @staticmethod
     def _draw_mic_glyph(dst, cx, cy, color):
@@ -1496,9 +1512,28 @@ class BridgeApp:
         disabled = self.busy_kind is not None or self.recording
         for kind, title, hint, rect in ACTION_BUTTONS:
             x, y, w, h = rect
-            if not disabled and kind == "ai_auto":
-                border = pal["accent"]
-            elif not disabled and kind == "capture":
+            if kind == "ai_auto":
+                border = pal["accent"] if not disabled else pal["border"]
+                fill = pal["surface_hi"] if not disabled else pal["panel_dark"]
+                draw_card(dst, x, y, w, h, 12, fill, border, pal)
+                text_col = pal["text"] if not disabled else pal["muted"]
+                draw_text(dst, x + 16, y + 6, title, text_col, "db24")
+                draw_text(dst, x + 16, y + 38, hint + " · 自动多轮", pal["muted"] if not disabled else pal["dim"], "db12")
+                if not disabled:
+                    draw_text(dst, x + w - 26, y + 14, "›", pal["accent"], "db24")
+                continue
+            if kind == "led_toggle":
+                on = bool(self.led_on)
+                border = pal["amber"] if (on and not disabled) else pal["border"]
+                fill = pal["surface"] if not disabled else pal["panel_dark"]
+                draw_card(dst, x, y, w, h, 11, fill, border, pal)
+                dot_col = pal["amber"] if on else pal["dim"]
+                dst.draw_circle(x + 18, y + h // 2, 6, dot_col, -1)
+                draw_text(dst, x + 32, y + 11, title, pal["text"] if not disabled else pal["muted"], "db20")
+                sub = ("已打开 · 点按关闭" if on else "已关闭 · 点按打开") if not disabled else "请稍候"
+                draw_right(dst, x + w - 12, y + h // 2 - 7, sub, pal["amber"] if on else pal["muted"], "db12")
+                continue
+            if not disabled and kind == "capture":
                 border = pal["accent2"]
             else:
                 border = pal["border"]
@@ -1506,15 +1541,12 @@ class BridgeApp:
             draw_card(dst, x, y, w, h, 10, fill, border, pal)
             text_col = pal["text"] if not disabled else pal["muted"]
             hint_col = pal["muted"] if not disabled else pal["dim"]
-            draw_text(dst, x + 12, y + 3, title, text_col, "db20")
-            draw_text(dst, x + 12, y + 27, hint, hint_col, "db12")
+            draw_text(dst, x + 12, y + 5, title, text_col, "db20")
+            draw_text(dst, x + 12, y + 33, hint, hint_col, "db12")
 
         ex, ey, ew, eh = EXIT_RECT
-        draw_card(dst, ex, ey, ew, eh, 9, pal["surface"], pal["border_soft"], pal)
-        draw_center(dst, 520, ey + 7, "退出应用", pal["red"], "db16")
-
-        draw_center(dst, 520, 426, "自然语言示例", pal["accent"], "db12")
-        draw_center(dst, 520, 444, "测试 / 拍照 / 问对端AI：你好", pal["muted"], "db12")
+        draw_card(dst, ex, ey, ew, eh, 10, pal["surface"], pal["border_soft"], pal)
+        draw_center(dst, ex + ew // 2, ey + 11, "退出应用", pal["red"], "db16")
 
     def render(self, dst):
         if not _FONTS_LOADED:
@@ -1523,7 +1555,7 @@ class BridgeApp:
         now = time.monotonic()
         dst.draw_rect(0, 0, SCREEN_W, SCREEN_H, pal["bg"], -1)
         self._draw_header(dst, pal)
-        draw_card(dst, 14, 76, 392, 386, 14, pal["surface"], pal["border"], pal)
+        draw_card(dst, *PREVIEW_CARD_RECT, 14, pal["surface"], pal["border"], pal)
         self._draw_preview(dst, pal)
         self._draw_result(dst, pal)
         self._draw_voice_card(dst, pal, now)

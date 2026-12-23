@@ -31,6 +31,7 @@ from pathlib import Path
 # MaixPy 模块延迟绑定（电脑端单测与预览渲染器可直接 import 本模块而不需要 maix）
 M_APP = None
 M_AUDIO = None
+M_CAMERA = None
 M_DISP = None
 M_IMG = None
 M_TOUCH = None
@@ -83,30 +84,102 @@ PALETTE_RGB = {
     "white": (255, 255, 255),
 }
 
-# 所有触控热区集中定义，便于单测验证无重叠冲突
+# 2.0 小屏布局：底部 5 Tab 单层导航 + 触控目标 ≥46px；所有热区集中定义，单测按视图校验无重叠
 RECTS = {
-    "bridge": (446, 12, 86, 34),
-    "exit": (540, 12, 86, 34),
-    "mic": (396, 64, 230, 72),
-    "feed": (396, 144, 110, 42),
-    "play": (516, 144, 110, 42),
-    "train": (396, 192, 110, 42),
-    "sleep": (516, 192, 110, 42),
-    "photo": (396, 240, 110, 42),
-    "vision": (516, 240, 110, 42),
-    "social": (396, 288, 110, 42),
-    "gift": (516, 288, 110, 42),
-    "link_card": (396, 338, 230, 56),
-    "stats_card": (14, 328, 372, 66),
-    "dialog_card": (14, 402, 612, 70),
-    "speak": (542, 416, 74, 42),
-    "inbox_btn": (24, 74, 116, 28),
-    "close_preview": (344, 70, 36, 28),
+    # 顶栏（全局）
+    "bridge": (432, 8, 92, 38),
+    "exit": (530, 8, 94, 38),
+    # 陪伴（Home）
+    "stage": (14, 52, 612, 222),
+    "inbox_btn": (24, 62, 116, 28),
+    "close_preview": (500, 60, 40, 34),
+    "stats_card": (14, 278, 612, 32),
+    "feed": (14, 314, 148, 50),
+    "play": (168, 314, 148, 50),
+    "train": (322, 314, 148, 50),
+    "sleep": (476, 314, 148, 50),
+    "mic": (14, 370, 286, 54),
+    "photo": (306, 370, 100, 54),
+    "vision": (412, 370, 100, 54),
+    "social": (518, 370, 108, 54),
+    # 对话（Chat）
+    "chat_panel": (14, 52, 552, 264),
+    "chat_page_up": (576, 56, 46, 46),
+    "chat_page_down": (576, 112, 46, 46),
+    "chat_speak": (576, 168, 46, 46),
+    "chat_clear": (576, 224, 46, 46),
+    "chip_status": (14, 326, 146, 42),
+    "chip_photo": (166, 326, 146, 42),
+    "chip_social": (318, 326, 146, 42),
+    "chip_vision": (470, 326, 156, 42),
+    "chat_mic": (14, 374, 420, 50),
+    "chat_speak_bottom": (442, 374, 86, 50),
+    "chat_latest": (536, 374, 88, 50),
+    # 画面（Live）
+    "viewfinder": (80, 52, 480, 320),
+    "live_snap": (80, 376, 140, 50),
+    "live_ask": (236, 376, 180, 50),
+    "live_close": (432, 376, 128, 50),
+    # 工具（Tools）
+    "tools_page_up": (576, 82, 46, 46),
+    "tools_page_down": (576, 138, 46, 46),
+    # 定时（Schedule）
+    "sched_page_up": (576, 82, 46, 46),
+    "sched_page_down": (576, 138, 46, 46),
+    "sched_chip1": (14, 322, 196, 50),
+    "sched_chip2": (214, 322, 196, 50),
+    "sched_chip3": (414, 322, 212, 50),
 }
 
-PET_HIT_RECT = (100, 104, 200, 180)
+TABS = (("home", "陪伴"), ("chat", "对话"), ("live", "画面"), ("tools", "工具"), ("sched", "定时"))
+TAB_RECTS = {
+    "home": (8, 430, 120, 46),
+    "chat": (132, 430, 120, 46),
+    "live": (256, 430, 128, 46),
+    "tools": (388, 430, 120, 46),
+    "sched": (512, 430, 120, 46),
+}
+
+# 每个视图下真正可点的热区（容器底板 stage/chat_panel/viewfinder 不参与互斥校验）
+VIEW_RECTS = {
+    "home": ("bridge", "exit", "inbox_btn", "close_preview", "stats_card", "feed", "play", "train", "sleep", "mic", "photo", "vision", "social"),
+    "chat": ("bridge", "exit", "chat_page_up", "chat_page_down", "chat_speak", "chat_clear", "chip_status", "chip_photo", "chip_social", "chip_vision", "chat_mic", "chat_speak_bottom", "chat_latest"),
+    "live": ("bridge", "exit", "live_snap", "live_ask", "live_close"),
+    "tools": ("bridge", "exit", "tools_page_up", "tools_page_down"),
+    "sched": ("bridge", "exit", "sched_page_up", "sched_page_down", "sched_chip1", "sched_chip2", "sched_chip3"),
+}
+
+TOOLS_PAGE_SIZE = 2
+SCHED_PAGE_SIZE = 3
+MAX_SCHEDULES = 20
+MAX_CUSTOM_TOOLS = 16
+CAPTURE_DIR = "/root/devicebridge/pet/captures"
+TOOL_FALLBACK_CHIPS = ("终端命令", "文件读写", "进程管理", "系统信息", "本机拍照", "云端识图", "语音朗读", "补光灯")
+
+PET_HIT_RECT = (142, 58, 356, 204)
 MODAL_APPROVE = (102, 332, 200, 52)
 MODAL_REJECT = (338, 332, 200, 52)
+
+
+def describe_schedule_local(s: dict, now: float | None = None) -> str:
+    """与后台 describe_schedule 对齐的卡片副标题（紧凑版，适合 14px 单行）。"""
+    now = time.time() if now is None else float(now)
+    kind = str(s.get("kind") or "daily")
+    nxt = float(s.get("next_ts") or 0)
+    nxt_txt = time.strftime("%H:%M", time.localtime(nxt)) if nxt > 0 else "--:--"
+    if kind == "daily":
+        base = f"每天 {s.get('time') or '08:00'} · 下次 {nxt_txt}"
+    elif kind == "interval":
+        base = f"每 {int(s.get('every_min') or 1)} 分钟 · 下次 {nxt_txt}"
+    else:
+        left = max(0, int(nxt - now)) if nxt > 0 else 0
+        if left < 3600:
+            base = f"{left // 60:02d}:{left % 60:02d} 后一次 · {nxt_txt}"
+        else:
+            base = f"约 {left // 60} 分钟后一次 · {nxt_txt}"
+    if not bool(s.get("enabled", True)):
+        return "已暂停 · " + base
+    return base
 
 
 # ---------------------------------------------------------------------------
@@ -770,7 +843,7 @@ def draw_icon(dst, kind, cx, cy, col, bg_cut=None):
 # 美术素材懒加载缓存（预合成的抗锯齿精灵场景图、全局底图、徽章，全部不透明 RGB）
 # ---------------------------------------------------------------------------
 ASSET_DIR = Path(__file__).resolve().parent / "assets"
-SCENE_VIEW_X, SCENE_VIEW_Y = 22, 70
+SCENE_VIEW_X, SCENE_VIEW_Y = 142, 58
 SCENE_VIEW_W, SCENE_VIEW_H = 356, 204
 
 _SCENE_FACES = frozenset(("happy", "calm", "excited", "hungry", "tired", "sleepy", "miss", "blink", "listening"))
@@ -935,9 +1008,13 @@ def draw_pet_character(dst, p, cx, cy, form=1, face="happy", t=0.0, scale=1.0, b
 
 
 def _bind_maix():
-    global M_APP, M_AUDIO, M_DISP, M_IMG, M_TOUCH
+    global M_APP, M_AUDIO, M_CAMERA, M_DISP, M_IMG, M_TOUCH
     from maix import app as _app, audio as _audio, display as _display, image as _image, touchscreen as _touch
-    M_APP, M_AUDIO, M_DISP, M_IMG, M_TOUCH = _app, _audio, _display, _image, _touch
+    try:
+        from maix import camera as _camera
+    except Exception:  # noqa: BLE001
+        _camera = None
+    M_APP, M_AUDIO, M_CAMERA, M_DISP, M_IMG, M_TOUCH = _app, _audio, _camera, _display, _image, _touch
 
 
 class PetApp:
@@ -989,6 +1066,27 @@ class PetApp:
         self.target_peer = ""
         self.voice_exit_deadline = 0.0
         self.voice_exit_text = ""
+
+        # ---- 2.0 多视图 / 对话流 / 实时画面 / 工具 / 定时
+        self.view = "home"
+        self.chat_messages = []          # 气泡流：[{role:"user"|"pet", text, ts, title}]
+        self.chat_scroll = 0             # 距离底部的像素偏移（0=最新）
+        self._history_loaded = False
+        self._chat_layout_key = None
+        self._chat_layout_val = None
+        self.tools_page = 0
+        self.sched_page = 0
+        self.builtin_tools = []
+        self.live_cam = None
+        self.live_frame = None
+        self.live_err = ""
+        self.live_note = ""
+        self.live_note_until = 0.0
+        self.live_fps = 0.0
+        self._live_last_ts = 0.0
+        self._live_fail_count = 0
+        self._live_snap_path = ""
+        self._live_snap_ts = 0.0
 
         self._lock = threading.Lock()
         self._inbox = queue.Queue(maxsize=80)
@@ -1072,6 +1170,7 @@ class PetApp:
             self._spawn_anim("star", 5)
         if reply_text:
             self.set_dialog("松果灵宠", reply_text, reply_text)
+            self._push_chat("pet", reply_text, title="松果灵宠")
 
     def _worker_call(self, label, fn, kind=None):
         if self.busy_op is not None:
@@ -1167,6 +1266,7 @@ class PetApp:
                 peers = self.bridge.get("peers") or []
                 if peers and self.target_peer not in peers:
                     self.target_peer = str(peers[0])
+                self._apply_history(st.get("history"))
         elif kind == "pet_unsupported":
             self.connected = False
             self.set_dialog("后台需要更新", "板端常驻 Agent 还没有加载宠物模块。请在电脑运行 dbridge deploy 后重试。")
@@ -1204,6 +1304,7 @@ class PetApp:
         if use_title is None:
             use_title = "松果灵宠" if mode in ("agent", "local_reflex", "local_fallback", "agent_steps_limit", "reflex") else ("等你确认" if mode == "pending_confirm" else "松果灵宠")
         self.set_dialog(use_title, text, text[:40] if not self.bubble else None)
+        self._push_chat("pet", text, title=str(use_title))
 
     def _handle_event(self, evt):
         if not isinstance(evt, dict):
@@ -1272,6 +1373,11 @@ class PetApp:
             if self._handle_photo_ready_event(path):
                 peer = str(evt.get("peer") or "对端")
                 self.set_dialog("来自朋友的照片", f"{peer} 的小伙伴分享了一张它那边的照片给你看！（未上传云端）", "快看对端的照片！")
+        elif et == "reminder":
+            reply = str(evt.get("reply") or evt.get("title") or "定时提醒").strip()
+            self.set_dialog("⏰ 定时提醒", reply, reply[:40])
+            self._push_chat("pet", reply, title="⏰ 定时提醒")
+            self._spawn_anim("star", 6)
         elif et == "play_pcm":
             pcm_path = str(evt.get("pcm_path") or "")
             rate = int(evt.get("rate") or 48000)
@@ -1285,12 +1391,17 @@ class PetApp:
             self.stop = True
 
     def _handle_result(self, label, result, err):
+        if label in ("刷新工具", "刷新定时"):
+            if err is None and isinstance(result, dict):
+                self._apply_refresh(result)
+            return
         if err is not None:
             msg = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
             self.set_dialog("没办成", msg[:140] if msg else f"执行失败：{type(err).__name__}")
             return
         if not isinstance(result, dict):
             return
+        self._apply_refresh(result)
 
         if label == "语音朗读":
             audio = result.get("audio") or {}
@@ -1315,6 +1426,7 @@ class PetApp:
                 if self.preview_img is not None:
                     txt = str(reply or "拍好啦！照片只保存在本机，未上传云端。")
                     self.set_dialog("本机照片", txt, "咔擦！拍好啦～")
+                    self._push_chat("pet", txt, title="本机照片")
                     return
         if reply:
             self._handle_reply_message(
@@ -1354,7 +1466,7 @@ class PetApp:
             if img is None:
                 return
             w, h = int(img.width()), int(img.height())
-            tw, th = 310, 180
+            tw, th = 560, 170
             ratio = min(tw / float(max(1, w)), th / float(max(1, h)))
             nw, nh = max(1, int(w * ratio)), max(1, int(h * ratio))
             resized = img.resize(nw, nh)
@@ -1363,6 +1475,261 @@ class PetApp:
             self.preview_img = None
         self.preview_path = path
         self.preview_until = time.monotonic() + 30.0
+
+    # ------------------------------------------------- 2.0 视图/对话/画面/工具/定时
+    def _push_chat(self, role, text, title=""):
+        text = str(text or "").strip()
+        if not text:
+            return
+        msgs = self.chat_messages
+        msgs.append({
+            "role": "user" if role == "user" else "pet",
+            "text": text[:600],
+            "ts": time.time(),
+            "title": str(title or "")[:16],
+        })
+        if len(msgs) > 80:
+            del msgs[: len(msgs) - 80]
+        self._chat_layout_key = None
+        if role == "user" or self.view == "chat":
+            self.chat_scroll = 0
+
+    def _apply_history(self, hist):
+        """首次拿到后台对话历史时回填气泡流（之后由事件/结果增量维护）。"""
+        if self._history_loaded or not isinstance(hist, list):
+            return
+        self._history_loaded = True
+        if self.chat_messages:
+            return
+        msgs = []
+        for h in hist[-16:]:
+            if not isinstance(h, dict):
+                continue
+            content = str(h.get("content") or "").strip()
+            if not content:
+                continue
+            msgs.append({
+                "role": "user" if h.get("role") == "user" else "pet",
+                "text": content[:600],
+                "ts": float(h.get("ts") or 0),
+                "title": "",
+            })
+        if msgs:
+            self.chat_messages = msgs
+            self._chat_layout_key = None
+            self.chat_scroll = 0
+
+    def _apply_refresh(self, result):
+        if not isinstance(result, dict):
+            return
+        if isinstance(result.get("builtin"), list):
+            self.builtin_tools = result["builtin"]
+        if isinstance(result.get("tools"), list):
+            self.pet["custom_tools"] = result["tools"]
+        if isinstance(result.get("schedules"), list):
+            self.pet["schedules"] = result["schedules"]
+
+    def _last_pet_text(self):
+        for m in reversed(self.chat_messages):
+            if m.get("role") == "pet" and str(m.get("text") or "").strip():
+                return str(m["text"]).strip()
+        return (self.last_spoken_text or self.reply or "").strip()
+
+    def _chat_layout(self):
+        msgs = self.chat_messages
+        key = (id(msgs), len(msgs))
+        if self._chat_layout_key == key and self._chat_layout_val is not None:
+            return self._chat_layout_val
+        items = []
+        y = 0
+        for m in msgs:
+            lines = wrap_lines(str(m.get("text") or ""), 360, font="pet14", max_lines=8)
+            tw = max((text_width(ln, "pet14") for ln in lines), default=40)
+            bw = max(96, min(400, int(tw) + 24))
+            bh = 24 + 19 * len(lines) + 8
+            items.append({
+                "role": "user" if m.get("role") == "user" else "pet",
+                "lines": lines, "w": bw, "h": bh, "y": y,
+                "ts": float(m.get("ts") or 0), "title": str(m.get("title") or ""),
+            })
+            y += bh + 8
+        total = max(0, y - 8)
+        self._chat_layout_key = key
+        self._chat_layout_val = (items, total)
+        return items, total
+
+    def _chat_max_scroll(self):
+        _items, total = self._chat_layout()
+        visible = int(RECTS["chat_panel"][3]) - 16
+        return max(0, total - visible)
+
+    @staticmethod
+    def _page_start(total, size, page):
+        pages = max(1, (int(total) + size - 1) // size)
+        page = max(0, min(int(page or 0), pages - 1))
+        return page * size
+
+    def _bg_get(self, op, label):
+        """静默后台刷新（不占 busy_op，不打断用户操作）。"""
+        def _run():
+            try:
+                res = self.client.pet_action({"op": op, "ui_pid": os.getpid()}, timeout=8.0)
+                self._inbox.put(("result", label, res, None))
+            except Exception as exc:  # noqa: BLE001
+                self._inbox.put(("result", label, None, exc))
+        threading.Thread(target=_run, daemon=True).start()
+
+    def switch_view(self, view):
+        view = str(view or "home")
+        if view not in TAB_RECTS:
+            view = "home"
+        if view == self.view:
+            if view == "chat":
+                self.chat_scroll = 0
+            return
+        if self.recording:
+            self.finish_recording()
+        if self.view == "live":
+            self._close_camera()
+        self.view = view
+        if view == "live":
+            self.live_note = ""
+            self._open_camera()
+        elif view == "chat":
+            self.chat_scroll = 0
+        elif view == "tools":
+            self.tools_page = 0
+            if not self.builtin_tools:
+                self._bg_get("tool_list", "刷新工具")
+        elif view == "sched":
+            self.sched_page = 0
+
+    # ------------------------------------------------------- 实时画面（相机）
+    def _open_camera(self):
+        self._close_camera()
+        self.live_err = ""
+        cam_mod = M_CAMERA
+        if cam_mod is None:
+            self.live_err = "摄像头模块未就绪"
+            return False
+        try:
+            self.live_cam = cam_mod.Camera(480, 320)
+            self._live_fail_count = 0
+            self._live_last_ts = 0.0
+            self.live_fps = 0.0
+            return True
+        except Exception as first_exc:  # noqa: BLE001
+            try:
+                self.live_cam = cam_mod.Camera(640, 480)
+                self._live_fail_count = 0
+                self._live_last_ts = 0.0
+                self.live_fps = 0.0
+                return True
+            except Exception:  # noqa: BLE001
+                self.live_cam = None
+                self.live_err = f"摄像头暂不可用：{type(first_exc).__name__}（可能有别的应用在占用）"
+                return False
+
+    def _close_camera(self):
+        cam = self.live_cam
+        self.live_cam = None
+        self.live_frame = None
+        self._live_snap_path = ""
+        self._live_snap_ts = 0.0
+        self._live_fail_count = 0
+        if cam is not None:
+            with contextlib.suppress(Exception):
+                cam.close()
+
+    def _poll_live_frame(self):
+        cam = self.live_cam
+        if cam is None:
+            return
+        try:
+            try:
+                item = cam.read(block=False)
+            except TypeError:
+                item = cam.read()
+        except Exception as exc:  # noqa: BLE001
+            self._live_fail_count += 1
+            if self._live_fail_count >= 5:
+                self.live_err = f"取景中断：{type(exc).__name__}"
+                self._close_camera()
+            return
+        if item is None:
+            return
+        self._live_fail_count = 0
+        frame = item
+        if hasattr(item, "copy"):
+            with contextlib.suppress(Exception):
+                frame = item.copy()
+        try:
+            iw, ih = int(frame.width()), int(frame.height())
+            if (iw, ih) != (480, 320):
+                resized = frame.resize(480, 320)
+                if resized is not None:
+                    frame = resized
+        except Exception:
+            pass
+        now = time.monotonic()
+        if self._live_last_ts > 0:
+            dt = now - self._live_last_ts
+            if dt > 0.001:
+                inst = min(45.0, 1.0 / dt)
+                self.live_fps = inst if self.live_fps <= 0 else (self.live_fps * 0.75 + inst * 0.25)
+        self._live_last_ts = now
+        self.live_frame = frame
+
+    def _snap_live_frame(self):
+        self._poll_live_frame()
+        frame = self.live_frame
+        if frame is None:
+            self.live_note = "画面还没准备好，稍等一下再拍"
+            self.live_note_until = time.monotonic() + 3.0
+            return ""
+        stamp = int(time.time() * 1000)
+        path = f"{CAPTURE_DIR}/live_{stamp}.jpg"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        except OSError:
+            pass
+        saved = False
+        try:
+            frame.save(path)
+            saved = True
+        except Exception:
+            try:
+                data = frame.to_jpeg()
+                with open(path, "wb") as fh:
+                    fh.write(bytes(data))
+                saved = bool(data)
+            except Exception:
+                saved = False
+        if not saved:
+            self.live_note = "这一帧保存失败，再拍一次试试"
+            self.live_note_until = time.monotonic() + 3.0
+            return ""
+        self._live_snap_path = path
+        self._live_snap_ts = time.monotonic()
+        self.live_note = "已存本机 · 点「问问宠物」让我看看这张"
+        self.live_note_until = time.monotonic() + 4.5
+        return path
+
+    def _live_ask(self):
+        path = self._live_snap_path
+        if not path or (time.monotonic() - self._live_snap_ts) > 1.5:
+            path = self._snap_live_frame()
+        if not path:
+            return
+
+        def _job():
+            return self.client.pet_action(
+                {"op": "vision_frame", "photo_path": path, "question": "你看到了什么？请简洁描述画面内容。", "ui_pid": os.getpid()},
+                timeout=30.0,
+            )
+        if self._worker_call("画面提问", _job):
+            self.live_note = "已抓帧 · 请在弹出的确认框里确认后上传"
+            self.live_note_until = time.monotonic() + 5.0
 
     # --------------------------------------------------------- audio & voice
     def _stop_audio(self):
@@ -1403,13 +1770,13 @@ class PetApp:
             return
         self._stop_audio()
         if self.voice.state == "loading":
-            self.set_dialog("语音加载中", f"离线语音模型还需约 {max(1, 20 - self.voice.loading_seconds())} 秒，可先用右侧按钮。")
+            self.set_dialog("语音加载中", f"离线语音模型还需约 {max(1, 20 - self.voice.loading_seconds())} 秒，可先用下方按钮。")
             return
         if self.voice.state != "ready":
-            self.set_dialog("语音暂不可用", (self.voice.error or "正在初始化") + "；可以直接点右侧按钮，或稍后再试。")
+            self.set_dialog("语音暂不可用", (self.voice.error or "正在初始化") + "；可以直接点下方按钮，或稍后再试。")
             return
         if self.recorder is None:
-            self.set_dialog("麦克风不可用", (self.audio_error or "音频输入初始化失败") + "，请使用右侧按钮。")
+            self.set_dialog("麦克风不可用", (self.audio_error or "音频输入初始化失败") + "，请使用下方按钮。")
             return
         try:
             self.recorder.reset(True)
@@ -1581,13 +1948,17 @@ class PetApp:
         text = str(intent.get("text") or "").strip()
         if not text:
             return
-        self.set_dialog("收到你的话", f"“{text}”\n让我想一想怎么帮你…")
-        self.bubble = "思考中…"
-        self.bubble_until = time.monotonic() + 30.0
 
         def _chat():
             return self.client.pet_action({"op": "chat", "text": text, "ui_pid": os.getpid()}, timeout=58.0)
-        self._worker_call("思考与执行", _chat)
+        if self.busy_op is not None:
+            self._worker_call("思考与执行", _chat)  # 走统一的「请稍等」提示，不重复入队
+            return
+        self.set_dialog("收到你的话", f"“{text}”\n让我想一想怎么帮你…")
+        self.bubble = "思考中…"
+        self.bubble_until = time.monotonic() + 30.0
+        if self._worker_call("思考与执行", _chat):
+            self._push_chat("user", text)
 
     def speak_text(self, text):
         if not text.strip():
@@ -1595,6 +1966,120 @@ class PetApp:
         def _job():
             return self.client.pet_action({"op": "tts", "text": text[:180]}, timeout=50.0)
         self._worker_call("语音朗读", _job)
+
+    def _tool_hit(self, x, y):
+        tools = self.pet.get("custom_tools") or []
+        start = self._page_start(len(tools), TOOLS_PAGE_SIZE, self.tools_page)
+        for i in range(min(TOOLS_PAGE_SIZE, max(0, len(tools) - start))):
+            cy = 80 + i * 72
+            if hit_rect(x, y, (418, cy + 11, 82, 44)):
+                return "run", tools[start + i]
+            if hit_rect(x, y, (506, cy + 11, 48, 44)):
+                return "del", tools[start + i]
+        return None
+
+    def _sched_hit(self, x, y):
+        scheds = self.pet.get("schedules") or []
+        start = self._page_start(len(scheds), SCHED_PAGE_SIZE, self.sched_page)
+        for i in range(min(SCHED_PAGE_SIZE, max(0, len(scheds) - start))):
+            cy = 80 + i * 72
+            if hit_rect(x, y, (398, cy + 11, 86, 44)):
+                return "toggle", scheds[start + i]
+            if hit_rect(x, y, (492, cy + 11, 50, 44)):
+                return "del", scheds[start + i]
+        return None
+
+    def _chat_touch(self, x, y):
+        if hit_rect(x, y, RECTS["chat_page_up"]):
+            self.chat_scroll = min(self._chat_max_scroll(), self.chat_scroll + 150)
+            return
+        if hit_rect(x, y, RECTS["chat_page_down"]):
+            self.chat_scroll = max(0, self.chat_scroll - 150)
+            return
+        if hit_rect(x, y, RECTS["chat_clear"]):
+            self.chat_messages = []
+            self.chat_scroll = 0
+            self._chat_layout_key = None
+            self.set_dialog("对话已清空", "屏幕上的对话气泡清空啦，后台记忆和工具都还在～")
+            return
+        if hit_rect(x, y, RECTS["chat_speak"]) or hit_rect(x, y, RECTS["chat_speak_bottom"]):
+            self.speak_text(self._last_pet_text()[:180])
+            return
+        if hit_rect(x, y, RECTS["chat_latest"]):
+            self.chat_scroll = 0
+            return
+        if hit_rect(x, y, RECTS["chip_status"]):
+            self.execute_intent({"kind": "chat", "text": "看看系统状态"})
+            return
+        if hit_rect(x, y, RECTS["chip_photo"]):
+            self.execute_intent({"kind": "photo"})
+            return
+        if hit_rect(x, y, RECTS["chip_social"]):
+            self.execute_intent({"kind": "social", "social_kind": "visit"})
+            return
+        if hit_rect(x, y, RECTS["chip_vision"]):
+            self.execute_intent({"kind": "vision_start"})
+            return
+
+    def _live_touch(self, x, y):
+        if hit_rect(x, y, RECTS["live_snap"]):
+            self._snap_live_frame()
+            return
+        if hit_rect(x, y, RECTS["live_ask"]):
+            self._live_ask()
+            return
+        if hit_rect(x, y, RECTS["live_close"]):
+            self.switch_view("home")
+            return
+
+    def _tools_touch(self, x, y):
+        tools = list(self.pet.get("custom_tools") or [])
+        pages = max(1, (len(tools) + TOOLS_PAGE_SIZE - 1) // TOOLS_PAGE_SIZE)
+        if hit_rect(x, y, RECTS["tools_page_up"]):
+            self.tools_page = max(0, min(self.tools_page, pages - 1) - 1)
+            return
+        if hit_rect(x, y, RECTS["tools_page_down"]):
+            self.tools_page = min(pages - 1, min(self.tools_page, pages - 1) + 1)
+            return
+        hit = self._tool_hit(x, y)
+        if not hit:
+            return
+        act, tool = hit
+        name = str(tool.get("name") or "")
+        tid = str(tool.get("id") or name)
+        if act == "run":
+            self._worker_call("运行工具", lambda: self.client.pet_action({"op": "tool_run", "name": tid, "ui_pid": os.getpid()}, timeout=30.0))
+        elif act == "del":
+            self._worker_call("删除工具", lambda: self.client.pet_action({"op": "tool_remove", "name": tid, "ui_pid": os.getpid()}, timeout=10.0))
+
+    def _sched_touch(self, x, y):
+        scheds = list(self.pet.get("schedules") or [])
+        pages = max(1, (len(scheds) + SCHED_PAGE_SIZE - 1) // SCHED_PAGE_SIZE)
+        if hit_rect(x, y, RECTS["sched_page_up"]):
+            self.sched_page = max(0, min(self.sched_page, pages - 1) - 1)
+            return
+        if hit_rect(x, y, RECTS["sched_page_down"]):
+            self.sched_page = min(pages - 1, min(self.sched_page, pages - 1) + 1)
+            return
+        if hit_rect(x, y, RECTS["sched_chip1"]):
+            self._worker_call("添加定时", lambda: self.client.pet_action({"op": "schedule_add", "kind": "once", "after_min": 1, "title": "喝水", "ui_pid": os.getpid()}, timeout=12.0))
+            return
+        if hit_rect(x, y, RECTS["sched_chip2"]):
+            self._worker_call("添加定时", lambda: self.client.pet_action({"op": "schedule_add", "kind": "interval", "every_min": 30, "title": "起来活动一下", "ui_pid": os.getpid()}, timeout=12.0))
+            return
+        if hit_rect(x, y, RECTS["sched_chip3"]):
+            self._worker_call("添加定时", lambda: self.client.pet_action({"op": "schedule_add", "kind": "daily", "time": "08:00", "title": "早安", "ui_pid": os.getpid()}, timeout=12.0))
+            return
+        hit = self._sched_hit(x, y)
+        if not hit:
+            return
+        act, s = hit
+        sid = str(s.get("id") or s.get("title") or "")
+        if act == "toggle":
+            new_val = not bool(s.get("enabled", True))
+            self._worker_call("定时开关", lambda: self.client.pet_action({"op": "schedule_toggle", "id": sid, "enabled": new_val, "ui_pid": os.getpid()}, timeout=10.0))
+        elif act == "del":
+            self._worker_call("删除定时", lambda: self.client.pet_action({"op": "schedule_remove", "id": sid, "ui_pid": os.getpid()}, timeout=10.0))
 
     def handle_touch(self, x, y, down, pressed, released):
         # 确认弹窗模态：只响应弹窗内按钮，避免误触底层按钮绕过确认
@@ -1612,71 +2097,79 @@ class PetApp:
                         self.pending = [p for p in self.pending if str(p.get("confirm_id") or "") != cid]
             return
 
-        if pressed:
-            if hit_rect(x, y, RECTS["exit"]):
-                self.handle_touch_quit()
-                return
-            if hit_rect(x, y, RECTS["bridge"]):
-                self.execute_intent({"kind": "switch_bridge", "target": "device_bridge"})
-                return
-            if self.preview_img is not None and hit_rect(x, y, RECTS["close_preview"]):
-                self.preview_img = None
-                self.preview_until = 0.0
-                return
-            if hit_rect(x, y, RECTS["speak"]):
-                self.speak_text((self.last_spoken_text or self.reply or "")[:180])
-                return
-            if hit_rect(x, y, RECTS["inbox_btn"]) and int(self.pet.get("unread") or 0) > 0:
-                inbox = self.pet.get("inbox") or []
-                latest = inbox[0] if inbox else {}
-                kind_names = {"visit": "串门", "play": "玩耍", "gift": "送礼", "message": "传话", "praise": "夸夸"}
-                txt = f"{latest.get('from_pet') or '好友'}给你寄来了「{kind_names.get(latest.get('kind'), '互动')}」：{latest.get('text') or '祝你今天开心！'}"
-                self.set_dialog("好友消息", txt)
-                self._worker_call("已读好友消息", lambda: self.client.pet_action({"op": "read_inbox"}, timeout=8.0))
-                return
-            if hit_rect(x, y, RECTS["link_card"]):
-                peers = list(self.bridge.get("peers") or [])
-                if peers:
-                    if self.target_peer in peers:
-                        idx = (peers.index(self.target_peer) + 1) % len(peers)
-                    else:
-                        idx = 0
-                    self.target_peer = peers[idx]
-                friends = self.pet.get("friends") or []
-                if friends:
-                    names = "、".join(f"{f.get('pet_name')}({f.get('board_id')})" for f in friends[:4])
-                    self.set_dialog("我的好友圈", f"当前串门对象：{self.target_peer or '默认'}\n我认识的朋友：{names}", "我交到新朋友啦")
-                else:
-                    mode = self.bridge.get("mode") or "-"
-                    self.set_dialog("跨板社交设置", f"当前串门对象：{self.target_peer or '默认对端'}（点这里切换）\n连接模式：{mode}。点「串门」去拜访对方吧！")
+        if released and self.recording:
+            self.finish_recording()
+            return
+
+        if not pressed:
+            return
+
+        # 全局顶栏：设备桥 / 退出
+        if hit_rect(x, y, RECTS["exit"]):
+            self.handle_touch_quit()
+            return
+        if hit_rect(x, y, RECTS["bridge"]):
+            self.execute_intent({"kind": "switch_bridge", "target": "device_bridge"})
+            return
+
+        # 底部 5 Tab 单层导航
+        for key, rect in TAB_RECTS.items():
+            if hit_rect(x, y, rect):
+                self.switch_view(key)
                 return
 
-            # 功能按钮
-            btn_map = [
-                ("feed", lambda: self.execute_intent({"kind": "care", "op": "feed"})),
-                ("play", lambda: self.execute_intent({"kind": "care", "op": "play"})),
-                ("train", lambda: self.execute_intent({"kind": "care", "op": "train"})),
-                ("sleep", lambda: self.execute_intent({"kind": "care", "op": "wake" if self.pet.get("resting") else "sleep"})),
-                ("photo", lambda: self.execute_intent({"kind": "photo"})),
-                ("vision", lambda: self.execute_intent({"kind": "vision_start"})),
-                ("social", lambda: self.execute_intent({"kind": "social", "social_kind": "visit"})),
-                ("gift", lambda: self.execute_intent({"kind": "social", "social_kind": "gift", "nuts": 10, "text": "送你松果吃！"})),
-            ]
-            for key, fn in btn_map:
-                if hit_rect(x, y, RECTS[key]):
-                    fn()
-                    return
-            if pet_hit_test(x, y):
-                self._do_care("pat", "nut", "抚摸")
-                self._spawn_anim("heart", 5)
-                return
+        # 按住说话（陪伴页 mic / 对话页 chat_mic）
+        if self.view == "home" and hit_rect(x, y, RECTS["mic"]):
+            self.start_recording()
+            return
+        if self.view == "chat" and hit_rect(x, y, RECTS["chat_mic"]):
+            self.start_recording()
+            return
 
-        # 按住说话（支持按下进入，松开结束）
-        if hit_rect(x, y, RECTS["mic"]) or self.recording:
-            if pressed and hit_rect(x, y, RECTS["mic"]):
-                self.start_recording()
-            elif released and self.recording:
-                self.finish_recording()
+        if self.view == "chat":
+            self._chat_touch(x, y)
+            return
+        if self.view == "live":
+            self._live_touch(x, y)
+            return
+        if self.view == "tools":
+            self._tools_touch(x, y)
+            return
+        if self.view == "sched":
+            self._sched_touch(x, y)
+            return
+
+        # ---------- 陪伴（Home）视图 ----------
+        if self.preview_img is not None and hit_rect(x, y, RECTS["close_preview"]):
+            self.preview_img = None
+            self.preview_until = 0.0
+            return
+        if hit_rect(x, y, RECTS["inbox_btn"]) and int(self.pet.get("unread") or 0) > 0:
+            inbox = self.pet.get("inbox") or []
+            latest = inbox[0] if inbox else {}
+            kind_names = {"visit": "串门", "play": "玩耍", "gift": "送礼", "message": "传话", "praise": "夸夸"}
+            txt = f"{latest.get('from_pet') or '好友'}给你寄来了「{kind_names.get(latest.get('kind'), '互动')}」：{latest.get('text') or '祝你今天开心！'}"
+            self.set_dialog("好友消息", txt)
+            self._worker_call("已读好友消息", lambda: self.client.pet_action({"op": "read_inbox"}, timeout=8.0))
+            return
+
+        btn_map = [
+            ("feed", lambda: self.execute_intent({"kind": "care", "op": "feed"})),
+            ("play", lambda: self.execute_intent({"kind": "care", "op": "play"})),
+            ("train", lambda: self.execute_intent({"kind": "care", "op": "train"})),
+            ("sleep", lambda: self.execute_intent({"kind": "care", "op": "wake" if self.pet.get("resting") else "sleep"})),
+            ("photo", lambda: self.execute_intent({"kind": "photo"})),
+            ("vision", lambda: self.execute_intent({"kind": "vision_start"})),
+            ("social", lambda: self.execute_intent({"kind": "social", "social_kind": "visit"})),
+        ]
+        for key, fn in btn_map:
+            if hit_rect(x, y, RECTS[key]):
+                fn()
+                return
+        if self.preview_img is None and pet_hit_test(x, y):
+            self._do_care("pat", "nut", "抚摸")
+            self._spawn_anim("heart", 5)
+            return
 
     def handle_touch_quit(self):
         self.stop = True
@@ -1719,6 +2212,10 @@ class PetApp:
             self.preview_img = None
         if self._audio_proc is not None and now > self._audio_deadline:
             self._stop_audio()
+        if self.live_note and now > self.live_note_until:
+            self.live_note = ""
+        if self.view == "live" and self.live_cam is not None:
+            self._poll_live_frame()
 
         if self.busy_op is not None and now - self.busy_since > 62.0:
             # 超时保护：worker 仍在后台时允许界面恢复可操作（结果回来时忽略旧 busy）
@@ -1761,26 +2258,52 @@ class PetApp:
             len(self.bridge.get("peers") or []), bool(self.ai_info.get("configured")),
             str(self.voice.state), int(self.voice.loading_seconds()) if self.voice.state == "loading" else -1,
             bool(self.recorder is None),
+            bool(self.recording),
             str(self.busy_op or ""), str(self.busy_label or ""),
             int(t - self.busy_since) if self.busy_op else -1,
             self.title[:26], self.reply, bool(self.pending),
         )
 
-    def _paint_base_canvas(self, g, p, t):
+    def _paint_background(self, dst, p):
         bg_img = _asset_single("bg.jpg")
         if bg_img is not None:
             try:
-                g.draw_image(0, 0, bg_img)
+                dst.draw_image(0, 0, bg_img)
+                return
             except Exception:
-                g.draw_rect(0, 0, SCREEN_W, SCREEN_H, p["bg"], -1)
-        else:
-            g.draw_rect(0, 0, SCREEN_W, SCREEN_H, p["bg"], -1)
+                pass
+        dst.draw_rect(0, 0, SCREEN_W, SCREEN_H, p["bg"], -1)
+
+    def _paint_base_canvas(self, g, p, t):
+        """陪伴页静态底板：背景 + 顶栏 + 舞台卡片/静态信息/状态条/按钮 + 底部 Tab；动态层（精灵、气泡）另画。"""
+        self._paint_background(g, p)
         self._render_header(g, p)
-        draw_shadow_card(g, 14, 62, 372, 258, 14, p["panel"], p["border"], shadow=True, shadow_dy=3)
-        self._render_stage_static_info(g, p)
-        self._render_stats(g, p)
-        self._render_right_panel(g, p, t)
-        self._render_dialog(g, p, t)
+        self._render_home_body(g, p, t)
+        self._render_tabbar(g, p)
+
+    def _paint_screen(self, dst, p, t):
+        """直绘整屏（任意视图）；默认视图为 home。"""
+        self._paint_background(dst, p)
+        self._render_header(dst, p)
+        view = self.view if self.view in TAB_RECTS else "home"
+        if view == "chat":
+            self._render_chat_view(dst, p, t)
+            self._render_tabbar(dst, p)
+        elif view == "live":
+            self._render_live_view(dst, p, t)
+            self._render_tabbar(dst, p)
+        elif view == "tools":
+            self._render_tools_view(dst, p, t)
+            self._render_tabbar(dst, p)
+        elif view == "sched":
+            self._render_sched_view(dst, p, t)
+            self._render_tabbar(dst, p)
+        else:
+            self._render_home_body(dst, p, t)
+            if self.preview_img is None:
+                self._render_stage_live(dst, p, t)
+                self._render_stage_badges(dst, p, time.monotonic())
+            self._render_tabbar(dst, p)
 
     def _get_cached_base(self, dst, p, t):
         cache_img = getattr(self, "_base_cache_img", None)
@@ -1805,8 +2328,8 @@ class PetApp:
     def render(self, dst):
         p = pal()
         t = time.monotonic()
-        # 仅在真机画布且非录音/非照片预览时启用静态底板缓存；其余场景保持原全量直绘。
-        if hasattr(dst, "to_jpeg") and not self.recording and self.preview_img is None:
+        # 仅在陪伴页、真机画布、非录音/非照片预览时启用静态底板缓存；其余视图保持全量直绘。
+        if hasattr(dst, "to_jpeg") and self.view == "home" and not self.recording and self.preview_img is None:
             base = self._get_cached_base(dst, p, t)
             if base is not None:
                 try:
@@ -1819,106 +2342,140 @@ class PetApp:
                 except Exception:
                     self._base_cache_img = False
 
-        bg_img = _asset_single("bg.jpg")
-        if bg_img is not None:
-            try:
-                dst.draw_image(0, 0, bg_img)
-            except Exception:
-                dst.draw_rect(0, 0, SCREEN_W, SCREEN_H, p["bg"], -1)
-        else:
-            dst.draw_rect(0, 0, SCREEN_W, SCREEN_H, p["bg"], -1)
-
-        self._render_header(dst, p)
-        self._render_stage(dst, p, t)
-        self._render_stats(dst, p)
-        self._render_right_panel(dst, p, t)
-        self._render_dialog(dst, p, t)
-
+        self._paint_screen(dst, p, t)
         if self.pending:
             self._render_modal(dst, p)
 
     def _render_header(self, dst, p):
-        draw_shadow_card(dst, 12, 8, 618, 44, 12, p["panel"], p["border_soft"], shadow=True, shadow_dy=2)
+        x, y, w, h = 8, 6, 624, 42
+        draw_shadow_card(dst, x, y, w, h, 12, p["panel"], p["border_soft"], shadow=True, shadow_dy=2)
         badge = _asset_single("badge.png")
+        drew_badge = False
         if badge is not None:
             try:
-                dst.draw_image(20, 12, badge)
+                dst.draw_image(12, 9, badge)
+                drew_badge = True
             except Exception:
-                badge = None
-        if badge is None:
-            draw_icon(dst, "feed", 38, 31, p["amber"], p["panel"])
+                drew_badge = False
+        if not drew_badge:
+            dst.draw_circle(30, 27, 14, p["gold"], -1)
+            draw_center(dst, 30, 19, "果", p["orange_dark"], "pet14")
 
-        name = str(self.pet.get("name") or "果仔")[:4]
+        name = str(self.pet.get("name") or "果仔")[:3]
         lv = int(self.pet.get("level") or 1)
-        stage_name = str(self.pet.get("stage_name") or "松果崽")[:5]
-        draw_text(dst, 62, 19, name, p["text"], "pet18")
+        stage_name = str(self.pet.get("stage_name") or "松果崽")[:4]
+        draw_text(dst, 52, 16, name, p["text"], "pet18")
+        cx = 52 + min(54, int(text_width(name, "pet18"))) + 6
+        # Lv 胶囊（琥珀实色 + 深色字）
+        draw_card(dst, cx, 14, 44, 26, 9, p["amber"], p["amber"], 0)
+        draw_center(dst, cx + 22, 20, f"Lv.{lv}"[:5], p["deep"], "pet14")
+        cx += 50
+        draw_text(dst, cx, 17, stage_name, p["amber"], "pet14")
+        cx += min(56, int(text_width(stage_name, "pet14"))) + 8
+        cx = max(cx, 196)
 
-        # Lv 胶囊（琥珀实色 + 深色字，辨识度极高）
-        draw_card(dst, 144, 15, 50, 28, 9, p["amber"], p["amber"], 0)
-        draw_center(dst, 169, 21, f"Lv.{lv}", p["deep"], "pet14")
-        draw_text(dst, 202, 21, stage_name, p["amber"], "pet14")
-
-        # 松果货币胶囊
+        # 松果币
         nuts = int(self.pet.get("nuts") or 0)
-        draw_pill(dst, 278, 15, 84, 28, str(nuts)[:7], p["cream"], p["panel_dark"], p["border_soft"], font="pet14", icon="feed", icon_col=p["amber"])
+        draw_pill(dst, cx, 13, 76, 26, str(nuts)[:6], p["cream"], p["panel_dark"], p["border_soft"], icon="feed", icon_col=p["amber"], font="pet12")
+        cx += 82
 
-        # 跨板链路状态胶囊
+        # 跨板链路状态
         link_ok = bool(self.bridge.get("link_online"))
         if not self.connected:
             dot_c, link_s = p["amber"], "连接中"
         elif link_ok:
-            dot_c, link_s = p["green"], "对端通"
+            dot_c, link_s = p["green"], "在线"
         else:
-            dot_c, link_s = p["dim"], "单机中"
-        draw_pill(dst, 370, 15, 70, 28, link_s, p["muted"], p["panel_dark"], p["border_soft"], dot_col=dot_c, font="pet12")
+            dot_c, link_s = p["dim"], "单机"
+        draw_pill(dst, cx, 13, 68, 26, link_s, p["muted"], p["panel_dark"], p["border_soft"], dot_col=dot_c, font="pet12")
+        cx += 74
 
-        # 右侧：设备桥 & 退出按钮
+        # EXP 迷你胶囊（剩余宽度够才画，不挤占右侧按钮）
+        ratio = max(0.0, min(1.0, float(self.pet.get("xp_ratio") or 0)))
+        if cx + 58 <= 430:
+            draw_pill(dst, cx, 13, 58, 26, f"EXP {int(round(ratio * 100))}%", p["mint"], p["panel_dark"], p["border_soft"], font="pet12")
+
+        # 右侧：设备桥 & 退出（92×38 / 94×38）
         bx, by, bw, bh = RECTS["bridge"]
-        b_border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.55))
-        draw_card(dst, bx, by, bw, bh, 9, p["panel2"], b_border)
-        draw_icon(dst, "bridge", bx + 16, by + bh // 2, p["mint"], p["panel2"])
-        draw_text(dst, bx + 31, by + 9, "设备桥", p["text"], "pet14")
+        draw_card(dst, bx, by, bw, bh, 10, p["panel2"], pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.55)))
+        draw_icon(dst, "bridge", bx + 18, by + bh // 2, p["mint"], p["panel2"])
+        draw_text(dst, bx + 33, by + 11, "设备桥", p["text"], "pet16")
 
         ex, ey, ew, eh = RECTS["exit"]
-        e_border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["red"], 0.42))
-        draw_card(dst, ex, ey, ew, eh, 9, p["panel2"], e_border)
-        draw_icon(dst, "exit", ex + 16, ey + eh // 2, p["red"], p["panel2"])
-        draw_text(dst, ex + 32, ey + 9, "退出", p["text"], "pet14")
+        draw_card(dst, ex, ey, ew, eh, 10, p["panel2"], pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["red"], 0.42)))
+        draw_icon(dst, "exit", ex + 18, ey + eh // 2, p["red"], p["panel2"])
+        draw_text(dst, ex + 34, ey + 11, "退出", p["text"], "pet16")
 
-    def _render_stage(self, dst, p, t):
-        draw_shadow_card(dst, 14, 62, 372, 258, 14, p["panel"], p["border"], shadow=True, shadow_dy=3)
-
-        unread = int(self.pet.get("unread") or 0)
-        now = time.monotonic()
-
+    def _render_home_body(self, dst, p, t):
+        """陪伴页主体：舞台底板 → 预览或静态信息 → 状态条 → 四个照顾键 + 说话/功能键。"""
+        self._render_home_stage_base(dst, p)
         if self.preview_img is not None:
-            # 本地照片预览模式（视口内居中平铺，最大 310×180）
+            self._render_preview(dst, p)
+        else:
+            self._render_stage_static_info(dst, p)
+        self._render_stats(dst, p)
+        self._render_home_controls(dst, p, t)
+
+    def _render_home_stage_base(self, dst, p):
+        sx, sy, sw, sh = RECTS["stage"]
+        draw_shadow_card(dst, sx, sy, sw, sh, 14, p["panel"], p["border"], shadow=True, shadow_dy=3)
+
+    def _render_preview(self, dst, p):
+        sx, sy, sw, sh = [int(v) for v in RECTS["stage"]]
+        draw_card(dst, sx + 10, sy + 8, sw - 20, sh - 16, 10, p["deep"], p["border_soft"], 1)
+        img = self.preview_img
+        try:
+            iw, ih = int(img.width()), int(img.height())
+        except Exception:
+            iw, ih = 0, 0
+        inner_x, inner_y, inner_w, inner_h = sx + 14, sy + 12, sw - 28, sh - 24
+        if 0 < iw <= inner_w and 0 < ih <= inner_h:
+            px = int(inner_x + max(0, (inner_w - iw) // 2))
+            py = int(inner_y + max(0, (inner_h - ih) // 2))
             try:
-                iw, ih = int(self.preview_img.width()), int(self.preview_img.height())
-            except Exception:
-                iw, ih = 0, 0
-            px = int(SCENE_VIEW_X + (SCENE_VIEW_W - iw) // 2)
-            py = int(SCENE_VIEW_Y + (SCENE_VIEW_H - ih) // 2)
-            px = max(SCENE_VIEW_X, min(px, SCENE_VIEW_X + SCENE_VIEW_W - max(1, min(iw, SCENE_VIEW_W))))
-            py = max(SCENE_VIEW_Y, min(py, SCENE_VIEW_Y + SCENE_VIEW_H - max(1, min(ih, SCENE_VIEW_H))))
-            draw_card(dst, SCENE_VIEW_X, SCENE_VIEW_Y, SCENE_VIEW_W, SCENE_VIEW_H, 4, p["deep"], p["border_soft"], 1)
-            try:
-                if 0 < iw <= SCENE_VIEW_W and 0 < ih <= SCENE_VIEW_H:
-                    dst.draw_image(px, py, self.preview_img)
+                dst.draw_image(px, py, img)
             except Exception:
                 pass
-            draw_pill(dst, 28, 76, 156, 26, "本机照片 · 未上传", p["mint"], p["panel_dark"], p["mint"], dot_col=p["green"], font="pet12")
-            draw_button(dst, RECTS["close_preview"], "×", p, border=p["red"], fill=p["panel_dark"], font="pet16", label_color=p["text"])
-            draw_center(dst, 200, 282, "点 × 关闭预览 · 点「云端识图」须确认后才上传", p["muted"], "pet12")
-            draw_center(dst, 200, 302, "照片仅保存在本机", p["dim"], "pet12")
-            return
+        draw_pill(dst, 24, 62, 138, 28, "本机照片 · 未上传", p["mint"], p["panel_dark"], p["mint"], dot_col=p["green"], font="pet12")
+        cx, cy, cw, ch = [int(v) for v in RECTS["close_preview"]]
+        draw_card(dst, cx, cy, cw, ch, 9, p["panel_dark"], p["red"], 1)
+        draw_center(dst, cx + cw // 2, cy + 6, "×", p["text"], "pet18")
+        draw_center(dst, sx + sw // 2, sy + sh - 24, "点 × 关闭预览 · 云端识图须确认后才上传 · 照片仅保存在本机", p["muted"], "pet12")
 
-        self._render_stage_live(dst, p, t)
-        self._render_stage_badges(dst, p, now)
-        self._render_stage_static_info(dst, p)
+    def _render_stage_static_info(self, dst, p):
+        # 左侧：心情 / 形态 / 身份
+        mood_label = str(self.pet.get("mood_label") or "悠闲自在")[:4]
+        draw_text(dst, 24, 100, f"心情：{mood_label}", p["amber"], "pet12")
+        draw_text(dst, 24, 122, "形态", p["muted"], "pet12")
+        form = max(1, min(4, int(self.pet.get("form") or 1)))
+        form_cols = [p["amber"], p["mint"], p["purple"], p["gold"]]
+        for i in range(4):
+            cx = 62 + i * 16
+            if i + 1 <= form:
+                dst.draw_circle(int(cx), 129, 4, form_cols[i], -1)
+            else:
+                dst.draw_circle(int(cx), 129, 4, p["border"], 1)
+        draw_pill(dst, 24, 196, 104, 26, "全权限 Agent", p["mint"], p["panel_dark"], p["border_soft"], font="pet12")
+        draw_text(dst, 24, 232, "点我贴贴", p["dim"], "pet12")
+
+        # 右侧：擅长本领 + 进化预告
+        top_skill = str(self.pet.get("top_skill") or "命令 Lv.1")
+        draw_text(dst, 508, 68, "擅长", p["dim"], "pet12")
+        draw_text(dst, 508, 88, top_skill[:10], p["mint"], "pet14")
+        draw_text(dst, 508, 118, "距进化", p["dim"], "pet12")
+        next_st = self.pet.get("next_stage") or {}
+        if next_st:
+            nxt_lv = int(next_st.get("level") or 5)
+            gap = max(0, nxt_lv - int(self.pet.get("level") or 1))
+            draw_text(dst, 508, 138, f"Lv.{nxt_lv}", p["amber"], "pet14")
+            draw_text(dst, 508, 160, str(next_st.get("name") or "")[:5], p["muted"], "pet12")
+            draw_text(dst, 508, 180, f"还差 {gap} 级", p["dim"], "pet12")
+        else:
+            draw_text(dst, 508, 138, "已满级", p["amber"], "pet14")
+            draw_text(dst, 508, 160, "万象松灵", p["muted"], "pet12")
 
     def _render_stage_live(self, dst, p, t):
-        # 1) 预渲染高清场景精灵图（含呼吸 pose、眨眼、心情）
+        """舞台动态层：精灵插画 + 粒子（不依赖任何可交互按钮）。"""
         now = time.monotonic()
         form = max(1, min(4, int(self.pet.get("form") or 1)))
         face = self._scene_face(t)
@@ -1933,50 +2490,49 @@ class PetApp:
                 drawn = False
         if not drawn:
             dst.draw_rect(SCENE_VIEW_X, SCENE_VIEW_Y, SCENE_VIEW_W, SCENE_VIEW_H, p["panel_dark"], -1)
-            draw_pet_character(dst, p, 200, 190, form=form, face=face, t=t, scale=1.1,
-                               blink=(face == "blink"), cheering=max(0.0, self.cheer_until - t))
-        # 视口细边框
+            draw_pet_character(
+                dst, p, 320, 160, form=form, face=face, t=t, scale=1.0,
+                blink=(face == "blink"), cheering=max(0.0, self.cheer_until - t),
+            )
         dst.draw_rect(SCENE_VIEW_X, SCENE_VIEW_Y, SCENE_VIEW_W, SCENE_VIEW_H, p["border_soft"], 1)
-
-        # 2) 粒子动画（爱心/松子/信件/星星）
         for pt in self.particles:
-            age = now - pt["born"]
-            ratio = age / float(pt["life"])
-            if ratio >= 1.0:
+            age = (now - pt["born"]) / float(pt["life"])
+            if age < 0 or age > 1:
                 continue
-            x = int(round(pt["x"] + pt["vx"] * age))
-            y = int(round(pt["y"] + pt["vy"] * age))
-            kind = pt["kind"]
-            if kind == "heart":
-                draw_heart(dst, x, y, 13 if ratio < 0.5 else 10, p["pink"] if int(ratio * 4) % 2 == 0 else p["red"])
-            elif kind == "nut":
-                dst.draw_circle(int(x), int(y), 6, p["orange"], -1)
-                round_rect(dst, x - 5, y - 6, 10, 4, 2, p["amber"])
-            elif kind == "letter":
-                draw_card(dst, int(x - 12), int(y - 8), 24, 16, 3, p["cream"], p["amber"], 1)
-                dst.draw_line(int(x - 10), int(y - 6), int(x), int(y), p["orange_dark"], 1)
-                dst.draw_line(int(x + 10), int(y - 6), int(x), int(y), p["orange_dark"], 1)
+            px = int(pt["x"] + pt["vx"] * (now - pt["born"]))
+            py = int(pt["y"] + pt["vy"] * (now - pt["born"]) + 26.0 * (now - pt["born"]) ** 2)
+            sz = max(1, int(3 * (1.0 - age * 0.5)))
+            if pt["kind"] == "nut":
+                dst.draw_circle(px, py, sz + 1, p["amber"], -1)
+                dst.draw_circle(px - 1, py - 1, max(1, sz - 2), p["gold"], -1)
+            elif pt["kind"] == "star":
+                dst.draw_circle(px, py, sz, p["gold"], -1)
+                dst.draw_circle(px, py, max(1, sz - 2), p["cream"], -1)
+            elif pt["kind"] == "heart":
+                dst.draw_circle(px - 2, py - 1, sz + 1, p["pink"], -1)
+                dst.draw_circle(px + 2, py - 1, sz + 1, p["pink"], -1)
             else:
-                draw_sparkle4(dst, x, y, 9 if ratio < 0.5 else 6, p["gold"] if int(ratio * 6) % 2 == 0 else p["amber"])
+                dst.draw_circle(px, py, sz, p["mint"], -1)
 
     def _render_stage_badges(self, dst, p, now):
+        """舞台浮层：左上状态胶囊 + 对话气泡（动态，不进入静态缓存）。"""
         unread = int(self.pet.get("unread") or 0)
-        # 3) 左上胶囊：未读来信 或 心情状态
-        mood_label = str(self.pet.get("mood_label") or "悠闲自在")
-        badge_col = p["mint"] if not self.pet.get("resting") else p["sky"]
+        ix, iy, iw, ih = [int(v) for v in RECTS["inbox_btn"]]
         if unread > 0:
-            ix, iy, iw, ih = RECTS["inbox_btn"]
             draw_card(dst, ix, iy, iw, ih, 10, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.18)), p["amber"], 1)
-            draw_icon(dst, "social", ix + 16, iy + ih // 2, p["amber"], p["panel2"])
-            draw_text(dst, ix + 30, iy + 7, f"来信 {unread} 条", p["amber"], "pet12")
+            draw_icon(dst, "social", ix + 15, iy + ih // 2, p["amber"], p["panel2"])
+            draw_text(dst, ix + 28, iy + 7, f"来信 {unread} 条", p["amber"], "pet12")
         elif self.recording:
-            draw_pill(dst, 24, 76, 96, 24, "正在聆听", p["red"], p["panel_dark"], p["red"], dot_col=p["red"], font="pet12")
+            draw_pill(dst, ix, iy, iw, ih, "正在聆听", p["red"], p["panel_dark"], p["red"], dot_col=p["red"], font="pet12")
+        elif self.busy_op:
+            draw_pill(dst, ix, iy, iw, ih, "思考中…", p["amber"], p["panel_dark"], p["amber"], dot_col=p["amber"], font="pet12")
         else:
-            draw_pill(dst, 24, 76, 96, 24, mood_label[:4], badge_col, p["panel_dark"], p["border_soft"], dot_col=badge_col, font="pet12")
+            mood_label = str(self.pet.get("mood_label") or "悠闲自在")[:4]
+            badge_col = p["sky"] if self.pet.get("resting") else p["mint"]
+            draw_pill(dst, ix, iy, 100, ih, mood_label, badge_col, p["panel_dark"], p["border_soft"], dot_col=badge_col, font="pet12")
 
-        # 4) 说话气泡（避开左上胶囊和头顶嫩芽/皇冠）
         if self.bubble and now < self.bubble_until:
-            bx, by, bw, bh = 132, 74, 242, 38
+            bx, by, bw, bh = 146, 62, 252, 38
             draw_card(dst, bx, by, bw, bh, 11, p["cream"], p["amber"], 1)
             draw_card(dst, bx + 10, by + bh - 2, 8, 6, 2, p["cream"], p["cream"], 0)
             lines = wrap_lines(self.bubble, bw - 16, font="pet12", max_lines=2)
@@ -1984,55 +2540,33 @@ class PetApp:
             if len(lines) > 1:
                 draw_text(dst, bx + 8, by + 20, lines[1], p["dark_eye"], "pet12")
 
-    def _render_stage_static_info(self, dst, p):
-        # 5) 舞台底部成长信息带（阶段进化小圆点 + 擅长本领 + 进化预告）
-        form = max(1, min(4, int(self.pet.get("form") or 1)))
-        top_skill = str(self.pet.get("top_skill") or "命令 Lv.1")
-        draw_text(dst, 24, 281, "擅长 " + top_skill[:10], p["amber"], "pet12")
-        next_st = self.pet.get("next_stage") or {}
-        if next_st:
-            gap = max(0, int(next_st.get("level", 5)) - int(self.pet.get("level") or 1))
-            next_txt = f"{gap} 级后进化「{next_st.get('name')}」"
-        else:
-            next_txt = "已满级进化形态"
-        draw_right(dst, 376, 281, next_txt[:18], p["muted"], "pet12")
-
-        draw_text(dst, 24, 301, "点我贴贴 · 我是一只 Agent", p["pink"], "pet12")
-        # 4 段进化形态指示圆点
-        dot_x = 310
-        form_cols = [p["amber"], p["mint"], p["purple"], p["gold"]]
-        for i in range(4):
-            cx_d = dot_x + i * 18
-            if i + 1 <= form:
-                dst.draw_circle(int(cx_d), int(309), 4, form_cols[i], -1)
-            else:
-                dst.draw_circle(int(cx_d), int(309), 4, p["border"], 1)
-        draw_right(dst, 376, 301, f"形态 {form}/4", p["dim"], "pet12")
-
     def _render_stats(self, dst, p):
-        sx, sy, sw, sh = RECTS["stats_card"]
-        draw_shadow_card(dst, sx, sy, sw, sh, 12, p["panel"], p["border_soft"], shadow=True, shadow_dy=2)
+        sx, sy, sw, sh = [int(v) for v in RECTS["stats_card"]]
+        draw_shadow_card(dst, sx, sy, sw, sh, 9, p["panel"], p["border_soft"], shadow=True, shadow_dy=2)
         items = [
-            ("饱食", int(self.pet.get("satiety") or 0), p["amber"], sx + 12, sy + 7),
-            ("心情", int(self.pet.get("mood") or 0), p["pink"], sx + 194, sy + 7),
-            ("精力", int(self.pet.get("energy") or 0), p["sky"], sx + 12, sy + 27),
-            ("亲密", int(self.pet.get("affection") or 0), p["green"], sx + 194, sy + 27),
+            ("饱食", int(self.pet.get("satiety") or 0), p["mint"]),
+            ("心情", int(self.pet.get("mood") or 0), p["amber"]),
+            ("精力", int(self.pet.get("energy") or 0), p["sky"]),
+            ("亲密", int(self.pet.get("affection") or 0), p["pink"]),
         ]
-        for label, val, col, x, y in items:
-            draw_text(dst, int(x), int(y - 2), label, p["muted"], "pet12")
-            draw_bar(dst, int(x + 30), int(y + 2), 90, 8, val / 100.0, col, p["panel_dark"])
-            draw_text(dst, int(x + 125), int(y - 2), str(max(0, min(100, val))), p["text"], "pet12")
-
+        for i, (label, val, col) in enumerate(items):
+            ix = sx + 8 + i * 118
+            v = max(0, min(100, val))
+            draw_text(dst, ix, sy + 8, label, p["muted"], "pet12")
+            draw_bar(dst, ix + 28, sy + 12, 58, 8, v / 100.0, col, p["panel_dark"])
+            draw_text(dst, ix + 90, sy + 8, str(v), p["text"], "pet12")
+        # 经验条
         xp = int(self.pet.get("xp") or 0)
         need = max(1, int(self.pet.get("xp_need") or 60))
         ratio = float(self.pet.get("xp_ratio") or 0)
-        draw_text(dst, int(sx + 12), int(sy + 47), "EXP", p["mint"], "pet12")
-        draw_bar(dst, int(sx + 46), int(sy + 51), 214, 7, ratio, p["mint"], p["panel_dark"])
-        draw_right(dst, int(sx + sw - 12), int(sy + 47), f"{xp}/{need}", p["muted"], "pet12")
+        ex = sx + 474
+        draw_text(dst, ex, sy + 8, "EXP", p["mint"], "pet12")
+        draw_bar(dst, ex + 28, sy + 12, 72, 8, ratio, p["mint"], p["panel_dark"])
+        draw_text(dst, ex + 104, sy + 8, f"{xp}/{need}"[:5], p["muted"], "pet12")
 
-    def _render_right_panel(self, dst, p, t):
-        # 1) 语音主卡（按住说话）
-        mx, my, mw, mh = [int(v) for v in RECTS["mic"]]
+    def _render_mic_card(self, dst, p, t, rect):
+        """按住说话主卡片（陪伴页 286×54 / 对话页 420×50 共用）。"""
+        mx, my, mw, mh = [int(v) for v in rect]
         mic_fill = p["panel"]
         mic_border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.55))
         if self.recording:
@@ -2040,105 +2574,315 @@ class PetApp:
             mic_border = p["red"]
         elif self.busy_op:
             mic_border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.6))
-        draw_shadow_card(dst, mx, my, mw, mh, 14, mic_fill, mic_border, border_w=2, shadow=True, shadow_dy=3)
+        draw_shadow_card(dst, mx, my, mw, mh, 13, mic_fill, mic_border, border_w=2, shadow=True, shadow_dy=3)
 
-        # 圆形麦克风徽章
-        icx, icy = mx + 35, my + mh // 2
+        icx, icy = mx + 32, my + mh // 2
         ring_col = p["red"] if self.recording else (p["amber"] if self.busy_op else p["mint"])
-        dst.draw_circle(int(icx), int(icy), 23, ring_col, 2)
-        dst.draw_circle(int(icx), int(icy), 20, p["panel_dark"], -1)
+        dst.draw_circle(int(icx), int(icy), 19, ring_col, 2)
+        dst.draw_circle(int(icx), int(icy), 16, p["panel_dark"], -1)
         draw_icon(dst, "mic", icx, icy - 1, ring_col, p["panel_dark"])
 
         if self.recording:
-            # 右侧动态声波律动条
-            for i, base_h in enumerate((10, 20, 16, 24)):
+            for i, base_h in enumerate((9, 17, 13, 20)):
                 hh = int(base_h * (0.45 + 0.55 * abs(math.sin(t * 11.0 + i * 1.3))))
-                bx_b = mx + mw - 44 + i * 8
+                bx_b = mx + mw - 42 + i * 8
                 round_rect(dst, bx_b, my + mh // 2 - hh // 2, 4, hh, 2, p["red"])
-            draw_text(dst, mx + 68, my + 12, "松开发送", p["text"], "pet18")
+            draw_text(dst, mx + 60, my + 7, "松开发送", p["text"], "pet18")
             dur = time.monotonic() - self.record_started
-            draw_text(dst, mx + 68, my + 38, f"聆听 {dur:.1f}s · 说完松开", p["amber"], "pet12")
+            draw_text(dst, mx + 60, my + 31, f"聆听 {dur:.1f}s · 说完松开", p["amber"], "pet12")
         elif self.voice.state == "loading":
-            draw_text(dst, mx + 68, my + 12, "语音加载中…", p["amber"], "pet18")
-            draw_text(dst, mx + 68, my + 39, f"已等 {self.voice.loading_seconds()}s·可用按钮", p["muted"], "pet12")
+            draw_text(dst, mx + 60, my + 7, "语音加载中…", p["amber"], "pet18")
+            draw_text(dst, mx + 60, my + 31, f"已等 {self.voice.loading_seconds()}s · 可用下方按钮", p["muted"], "pet12")
         elif self.voice.state == "error" and self.recorder is None:
-            draw_text(dst, mx + 68, my + 12, "点下方按钮互动", p["text"], "pet16")
-            draw_text(dst, mx + 68, my + 39, "麦克风重试中 · 按钮照常", p["muted"], "pet12")
+            draw_text(dst, mx + 60, my + 7, "点下方按钮互动", p["text"], "pet16")
+            draw_text(dst, mx + 60, my + 31, "麦克风重试中 · 按钮照常", p["muted"], "pet12")
         else:
             label = f"忙：{self.busy_label}"[:8] if self.busy_op else "按住说话"
-            draw_text(dst, mx + 68, my + 12, label, p["amber"] if self.busy_op else p["text"], "pet18")
-            if self.busy_op:
-                sub = f"Agent 执行中 {int(t - self.busy_since)}s"
-            else:
-                sub = "全权限 Agent · 离线识别"
-            draw_text(dst, mx + 68, my + 39, sub, p["mint"] if not self.busy_op else p["amber"], "pet12")
+            draw_text(dst, mx + 60, my + 7, label, p["amber"] if self.busy_op else p["text"], "pet18")
+            sub = f"Agent 执行中 {int(t - self.busy_since)}s" if self.busy_op else "全权限 Agent · 离线识别"
+            draw_text(dst, mx + 60, my + 31, sub, p["amber"] if self.busy_op else p["mint"], "pet12")
 
-        # 2) 8 个功能按钮（圆角图标章 + 柔和主题描边 + 文字）
+    def _render_home_controls(self, dst, p, t):
         sleep_label = "叫醒" if self.pet.get("resting") else "睡觉"
-        buttons = [
-            ("feed", "喂食"), ("play", "玩耍"), ("train", "训练"), ("sleep", sleep_label),
-            ("photo", "拍照"), ("vision", "云端识图"), ("social", "串门"), ("gift", "送礼"),
+        care = [
+            ("feed", "喂食", "feed", PALETTE_RGB["amber"], p["amber"]),
+            ("play", "玩耍", "play", PALETTE_RGB["green"], p["green"]),
+            ("train", "训练", "train", PALETTE_RGB["purple"], p["purple"]),
+            ("sleep", sleep_label, "sleep", PALETTE_RGB["sky"], p["sky"]),
         ]
-        surface_rgb = PALETTE_RGB["panel2"]
-        for key, label in buttons:
-            icon_kind, accent_rgb = ACTION_BTN_STYLE[key]
+        for key, label, icon_kind, accent_rgb, accent_col in care:
             if key == "sleep" and self.pet.get("resting"):
-                icon_kind, accent_rgb = "sun", PALETTE_RGB["amber"]
-            rect = RECTS[key]
-            rx, ry, rw, rh = [int(v) for v in rect]
-            # 柔和主题描边（不刺眼）
+                icon_kind, accent_rgb, accent_col = "sun", PALETTE_RGB["amber"], p["amber"]
             b_col = pal_color(mix_rgb(PALETTE_RGB["border"], accent_rgb, 0.46))
-            draw_card(dst, rx, ry, rw, rh, 10, p["panel2"], b_col)
-            # 图标章（圆角柔色底 + 矢量图标）
-            chip_bg = pal_color(mix_rgb(surface_rgb, accent_rgb, 0.20))
-            round_rect(dst, rx + 8, ry + 7, 28, 28, 8, chip_bg)
-            draw_icon(dst, icon_kind, rx + 22, ry + 21, pal_color(accent_rgb), chip_bg)
-            label_cx = int(rx + 38 + (rw - 38) // 2)
-            draw_center(dst, label_cx, int(ry + 12), label, p["text"], "pet14")
+            draw_button(dst, RECTS[key], label, p, border=b_col, fill=p["panel2"], font="pet18", icon=icon_kind, icon_col=accent_col)
 
-        # 3) 跨板链路与好友卡片
-        lx, ly, lw, lh = [int(v) for v in RECTS["link_card"]]
-        draw_shadow_card(dst, lx, ly, lw, lh, 12, p["panel"], p["border_soft"], shadow=True, shadow_dy=2)
-        peers = self.bridge.get("peers") or []
-        peer_txt = str(self.target_peer or (peers[0] if peers else "未配置"))[:8]
-        mode_txt = str(self.bridge.get("mode") or "hub")[:8]
-        link_ok = bool(self.bridge.get("link_online"))
-        st_col = p["green"] if link_ok else p["dim"]
-        draw_icon(dst, "bridge", lx + 18, ly + 18, p["mint"], p["panel"])
-        draw_text(dst, lx + 32, ly + 10, f"朋友：{peer_txt}", p["text"], "pet14")
-        draw_pill(dst, lx + lw - 62, ly + 8, 52, 20, "在线" if link_ok else "离线", st_col, p["panel_dark"], p["border_soft"], dot_col=st_col, font="pet12")
+        self._render_mic_card(dst, p, t, RECTS["mic"])
 
-        ai_ok = bool(self.ai_info.get("configured"))
-        ai_txt = "云端大脑就绪" if ai_ok else "本地精灵模式"
-        ai_col = p["mint"] if ai_ok else p["amber"]
-        right_meta = f"{mode_txt} · 好友{self.pet.get('friend_count', 0)}" if self.pet.get("friend_count", 0) else f"{mode_txt} · 点切换"
-        draw_text(dst, lx + 12, ly + 33, ai_txt, ai_col, "pet12")
-        draw_right(dst, lx + lw - 12, ly + 33, right_meta[:12], p["muted"], "pet12")
+        draw_button(dst, RECTS["photo"], "拍照", p, border=pal_color(mix_rgb(PALETTE_RGB["border"], (125, 211, 252), 0.46)), fill=p["panel2"], font="pet16", icon="photo", icon_col=p["sky"])
+        draw_button(dst, RECTS["vision"], "识图", p, border=pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.55)), fill=p["panel2"], font="pet16", icon="vision", icon_col=p["mint"])
+        draw_button(dst, RECTS["social"], "串门", p, border=pal_color(mix_rgb(PALETTE_RGB["border"], (251, 146, 60), 0.5)), fill=p["panel2"], font="pet16", icon="social", icon_col=p["orange"])
 
-    def _render_dialog(self, dst, p, t):
-        dx, dy, dw, dh = [int(v) for v in RECTS["dialog_card"]]
-        draw_shadow_card(dst, dx, dy, dw, dh, 13, p["panel"], p["border"], shadow=True, shadow_dy=2)
-        # 圆角左侧主题细条
-        round_rect(dst, dx + 12, dy + 11, 3, 48, 2, p["mint"])
-        # 角色小点 + 标题
-        dst.draw_circle(int(dx + 26), int(dy + 15), 4, p["mint"], -1)
-        draw_text(dst, dx + 36, dy + 7, self.title[:26], p["mint"], "pet12")
+    def _render_tabbar(self, dst, p):
+        for key, label in TABS:
+            x, y, w, h = [int(v) for v in TAB_RECTS[key]]
+            on = (self.view == key)
+            if on:
+                draw_card(dst, x, y, w, h, 12, pal_color((16, 62, 54)), p["mint"], 2)
+                round_rect(dst, x + w // 2 - 14, y + 5, 28, 4, 2, p["mint"])
+                draw_center(dst, x + w // 2, y + 17, label, p["mint"], "pet16")
+            else:
+                draw_card(dst, x, y, w, h, 12, pal_color((14, 24, 40)), p["border"], 1)
+                draw_center(dst, x + w // 2, y + 15, label, p["muted"], "pet16")
 
-        # Agent 小标签（在朗读按钮左侧）
-        tag_col = p["mint"] if not self.pending else p["amber"]
-        draw_pill(dst, 480, dy + 8, 52, 20, "Agent", tag_col, p["panel_dark"], p["border_soft"], font="pet12")
+    def _render_chat_view(self, dst, p, t):
+        px, py, pw, ph = [int(v) for v in RECTS["chat_panel"]]
+        draw_shadow_card(dst, px, py, pw, ph, 14, p["panel"], p["border"], shadow=True, shadow_dy=3)
+        inner_top = py + 8
+        inner_bottom = py + ph - 8
+        visible = inner_bottom - inner_top
+        items, total = self._chat_layout()
 
-        lines = wrap_lines(self.reply, 426, font="pet14", max_lines=2)
-        draw_text(dst, dx + 24, dy + 23, lines[0], p["text"], "pet14")
-        if len(lines) > 1:
-            draw_text(dst, dx + 24, dy + 44, lines[1], p["text"], "pet14")
+        if not items:
+            draw_center(dst, px + pw // 2, py + 86, "还没有对话，和我聊聊吧", p["text"], "pet18")
+            draw_center(dst, px + pw // 2, py + 122, "点下方快捷指令，或按住说话", p["muted"], "pet14")
+            draw_center(dst, px + pw // 2, py + 148, "能对话 · 看实时画面 · 用工具 · 定提醒", p["dim"], "pet14")
+        else:
+            max_scroll = max(0, total - visible)
+            scroll = max(0, min(int(self.chat_scroll), max_scroll))
+            self.chat_scroll = scroll
+            y_base = inner_bottom + scroll
+            for it in reversed(items):
+                by = y_base - it["h"]
+                if by + it["h"] <= inner_top:
+                    break
+                if by >= inner_top:
+                    if it["role"] == "user":
+                        bx = px + pw - 8 - it["w"]
+                        fill = pal_color((18, 54, 50))
+                        border = pal_color((34, 110, 96))
+                        who_col = p["mint"]
+                        who = "我"
+                    else:
+                        bx = px + 8
+                        fill = p["panel2"]
+                        border = p["border"]
+                        who_col = p["amber"]
+                        who = str(self.pet.get("name") or "果仔")[:4]
+                    draw_card(dst, bx, by, it["w"], it["h"], 12, fill, border, 1)
+                    try:
+                        tm = time.strftime("%H:%M", time.localtime(it["ts"])) if it["ts"] else ""
+                    except Exception:
+                        tm = ""
+                    head = f"{who}  ·  {tm}" if tm else who
+                    draw_text(dst, bx + 10, by + 6, head[:14], who_col, "pet12")
+                    ly = by + 24
+                    for ln in it["lines"]:
+                        draw_text(dst, bx + 10, ly, ln, p["text"], "pet14")
+                        ly += 19
+                y_base = by - 8
+            if max_scroll > 0:
+                track_x = px + pw - 8
+                track_y = inner_top + 2
+                track_h = visible - 4
+                round_rect(dst, track_x, track_y, 3, track_h, 1, p["panel_dark"])
+                thumb_h = max(18, int(track_h * visible / float(max(1, total))))
+                ratio = scroll / float(max_scroll)
+                thumb_y = int(track_y + (track_h - thumb_h) * ratio)
+                round_rect(dst, track_x, thumb_y, 3, thumb_h, 1, p["border"])
 
-        label = "朗读中" if self.busy_op == "语音朗读" else "朗读"
-        sx, sy, sw, sh = [int(v) for v in RECTS["speak"]]
-        sp_border = pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.6))
-        draw_card(dst, sx, sy, sw, sh, 10, p["panel2"], sp_border)
-        draw_icon(dst, "speak", sx + sw // 2 - 1, sy + 13, p["amber"], p["panel2"])
-        draw_center(dst, sx + sw // 2, sy + 25, label, p["amber"], "pet12")
+        if self.busy_op:
+            draw_pill(dst, px + pw - 128, py + 8, 118, 24, f"思考中 {int(t - self.busy_since)}s", p["amber"], p["panel_dark"], p["panel"], dot_col=p["amber"], font="pet12")
+
+        # 右侧竖排 4 个 46×46 按钮
+        for key, ch, sub in (("chat_page_up", "▲", "更早"), ("chat_page_down", "▼", "更新")):
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            draw_card(dst, rx, ry, rw, rh, 10, p["panel2"], p["border"])
+            draw_center(dst, rx + rw // 2, ry + 5, ch, p["muted"], "pet14")
+            draw_center(dst, rx + rw // 2, ry + 24, sub, p["dim"], "pet12")
+        rx, ry, rw, rh = [int(v) for v in RECTS["chat_speak"]]
+        draw_card(dst, rx, ry, rw, rh, 10, p["panel2"], pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.55)))
+        draw_icon(dst, "speak", rx + rw // 2, ry + 15, p["amber"], p["panel2"])
+        draw_center(dst, rx + rw // 2, ry + 27, "朗读", p["amber"], "pet12")
+        rx, ry, rw, rh = [int(v) for v in RECTS["chat_clear"]]
+        draw_card(dst, rx, ry, rw, rh, 10, p["panel2"], pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["red"], 0.5)))
+        draw_center(dst, rx + rw // 2, ry + 3, "×", p["red"], "pet18")
+        draw_center(dst, rx + rw // 2, ry + 27, "清空", p["red"], "pet12")
+
+        # 快捷指令 chips（42 高）
+        for key, label in (("chip_status", "看状态"), ("chip_photo", "拍一张"), ("chip_social", "去串门"), ("chip_vision", "云端识图")):
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], p["border"])
+            draw_center(dst, rx + rw // 2, ry + (rh - 16) // 2 - 2, label, p["sky"], "pet16")
+
+        # 底行：按住说话 / 朗读 / 最新
+        self._render_mic_card(dst, p, t, RECTS["chat_mic"])
+        draw_button(dst, RECTS["chat_speak_bottom"], "朗读", p, border=pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.55)), fill=p["panel2"], font="pet16", icon="speak", icon_col=p["amber"], label_color=p["amber"])
+        at_latest = self.chat_scroll <= 0
+        draw_button(dst, RECTS["chat_latest"], "最新", p, border=p["border_soft"] if at_latest else p["mint"], fill=p["panel2"], font="pet16", label_color=p["muted"] if at_latest else p["mint"])
+
+    def _render_pager(self, dst, p, up_rect, down_rect, page, pages):
+        for rect, ch, label, enabled in ((up_rect, "▲", "上页", page > 0), (down_rect, "▼", "下页", page < pages - 1)):
+            rx, ry, rw, rh = [int(v) for v in rect]
+            col = p["muted"] if enabled else p["dim"]
+            draw_card(dst, rx, ry, rw, rh, 10, p["panel2"], p["border"])
+            draw_center(dst, rx + rw // 2, ry + 5, ch, col, "pet14")
+            draw_center(dst, rx + rw // 2, ry + 24, label, p["dim"], "pet12")
+
+    def _render_tools_empty(self, dst, p):
+        draw_card(dst, 14, 80, 552, 128, 12, pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["mint"], 0.08)), pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.45)))
+        draw_text(dst, 30, 94, "还没有自定义工具", p["mint"], "pet18")
+        lines = [
+            "把常用命令做成工具，以后在对话里说「运行工具 名字」就能用。",
+            "语音/对话说：添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp",
+        ]
+        yy = 126
+        for ln in lines:
+            for seg in wrap_lines(ln, 512, font="pet14", max_lines=2):
+                draw_text(dst, 30, yy, seg, p["muted"], "pet14")
+                yy += 20
+
+    def _render_tools_view(self, dst, p, t):
+        tools = self.pet.get("custom_tools") or []
+        total = len(tools)
+        pages = max(1, (total + TOOLS_PAGE_SIZE - 1) // TOOLS_PAGE_SIZE)
+        self.tools_page = max(0, min(int(self.tools_page or 0), pages - 1))
+        draw_text(dst, 18, 54, f"我的工具 ({total}/{MAX_CUSTOM_TOOLS})", p["text"], "pet16")
+
+        start = self._page_start(total, TOOLS_PAGE_SIZE, self.tools_page)
+        shown = tools[start:start + TOOLS_PAGE_SIZE]
+        if total == 0:
+            self._render_tools_empty(dst, p)
+        for i, tool in enumerate(shown):
+            cy = 80 + i * 72
+            draw_shadow_card(dst, 14, cy, 552, 66, 12, p["panel"], p["border"], shadow=True, shadow_dy=2)
+            name = str(tool.get("name") or "")[:8]
+            draw_text(dst, 26, cy + 8, name, p["text"], "pet18")
+            nw = min(144, int(text_width(name, "pet18")))
+            draw_text(dst, 26 + nw + 10, cy + 13, f"运行 {int(tool.get('run_count') or 0)} 次", p["dim"], "pet12")
+            desc = str(tool.get("description") or "").strip()
+            cmd = str(tool.get("command") or "")
+            sub = (desc + " · " + cmd) if desc else cmd
+            sub = wrap_lines(sub, 376, font="pet12", max_lines=1)[0]
+            draw_text(dst, 26, cy + 36, sub, p["muted"], "pet12")
+            rx, ry, rw, rh = 418, cy + 11, 82, 44
+            draw_card(dst, rx, ry, rw, rh, 10, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.32)), p["mint"], 2)
+            draw_center(dst, rx + rw // 2, ry + 12, "运行", p["mint"], "pet16")
+            dx, dy, dw, dh = 506, cy + 11, 48, 44
+            draw_card(dst, dx, dy, dw, dh, 10, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["red"], 0.28)), p["red"], 1)
+            draw_center(dst, dx + dw // 2, dy + 12, "删", p["red"], "pet16")
+
+        self._render_pager(dst, p, RECTS["tools_page_up"], RECTS["tools_page_down"], self.tools_page, pages)
+
+        draw_text(dst, 18, 228, "＋ 对话添加：添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp", p["dim"], "pet12")
+        builtin = self.builtin_tools or []
+        chips = [str(b.get("label") or b.get("name") or "")[:6] for b in builtin[:8]] if builtin else list(TOOL_FALLBACK_CHIPS)
+        n_builtin = len(builtin) if builtin else 18
+        draw_text(dst, 18, 262, f"内建能力 {n_builtin} 项（对话中直接说就能调用）", p["text"], "pet14")
+        for i, label in enumerate(chips[:8]):
+            cx = 14 + (i % 4) * 152
+            cy = 288 + (i // 4) * 42
+            draw_card(dst, cx, cy, 146, 34, 9, p["panel"], p["border"])
+            draw_center(dst, cx + 73, cy + 8, label, p["muted"], "pet14")
+        draw_card(dst, 14, 376, 612, 46, 10, pal_color((16, 46, 42)), pal_color((30, 100, 82)))
+        draw_text(dst, 26, 382, "工具 = 常用 shell 命令的快捷方式：", p["mint"], "pet14")
+        draw_text(dst, 26, 402, "也可在对话里说「把查温度做成一个工具」，宠物会用 pet_tool 自动登记。", p["muted"], "pet12")
+
+    def _render_sched_empty(self, dst, p):
+        draw_card(dst, 14, 80, 552, 140, 12, pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["amber"], 0.08)), pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.45)))
+        draw_text(dst, 30, 94, "还没有定时任务", p["amber"], "pet18")
+        lines = [
+            "点下方快捷添加，或者按住说话 / 在对话里说：",
+            "「每天 8 点提醒我喝水」 「每 30 分钟提醒我起来活动」",
+            "「10 分钟后提醒我收衣服」",
+        ]
+        yy = 128
+        for ln in lines:
+            for seg in wrap_lines(ln, 512, font="pet14", max_lines=2):
+                draw_text(dst, 30, yy, seg, p["muted"], "pet14")
+                yy += 22
+
+    def _render_sched_view(self, dst, p, t):
+        scheds = self.pet.get("schedules") or []
+        total = len(scheds)
+        pages = max(1, (total + SCHED_PAGE_SIZE - 1) // SCHED_PAGE_SIZE)
+        self.sched_page = max(0, min(int(self.sched_page or 0), pages - 1))
+        enabled_n = sum(1 for s in scheds if s.get("enabled", True))
+        draw_text(dst, 18, 54, f"定时任务 ({total}/{MAX_SCHEDULES}) · 启用 {enabled_n}", p["text"], "pet16")
+
+        start = self._page_start(total, SCHED_PAGE_SIZE, self.sched_page)
+        shown = scheds[start:start + SCHED_PAGE_SIZE]
+        if total == 0:
+            self._render_sched_empty(dst, p)
+        now = time.time()
+        for i, s in enumerate(shown):
+            cy = 80 + i * 72
+            enabled = bool(s.get("enabled", True))
+            draw_shadow_card(dst, 14, cy, 552, 66, 12, p["panel"], p["border"], shadow=True, shadow_dy=2)
+            draw_text(dst, 26, cy + 9, str(s.get("title") or "提醒")[:12], p["text"] if enabled else p["muted"], "pet18")
+            draw_text(dst, 26, cy + 36, describe_schedule_local(s, now)[:26], p["muted"] if enabled else p["dim"], "pet14")
+            tx, ty, tw, th = 398, cy + 11, 86, 44
+            if enabled:
+                draw_card(dst, tx, ty, tw, th, 10, pal_color((16, 52, 46)), p["mint"], 1)
+                draw_center(dst, tx + tw // 2, ty + 12, "开", p["mint"], "pet16")
+            else:
+                draw_card(dst, tx, ty, tw, th, 10, p["panel2"], p["dim"], 1)
+                draw_center(dst, tx + tw // 2, ty + 12, "关", p["dim"], "pet16")
+            dx, dy, dw, dh = 492, cy + 11, 50, 44
+            draw_card(dst, dx, dy, dw, dh, 10, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["red"], 0.28)), p["red"], 1)
+            draw_center(dst, dx + dw // 2, dy + 12, "删", p["red"], "pet16")
+
+        self._render_pager(dst, p, RECTS["sched_page_up"], RECTS["sched_page_down"], self.sched_page, pages)
+
+        draw_text(dst, 18, 300, "快速添加（点一下就能创建）", p["text"], "pet14")
+        for key, label in (("sched_chip1", "1分钟后 · 喝水"), ("sched_chip2", "每30分钟 · 活动"), ("sched_chip3", "每天08:00 · 早安")):
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], p["border"])
+            draw_center(dst, rx + rw // 2, ry + (rh - 16) // 2 - 2, label, p["sky"], "pet16")
+        draw_text(dst, 18, 382, "语音说：「每天8点提醒我喝水」「10分钟后提醒我收衣服」", p["dim"], "pet12")
+        draw_text(dst, 18, 402, "到点后：气泡提醒 + 自动写入对话记录（可朗读）", p["dim"], "pet12")
+
+    def _render_live_view(self, dst, p, t):
+        vx, vy, vw, vh = [int(v) for v in RECTS["viewfinder"]]
+        draw_card(dst, vx - 3, vy - 3, vw + 6, vh + 6, 12, p["panel"], p["border"], 2)
+        frame = self.live_frame
+        drawn = False
+        if frame is not None:
+            try:
+                dst.draw_image(vx, vy, frame)
+                drawn = True
+            except Exception:
+                drawn = False
+        if not drawn:
+            draw_card(dst, vx, vy, vw, vh, 8, p["deep"], p["border_soft"], 1)
+            if self.live_err:
+                draw_center(dst, vx + vw // 2, vy + vh // 2 - 24, "实时画面暂不可用", p["amber"], "pet18")
+                for i, seg in enumerate(wrap_lines(self.live_err, vw - 40, font="pet14", max_lines=2)):
+                    draw_center(dst, vx + vw // 2, vy + vh // 2 + 4 + i * 22, seg, p["muted"], "pet14")
+                draw_center(dst, vx + vw // 2, vy + vh // 2 + 54, "点「关闭」返回，或稍后再进画面页重试", p["dim"], "pet12")
+            elif self.live_cam is not None:
+                draw_center(dst, vx + vw // 2, vy + vh // 2 - 10, "正在取景…", p["text"], "pet18")
+            else:
+                draw_center(dst, vx + vw // 2, vy + vh // 2 - 10, "正在启动相机…", p["text"], "pet18")
+
+        draw_pill(dst, vx + 8, vy + 8, 88, 28, "LIVE", p["red"], p["panel_dark"], p["red"], dot_col=p["red"], font="pet14")
+        if frame is not None and self.live_fps > 0:
+            draw_right(dst, vx + vw - 10, vy + 16, f"{int(round(self.live_fps))} fps · 480×320", p["text"], "pet12")
+
+        note_active = bool(self.live_note and time.monotonic() < self.live_note_until)
+        note = self.live_note if note_active else "说「你看到了什么」可直接问宠物 · 实时取景不录像"
+        draw_card(dst, vx + 8, vy + vh - 40, vw - 16, 32, 9, p["panel_dark"], p["border"], 1)
+        draw_center(dst, vx + vw // 2, vy + vh - 31, note[:30], p["amber"] if note_active else p["muted"], "pet14")
+
+        for key, label, col, accent in (
+            ("live_snap", "拍一张", p["sky"], (125, 211, 252)),
+            ("live_ask", "问问宠物", p["mint"], PALETTE_RGB["mint"]),
+            ("live_close", "关闭", p["red"], PALETTE_RGB["red"]),
+        ):
+            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
+            b_col = pal_color(mix_rgb(PALETTE_RGB["border"], accent, 0.55))
+            fill = pal_color(mix_rgb(PALETTE_RGB["panel2"], accent, 0.18)) if key == "live_ask" else p["panel2"]
+            draw_card(dst, rx, ry, rw, rh, 12, fill, b_col, 2 if key == "live_ask" else 1)
+            draw_center(dst, rx + rw // 2, ry + 15, label, col, "pet18")
 
     def _render_modal(self, dst, p):
         top = self.pending[0]

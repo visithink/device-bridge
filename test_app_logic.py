@@ -433,5 +433,154 @@ class BridgeAppAITests(unittest.TestCase):
         self.assertEqual(bridge.message_body, "B4")
 
 
+class FakeCanvas:
+    """记录绘制调用的假画布（只验证渲染不崩溃与产出文字，不做像素比较）。"""
+
+    def __init__(self):
+        self.calls = {"rect": 0, "line": 0, "circle": 0, "string": 0, "image": 0}
+
+    def draw_rect(self, *a, **k):
+        self.calls["rect"] += 1
+
+    def draw_line(self, *a, **k):
+        self.calls["line"] += 1
+
+    def draw_circle(self, *a, **k):
+        self.calls["circle"] += 1
+
+    def draw_string(self, *a, **k):
+        self.calls["string"] += 1
+
+    def draw_image(self, *a, **k):
+        self.calls["image"] += 1
+
+
+def _rect_overlap(a, b):
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah
+
+
+class SmallScreenLayoutTests(unittest.TestCase):
+    """DeviceBridge 2.0 的小屏热区布局与补光单键状态机。"""
+
+    def _make_bridge(self):
+        bridge = app.BridgeApp()
+        bridge._apply_agent_status({"device_id": "a", "mode": "direct"}, {"device_id": "a", "mode": "direct", "peer_id": "b"})
+        self.workers = []
+        bridge._start_worker = lambda target, *args: self.workers.append((target, args))
+        return bridge
+
+    def test_60_hotspots_inside_screen_and_no_overlap(self):
+        rects = [("mic", app.MIC_RECT), ("exit", app.EXIT_RECT), ("pet", app.PET_BTN_RECT)]
+        rects += [(k, r) for k, _t, _h, r in app.ACTION_BUTTONS]
+        for name, (x, y, w, h) in rects:
+            self.assertGreaterEqual(x, 0, name)
+            self.assertGreaterEqual(y, 0, name)
+            self.assertLessEqual(x + w, app.SCREEN_W, name)
+            self.assertLessEqual(y + h, app.SCREEN_H, name)
+            if name != "pet":  # 顶栏既有宠物胶囊 32px 高，属保留坐标，不随本轮放大
+                self.assertGreaterEqual(h, 40, f"{name} 热区高度不足 40px")
+        for i in range(len(rects)):
+            for j in range(i + 1, len(rects)):
+                self.assertFalse(_rect_overlap(rects[i][1], rects[j][1]), f"{rects[i][0]} 与 {rects[j][0]} 重叠")
+        for kind, _t, _h, rect in app.ACTION_BUTTONS:
+            self.assertGreaterEqual(rect[3], 46, f"{kind} 主操作热区应 ≥46px")
+        # 主操作与结果/预览卡都在左列右侧，不侵占预览与结果阅读区
+        for kind, _t, _h, rect in app.ACTION_BUTTONS:
+            self.assertFalse(_rect_overlap(rect, app.PREVIEW_CARD_RECT), kind)
+            self.assertFalse(_rect_overlap(rect, app.RESULT_CARD_RECT), kind)
+            self.assertGreaterEqual(rect[0], app.RIGHT_X, kind)
+        # 宠物入口保留旧坐标命中点
+        x, y, w, h = app.PET_BTN_RECT
+        self.assertTrue(x <= 240 <= x + w and y <= 30 <= y + h)
+
+    def test_61_touch_each_action_button_maps_to_kind(self):
+        bridge = self._make_bridge()
+        seen = []
+        bridge.start_action = lambda kind, source="button", text="", remember=True, message=None: seen.append((kind, source))
+        for kind, _title, _hint, (x, y, w, h) in app.ACTION_BUTTONS:
+            bridge.handle_touch(x + w // 2, y + h // 2, True, False)
+            bridge.handle_touch(x + w // 2, y + h // 2, False, True)
+        self.assertEqual(seen, [(k, "button") for k, _t, _h, _r in app.ACTION_BUTTONS])
+
+    def test_62_touch_disabled_while_busy_and_pet_exit_shortcuts(self):
+        bridge = self._make_bridge()
+        seen = []
+        bridge.start_action = lambda kind, *a, **k: seen.append(kind)
+        bridge.busy_kind = "call"
+        x, y, w, h = app.ACTION_BUTTONS[0][3]
+        bridge.handle_touch(x + 10, y + 10, True, False)
+        self.assertEqual(seen, [])
+        bridge.busy_kind = None
+        bridge.handle_touch(240, 30, True, False)
+        self.assertEqual(bridge.next_app, "pineapet")
+        self.assertTrue(bridge.stop)
+        bridge2 = self._make_bridge()
+        bridge2.handle_touch(app.RIGHT_X + 20, app.EXIT_RECT[1] + 20, True, False)
+        self.assertTrue(bridge2.stop)
+        self.assertIsNone(bridge2.next_app)
+
+    def test_63_led_toggle_is_single_button_state_machine(self):
+        bridge = self._make_bridge()
+        bridge.voice.state = "ready"
+        self.assertFalse(bridge.led_on)
+        bridge.start_action("led_toggle")
+        self.assertTrue(bridge.led_on)
+        self.assertEqual(self.workers[-1][1][0]["kind"], "led_on")
+        bridge.busy_kind = None
+        bridge.start_action("led_toggle")
+        self.assertFalse(bridge.led_on)
+        self.assertEqual(self.workers[-1][1][0]["kind"], "led_off")
+
+    def test_64_led_state_syncs_with_result_and_rolls_back_on_failure(self):
+        bridge = self._make_bridge()
+        bridge.led_on = True  # 乐观切换为「打开」
+        act = {"kind": "led_on", "tool": "led.set", "args": {"on": True}, "label": "打开对端灯"}
+        bridge.results.put(("action_ok", act, {"on": False, "device": "b"}, 18, "button", "b", None))
+        bridge.busy_kind = "call"
+        bridge.advance()
+        self.assertFalse(bridge.led_on)  # 以对端回报为准
+        self.assertIn("关闭", bridge.message_title)
+
+        act2 = {"kind": "led_off", "tool": "led.set", "args": {"on": False}, "label": "关闭对端灯"}
+        bridge.led_on = False
+        bridge.results.put(("action_fail", act2, "对端超时", "button"))
+        bridge.busy_kind = "call"
+        bridge.advance()
+        self.assertTrue(bridge.led_on)  # 失败回滚乐观切换
+
+        class HarnessError(Exception):
+            raw = {"code": "timeout", "message": "timeout"}
+
+        act3 = {"kind": "led_on", "tool": "led.set", "args": {"on": True}, "label": "打开对端灯"}
+        bridge.led_on = True
+        bridge.results.put(("action_harness_error", act3, HarnessError("timeout"), "button"))
+        bridge.busy_kind = "call"
+        bridge.advance()
+        self.assertFalse(bridge.led_on)
+
+    def test_65_render_all_states_without_error(self):
+        bridge = self._make_bridge()
+        bridge.voice.state = "ready"
+        fake_img = types.SimpleNamespace(Color=types.SimpleNamespace(from_rgb=lambda *rgb: rgb))
+        saved = (app.image, app._PALETTE)
+        app.image = fake_img
+        app._PALETTE = None
+        try:
+            states = []
+            c = FakeCanvas(); bridge.render(c); states.append(("idle", c))
+            bridge.busy_kind = "call"; bridge.busy_label = "正在测试连通"; c = FakeCanvas(); bridge.render(c); states.append(("busy", c))
+            bridge.busy_kind = None
+            bridge.recording = True; bridge.record_started = 0.0; bridge.record_seconds = 0.0; c = FakeCanvas(); bridge.render(c); states.append(("rec", c))
+            bridge.recording = False
+            bridge.led_on = True; bridge.voice_text = "拍张照片"; bridge.message_title = "对端 b 拍照完成"; bridge.message_body = "已收到对端画面：320×240，约 18 KB，耗时 420 ms。"; bridge.preview_path = ""; c = FakeCanvas(); bridge.render(c); states.append(("led_on", c))
+            for name, canvas in states:
+                self.assertGreater(canvas.calls["string"], 8, f"{name} 状态未见文字绘制")
+                self.assertGreater(canvas.calls["rect"], 4, f"{name} 状态未见卡片绘制")
+        finally:
+            app.image, app._PALETTE = saved
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

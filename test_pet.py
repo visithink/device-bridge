@@ -828,5 +828,211 @@ class PetCameraIsolationTests(unittest.TestCase):
         self.assertNotIn(secret, logged, "错误日志也不能泄漏密钥")
 
 
+# ---------------------------------------------------------------------------
+# 2.0 新能力：定时任务 / 自定义工具 / 对话历史 / 实时画面提问
+# ---------------------------------------------------------------------------
+class NewAgentOpsTests(PetEngineCase):
+    def _jpg(self, path: Path, payload: bytes = b"") -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xff\xd8\xff\xe0" + (payload or b"fake-jpeg-body") + b"\xff\xd9")
+        return path
+
+    def test_40_schedule_daily_interval_once_lifecycle(self):
+        st = self.eng.state
+        now = time.mktime((2026, 12, 23, 7, 0, 0, 0, 0, -1))
+        r = st.add_schedule("该喝水啦", "daily", "08:00", now=now)
+        self.assertTrue(r["ok"], r)
+        s_daily = r["schedule"]
+        self.assertEqual(s_daily["time"], "08:00")
+        self.assertEqual(s_daily["next_ts"], time.mktime((2026, 12, 23, 8, 0, 0, 0, 0, -1)))
+        self.assertEqual(st.due_schedules(now + 3599), [])
+        fired = st.due_schedules(now + 3601)
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(fired[0]["title"], "该喝水啦")
+        pub = [s for s in st.public_schedules() if s["id"] == s_daily["id"]][0]
+        self.assertEqual(pub["run_count"], 1)
+        self.assertTrue(pub["enabled"])
+        self.assertEqual(pub["next_ts"], time.mktime((2026, 12, 24, 8, 0, 0, 0, 0, -1)))
+
+        r2 = st.add_schedule("起来活动", "interval", every_min=30, now=now)
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["schedule"]["every_min"], 30)
+        self.assertEqual(r2["schedule"]["next_ts"], now + 1800)
+        fired2 = st.due_schedules(now + 1801)
+        self.assertEqual([f["title"] for f in fired2], ["起来活动"])
+        nxt2 = [s for s in st.public_schedules() if s["id"] == r2["schedule"]["id"]][0]
+        self.assertEqual(nxt2["next_ts"], now + 1801 + 1800)
+
+        r3 = st.add_schedule("收衣服", "once", after_min=10, now=now)
+        self.assertTrue(r3["ok"])
+        self.assertEqual(st.due_schedules(now + 599), [])
+        fired3 = st.due_schedules(now + 601)
+        self.assertEqual([f["title"] for f in fired3], ["收衣服"])
+        pub3 = [s for s in st.public_schedules() if s["id"] == r3["schedule"]["id"]][0]
+        self.assertFalse(pub3["enabled"])
+        later = st.due_schedules(now + 10000)
+        self.assertEqual([f["title"] for f in later], ["起来活动"], "interval 应按周期再次触发")
+        self.assertNotIn("收衣服", [f["title"] for f in later], "once 触发一次后不得再触发")
+
+        # 开关与删除、非法入参
+        off = st.toggle_schedule(r2["schedule"]["id"], False)
+        self.assertTrue(off["ok"])
+        self.assertFalse(off["schedule"]["enabled"])
+        on = st.toggle_schedule(r2["schedule"]["id"])
+        self.assertTrue(on["schedule"]["enabled"])
+        self.assertTrue(st.remove_schedule(r2["schedule"]["id"])["ok"])
+        self.assertFalse(st.add_schedule("x", "daily", "25:99")["ok"])
+        self.assertFalse(st.add_schedule("", "daily", "08:00")["ok"])
+        self.assertFalse(st.add_schedule("x", "weird")["ok"])
+        # 持久化：重新加载仍保留
+        st2 = pet_state.PetState(self.tmp / "state_a.json")
+        titles = [s["title"] for s in st2.public_schedules()]
+        self.assertIn("该喝水啦", titles)
+
+    def test_41_custom_tool_crud_and_actions(self):
+        st = self.eng.state
+        r = st.add_custom_tool("查温度", "读取 CPU 温度", "echo TEMP42")
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(st.add_custom_tool("查温度", "重复", "echo dup")["ok"])
+        self.assertFalse(st.add_custom_tool("空命令", "", "")["ok"])
+
+        lst = self.eng.handle_action({"op": "tool_list"})
+        self.assertTrue(lst["ok"])
+        self.assertEqual([t["name"] for t in lst["tools"]], ["查温度"])
+        self.assertGreaterEqual(len(lst["builtin"]), 10)
+
+        run_res = self.eng.handle_action({"op": "tool_run", "name": "查温度"})
+        self.assertTrue(run_res["ok"], run_res)
+        self.assertIn("TEMP42", run_res["stdout"])
+        self.assertIn("查温度", run_res["reply"])
+        self.assertEqual(st.public_custom_tools()[0]["run_count"], 1)
+
+        # {args} 占位符 + 追加参数
+        self.assertTrue(st.add_custom_tool("回声", "返回参数", "echo {args}")["ok"])
+        rr = self.eng.handle_action({"op": "tool_run", "name": "回声", "args": "hello_9"})
+        self.assertTrue(rr["ok"])
+        self.assertIn("hello_9", rr["stdout"])
+
+        # 删除
+        rm = self.eng.handle_action({"op": "tool_remove", "name": "回声"})
+        self.assertTrue(rm["ok"])
+        self.assertEqual([t["name"] for t in st.public_custom_tools()], ["查温度"])
+
+        # 危险命令走屏幕确认，不直接执行
+        self.assertTrue(st.add_custom_tool("重启", "重启板子", "reboot")["ok"])
+        danger = self.eng.handle_action({"op": "tool_run", "name": "重启"})
+        self.assertEqual(danger.get("status"), "needs_confirmation")
+        pend = self.eng.pending_for_ui()
+        self.assertEqual(len(pend), 1)
+        self.assertIn("reboot", pend[0]["summary"])
+        self.eng.reject(pend[0]["confirm_id"])
+
+        # 远程 origin 不能管理
+        denied = self.eng._execute_local_tool("pet_tool", {"action": "list"}, origin="peer-b")
+        self.assertFalse(denied["ok"])
+
+    def test_42_reflex_schedule_and_tools_parsing(self):
+        r = self.eng.chat_owner("每天 8 点提醒我喝水")
+        self.assertEqual(r.get("mode"), "local_reflex", r)
+        sch = self.eng.state.public_schedules()
+        self.assertEqual(len(sch), 1)
+        self.assertEqual((sch[0]["kind"], sch[0]["time"], sch[0]["title"]), ("daily", "08:00", "喝水"))
+        self.assertIn("每天 08:00", r["reply"])
+
+        self.eng.chat_owner("每 30 分钟提醒我起来活动")
+        self.eng.chat_owner("10 分钟后提醒我收衣服")
+        sch = self.eng.state.public_schedules()
+        kinds = {s["title"]: s["kind"] for s in sch}
+        self.assertEqual(kinds.get("起来活动"), "interval")
+        self.assertEqual(kinds.get("收衣服"), "once")
+
+        r_list = self.eng.chat_owner("我有哪些提醒")
+        self.assertIn("喝水", r_list["reply"])
+        self.assertIn("收衣服", r_list["reply"])
+
+        r_rm = self.eng.chat_owner("取消提醒 收衣服")
+        self.assertTrue(r_rm["ok"])
+        self.assertNotIn("收衣服", [s["title"] for s in self.eng.state.public_schedules()])
+
+        # 自定义工具：添加 → 查看 → 运行 → 删除
+        r_add = self.eng.chat_owner("添加工具 查温度 = echo TEMP42")
+        self.assertTrue(r_add.get("ok"), r_add)
+        self.assertIn("查温度", [t["name"] for t in self.eng.state.public_custom_tools()])
+        r_tools = self.eng.chat_owner("我有哪些工具")
+        self.assertIn("查温度", r_tools["reply"])
+        r_run = self.eng.chat_owner("运行工具 查温度")
+        self.assertIn("TEMP42", r_run["reply"])
+        r_del = self.eng.chat_owner("删除工具 查温度")
+        self.assertEqual(self.eng.state.public_custom_tools(), [])
+        # 原有 shell 反射不能被破坏
+        r_sh = self.eng.chat_owner("执行 echo still_shell_ok")
+        self.assertIn("still_shell_ok", r_sh["reply"])
+
+    def test_43_llm_function_calling_schedule_and_tool(self):
+        self.eng.ai_enabled = True
+        fc1 = {"choices": [{"message": {"tool_calls": [{"id": "c1", "type": "function", "function": {"name": "pet_schedule", "arguments": json.dumps({"action": "add", "kind": "daily", "time": "09:30", "text": "晨会"}, ensure_ascii=False)}}]}}]}
+        fin = {"choices": [{"message": {"content": "定好啦！每天 09:30 提醒你晨会。"}}]}
+        schemas = {s["function"]["name"] for s in schemas_for_origin("owner")}
+        self.assertTrue({"pet_schedule", "pet_tool"}.issubset(schemas))
+        remote_schemas = {s["function"]["name"] for s in schemas_for_origin("peer-b")}
+        self.assertFalse({"pet_schedule", "pet_tool"} & remote_schemas)
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=[fc1, fin]):
+            # 不用「每天 N 点」句式，避开本地反射，专门验证 LLM function calling 链路
+            r = self.eng.chat_owner("以后每个工作日早上九点半叫我开晨会")
+        self.assertEqual(r.get("mode"), "agent", r)
+        self.assertIn("pet_schedule", r.get("tools_used", []))
+        self.assertEqual([(s["time"], s["title"]) for s in self.eng.state.public_schedules()], [("09:30", "晨会")])
+
+    def test_44_vision_frame_validates_path_binds_photo_and_confirms(self):
+        base = self.tmp / "petroot"
+        good = self._jpg(base / "captures" / "live_1.jpg")
+        outside = self._jpg(self.tmp / "outside.jpg")
+        bad = base / "captures" / "bad.jpg"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"not-a-jpeg")
+        with mock.patch.object(pet_agent, "_root_dir", return_value=base):
+            r_out = self.eng.handle_action({"op": "vision_frame", "photo_path": str(outside), "question": "?"})
+            self.assertFalse(r_out["ok"])
+            self.assertEqual(r_out.get("code"), "invalid_path")
+            r_bad = self.eng.handle_action({"op": "vision_frame", "photo_path": str(bad), "question": "?"})
+            self.assertFalse(r_bad["ok"])
+            self.assertEqual(r_bad.get("code"), "invalid_image")
+            r_ok = self.eng.handle_action({"op": "vision_frame", "photo_path": str(good), "question": "画面里有什么"})
+            self.assertTrue(r_ok["ok"], r_ok)
+            pend = self.eng.pending_for_ui()
+            self.assertEqual(len(pend), 1)
+            self.assertEqual(pend[0]["risk"], "privacy")
+            self.assertEqual(pend[0]["photo_path"], str(good.resolve()))
+            # 确认前绝不上传
+            with mock.patch.object(pet_agent, "vision_describe", return_value={"description": "一只松果", "model": "v"}) as vd:
+                vd.assert_not_called()
+                approved = self.eng.approve(pend[0]["confirm_id"])
+            self.assertTrue(approved["ok"], approved)
+            vd.assert_called_once()
+            self.assertEqual(vd.call_args[0][0], good.read_bytes())
+            self.assertIn("一只松果", approved["reply"])
+
+    def test_45_tick_emits_reminder_and_history_api(self):
+        st = self.eng.state
+        r = st.add_schedule("喝水", "interval", every_min=5)
+        self.assertTrue(r["ok"])
+        with st.lock:
+            st.data["schedules"][0]["next_ts"] = time.time() - 1
+        self.eng._check_schedules()
+        evs = self.eng.events_after(0)["events"]
+        rem = [e for e in evs if e["type"] == "reminder"]
+        self.assertEqual(len(rem), 1)
+        self.assertEqual(rem[0]["title"], "喝水")
+        self.assertIn("定时提醒", rem[0]["reply"])
+        self.assertEqual(st.public_schedules()[0]["run_count"], 1)
+        hist = self.eng.handle_action({"op": "history", "limit": 10})
+        self.assertTrue(hist["ok"])
+        self.assertTrue(any("定时提醒" in m["content"] for m in hist["messages"]))
+        self.eng.chat_owner("记住 我喜欢松果")
+        hist2 = self.eng.handle_action({"op": "history", "limit": 10})
+        self.assertTrue(any(m["role"] == "user" and "松果" in m["content"] for m in hist2["messages"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

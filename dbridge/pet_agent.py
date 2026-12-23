@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
@@ -38,7 +39,7 @@ from .pet_llm import (
     schemas_for_origin,
 )
 from .pet_policy import classify_shell, redact_text, summarize_shell
-from .pet_state import SOCIAL_KINDS, PetState
+from .pet_state import BUILTIN_TOOLS, SOCIAL_KINDS, PetState
 from .tools import current_context
 
 CARE_OPS = {"feed", "pat", "play", "train", "sleep", "wake"}
@@ -207,6 +208,7 @@ class PetEngine:
             "pending": pending,
             "pending_count": len(pending),
             "last_reply": self._last_reply,
+            "history": self.state.recent_history(16),
             "ts": round(time.time(), 3),
         }
 
@@ -402,6 +404,105 @@ class PetEngine:
                 self.state.data["history"] = []
                 self.state.save()
             return {"ok": True, "reply": "我们刚才的闲聊我清空啦，不过我记得你的喜好和咱们一起成长的经验！"}
+
+        if op == "history":
+            msgs = self.state.recent_history(int(body.get("limit") or 16))
+            return {"ok": True, "messages": msgs, "count": len(msgs)}
+
+        if op == "vision_frame":
+            path = str(body.get("photo_path") or "").strip()
+            question = str(body.get("question") or "请用中文简洁描述这张照片里有什么，重点是什么物体、颜色和动作。")[:300]
+            reply_bad = {"ok": False, "reply": "这张画面没能用上，再试一次吧。", "pending": self.pending_for_ui()}
+            if not path:
+                return dict(reply_bad, code="invalid_path", error="缺少 photo_path")
+            base = _root_dir().resolve()
+            try:
+                p = Path(path).resolve()
+                p.relative_to(base)
+            except Exception:
+                return dict(reply_bad, code="invalid_path", error="只能使用本机宠物目录里的照片。", reply="这张照片不在我的本机相册里，我不能上传它。")
+            if not p.is_file():
+                return dict(reply_bad, code="not_found", error="照片文件不存在。", reply="我没找到这一帧画面，再拍一张吧。")
+            try:
+                raw = p.read_bytes()
+            except OSError as exc:
+                return dict(reply_bad, code="io_error", error=f"{type(exc).__name__}: {exc}"[:120], reply="画面读取失败，再试一次吧。")
+            if raw[:2] != b"\xff\xd8" or raw[-2:] != b"\xff\xd9" or len(raw) > 5 * 1024 * 1024:
+                return dict(reply_bad, code="invalid_image", error="不是有效的 JPEG 照片。", reply="这一帧不是有效的 JPEG 图片，得重拍一下哦。")
+            # 只绑定这一张真实帧：_start_vision_consent 会优先使用 120 秒内的 _last_photo
+            self._last_photo = {"path": str(p), "ts": time.time(), "bytes": len(raw)}
+            self.emit("photo_ready", path=str(p), bytes=len(raw), uploaded=False)
+            pending = self._start_vision_consent(question)
+            reply = "我拿到这一帧画面啦，确认框已经弹出来～你点「确认」我才把这一张照片发给云端视觉模型。"
+            self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
+            return {"ok": True, "reply": reply, "message_id": self._last_message_id, "photo_path": str(p), "pending_info": pending, "pending": self.pending_for_ui()}
+
+        if op in ("schedule_list", "schedule_add", "schedule_remove", "schedule_toggle"):
+            if op == "schedule_list":
+                return {"ok": True, "schedules": self.state.public_schedules(), "reply": self._schedules_text()}
+            if op == "schedule_add":
+                res = self.state.add_schedule(
+                    title=str(body.get("title") or body.get("text") or ""),
+                    kind=str(body.get("kind") or "daily"),
+                    time_str=str(body.get("time") or ""),
+                    every_min=body.get("every_min") if body.get("every_min") is not None else 30,
+                    after_min=body.get("after_min") if body.get("after_min") is not None else 10,
+                    prompt=str(body.get("prompt") or ""),
+                    tool=str(body.get("tool") or ""),
+                    args=body.get("args") if isinstance(body.get("args"), dict) else None,
+                )
+                reply = res.get("text") or res.get("error") or "定时任务没加上。"
+                if res.get("ok"):
+                    self.emit("schedule_changed")
+                    self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
+                return dict(res, reply=reply, pending=self.pending_for_ui())
+            if op == "schedule_run":
+                key = str(body.get("id") or body.get("title") or "")
+                hit = None
+                for s in self.state.public_schedules():
+                    if str(s.get("id")) == key or str(s.get("title")) == key:
+                        hit = s
+                        break
+                if hit is None:
+                    return {"ok": False, "error": "没有找到这条定时任务。", "reply": "我没找到这条任务。", "schedules": self.state.public_schedules()}
+                threading.Thread(
+                    target=self._run_schedule_task, args=(hit,), name=f"pet-task-now-{hit.get('id')}", daemon=True
+                ).start()
+                return {"ok": True, "reply": f"现在先执行一次「{hit.get('title')}」。", "schedules": self.state.public_schedules()}
+            if op == "schedule_remove":
+                res = self.state.remove_schedule(str(body.get("id") or body.get("title") or ""))
+                if res.get("ok"):
+                    self.emit("schedule_changed")
+                return dict(res, reply=res.get("text") or res.get("error") or "", pending=self.pending_for_ui())
+            res = self.state.toggle_schedule(str(body.get("id") or body.get("title") or ""), body.get("enabled"))
+            if res.get("ok"):
+                self.emit("schedule_changed")
+            return dict(res, reply=res.get("text") or res.get("error") or "", pending=self.pending_for_ui())
+
+        if op in ("tool_list", "tool_add", "tool_remove", "tool_run"):
+            if op == "tool_list":
+                return {"ok": True, "tools": self.state.public_custom_tools(), "builtin": BUILTIN_TOOLS, "reply": self._tools_text()}
+            if op == "tool_add":
+                res = self.state.add_custom_tool(str(body.get("name") or ""), str(body.get("description") or ""), str(body.get("command") or ""))
+                if res.get("ok"):
+                    self.emit("tool_changed")
+                return dict(res, reply=res.get("text") or res.get("error") or "", pending=self.pending_for_ui())
+            if op == "tool_remove":
+                res = self.state.remove_custom_tool(str(body.get("id") or body.get("name") or ""))
+                if res.get("ok"):
+                    self.emit("tool_changed")
+                return dict(res, reply=res.get("text") or res.get("error") or "", pending=self.pending_for_ui())
+            key = str(body.get("id") or body.get("name") or "")
+            tool = self.state.find_custom_tool(key)
+            if not tool:
+                return {"ok": False, "error": f"没有找到工具「{key}」。", "reply": f"我的工具箱里没有叫「{key}」的工具，要先用「添加工具」登记一下哦。", "tools": self.state.public_custom_tools(), "pending": self.pending_for_ui()}
+            res = self._run_custom_tool(tool, str(body.get("args") or ""), origin="owner", approved=False)
+            if res.get("status") != "needs_confirmation":
+                reply = res.get("reply") or ""
+                self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
+                self.emit("reply", message_id=self._last_message_id, reply=reply, role="pet")
+                res = dict(res, reply=reply, message_id=self._last_message_id)
+            return dict(res, pending=self.pending_for_ui())
 
         raise BridgeError("invalid_args", f"未知的宠物操作：{op}")
 
@@ -830,7 +931,188 @@ class PetEngine:
                 return {"ok": False, "error": "对端委派任务中不能再向外委派，防止循环调用。"}
             return self.delegate_peer(str(params.get("peer") or "") or None, str(params.get("task") or ""))
 
+        if name == "pet_schedule":
+            if not is_owner:
+                return {"ok": False, "code": "forbidden", "error": "只有本机主人可以设置定时提醒。"}
+            act = str(params.get("action") or "list").strip().lower()
+            if act == "add":
+                res = self.state.add_schedule(
+                    title=str(params.get("text") or ""),
+                    kind=str(params.get("kind") or "daily"),
+                    time_str=str(params.get("time") or ""),
+                    every_min=params.get("every_min") if params.get("every_min") is not None else 30,
+                    after_min=params.get("after_min") if params.get("after_min") is not None else 10,
+                )
+                if res.get("ok"):
+                    self.emit("schedule_changed")
+                return res
+            if act == "list":
+                return {"ok": True, "schedules": self.state.public_schedules(), "text": self._schedules_text()}
+            if act == "remove":
+                res = self.state.remove_schedule(str(params.get("id") or params.get("text") or ""))
+                if res.get("ok"):
+                    self.emit("schedule_changed")
+                return res
+            if act == "toggle":
+                res = self.state.toggle_schedule(str(params.get("id") or params.get("text") or ""), params.get("enabled"))
+                if res.get("ok"):
+                    self.emit("schedule_changed")
+                return res
+            return {"ok": False, "error": f"未知的定时动作：{act}"}
+
+        if name == "pet_tool":
+            if not is_owner:
+                return {"ok": False, "code": "forbidden", "error": "只有本机主人可以管理自定义工具。"}
+            act = str(params.get("action") or "list").strip().lower()
+            if act == "list":
+                tools = self.state.public_custom_tools()
+                return {"ok": True, "tools": tools, "builtin": BUILTIN_TOOLS, "count": len(tools), "text": self._tools_text()}
+            if act == "add":
+                res = self.state.add_custom_tool(
+                    name=str(params.get("name") or ""),
+                    description=str(params.get("description") or ""),
+                    command=str(params.get("command") or ""),
+                )
+                if res.get("ok"):
+                    self.emit("tool_changed")
+                return res
+            if act == "remove":
+                res = self.state.remove_custom_tool(str(params.get("id") or params.get("name") or ""))
+                if res.get("ok"):
+                    self.emit("tool_changed")
+                return res
+            if act == "run":
+                key = str(params.get("id") or params.get("name") or "")
+                tool = self.state.find_custom_tool(key)
+                if not tool:
+                    return {"ok": False, "error": f"没有找到工具「{key}」。", "text": f"我的工具箱里没有叫「{key}」的工具，要先用「添加工具」登记一下哦。", "tools": self.state.public_custom_tools()}
+                return self._run_custom_tool(tool, str(params.get("args") or ""), origin=origin, approved=approved)
+            return {"ok": False, "error": f"未知的工具动作：{act}"}
+
         return {"ok": False, "error": f"未知工具：{name}"}
+
+    def _run_custom_tool(self, tool: dict[str, Any], args_text: str = "", origin: str = "owner", approved: bool = False) -> dict[str, Any]:
+        """运行用户登记的自定义工具：复用 board_shell 安全策略（危险命令仍走屏幕确认）。"""
+        import shlex
+
+        command = str(tool.get("command") or "").strip()
+        args_text = str(args_text or "").strip()
+        if "{args}" in command:
+            command = command.replace("{args}", shlex.quote(args_text) if args_text else "")
+        elif args_text:
+            command = command + " " + shlex.quote(args_text)
+        cmd = command.strip()
+        if not cmd:
+            return {"ok": False, "error": "工具命令为空。", "reply": "这个工具没有配置命令。"}
+        res = self._execute_local_tool("board_shell", {"command": cmd, "timeout_s": 20}, origin=origin, approved=approved)
+        if res.get("status") == "needs_confirmation":
+            return res
+        with contextlib.suppress(Exception):
+            self.state.mark_tool_run(str(tool.get("id") or ""))
+        ok = bool(res.get("ok"))
+        out = str(res.get("stdout") or "").strip()
+        err = str(res.get("stderr") or "").strip()
+        if res.get("timed_out"):
+            reply = f"工具「{tool.get('name')}」跑超时了，我已经把它停下来啦。"
+        else:
+            brief = (out or err or ("完成" if ok else "没有输出"))[:160]
+            reply = f"工具「{tool.get('name')}」运行{'成功' if ok else '结束'}：{brief}"
+        return {
+            "ok": ok,
+            "tool": tool.get("name"),
+            "command": cmd,
+            "exit_code": res.get("exit_code"),
+            "stdout": out[:1500],
+            "stderr": err[:800],
+            "timed_out": bool(res.get("timed_out")),
+            "reply": reply[:400],
+            "tools": self.state.public_custom_tools(),
+        }
+
+    def _schedules_text(self) -> str:
+        items = self.state.public_schedules()
+        if not items:
+            return "现在还没有定时任务呢。对我说「每天 8 点提醒我喝水」或「10 分钟后提醒我收衣服」就能定一个。"
+        lines = []
+        for s in items[:8]:
+            flag = "" if s.get("enabled", True) else "（已暂停）"
+            lines.append(f"• {self.state.describe_schedule(s)}{flag}")
+        return "我的定时提醒：\n" + "\n".join(lines)
+
+    def _tools_text(self) -> str:
+        tools = self.state.public_custom_tools()
+        if not tools:
+            return f"还没有自定义工具。内建能力有 {len(BUILTIN_TOOLS)} 项；可以说「添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp」加一个小工具。"
+        names = "、".join(str(t.get("name")) for t in tools)
+        return f"我的自定义工具：{names}（共 {len(tools)} 个）。说「运行工具 名字」就能用。"
+
+    def tools_snapshot(self) -> dict[str, Any]:
+        """供前台工具页读取：内建能力清单 + 已添加的自定义工具。"""
+        return {
+            "ok": True,
+            "builtin": [dict(t) for t in BUILTIN_TOOLS],
+            "tools": self.state.public_custom_tools(),
+            "count": len(BUILTIN_TOOLS) + len(self.state.public_custom_tools()),
+        }
+
+    def tasks_snapshot(self) -> dict[str, Any]:
+        """供前台任务页读取：定时任务、下次执行时间与上次结果。"""
+        return {"ok": True, "tasks": self.state.public_schedules(), "now": time.time()}
+
+    def _check_schedules(self) -> None:
+        """后台 tick 每 5 秒检查到期定时任务：发提醒事件、写入对话历史。"""
+        try:
+            due = self.state.due_schedules()
+        except Exception:
+            return
+        for sched in due:
+            title = str(sched.get("title") or "定时提醒")
+            if sched.get("prompt") or sched.get("tool"):
+                # 任务型定时：交给后台线程执行 Agent 或只读工具，不阻塞状态 tick
+                threading.Thread(
+                    target=self._run_schedule_task, args=(sched,), name=f"pet-task-{sched.get('id')}", daemon=True
+                ).start()
+                continue
+            reply = f"⏰ 定时提醒：{title}"
+            self._last_reply = reply
+            self._last_message_id = uuid.uuid4().hex[:10]
+            with contextlib.suppress(Exception):
+                self.state.record_turn("[定时提醒]", reply)
+            self.emit("reminder", id=sched.get("id"), title=title, kind=sched.get("kind"), run_count=sched.get("run_count"), reply=reply, message_id=self._last_message_id)
+            self.emit("bubble", text=reply[:60])
+
+    def _run_schedule_task(self, sched: dict[str, Any]) -> None:
+        """执行一条任务型定时任务：prompt 交给 Agent，tool 走只读工具。"""
+        title = str(sched.get("title") or "定时任务")
+        ok = False
+        text = ""
+        try:
+            tool = str(sched.get("tool") or "")
+            if tool:
+                args = sched.get("args") if isinstance(sched.get("args"), dict) else {}
+                res = self._execute_local_tool_safe(tool, dict(args), origin="owner")
+                ok = bool(res.get("ok"))
+                text = self._summarize_tool_result(tool, res)
+            else:
+                prompt = str(sched.get("prompt") or "").strip()
+                if not prompt:
+                    text = "任务没有配置执行内容。"
+                else:
+                    res = self.chat_owner(prompt[:800])
+                    ok = bool(res.get("ok", True))
+                    text = str(res.get("reply") or "")
+        except Exception as exc:  # noqa: BLE001 - 定时任务失败不能拖垮 tick
+            text = f"执行失败：{type(exc).__name__}: {exc}"[:200]
+        text = " ".join(str(text or "").split())[:300]
+        with contextlib.suppress(Exception):
+            self.state.mark_schedule_result(str(sched.get("id") or ""), ok, text)
+        reply = f"⏰ {title}：{text or '已完成'}"
+        self._last_reply = reply
+        self._last_message_id = uuid.uuid4().hex[:10]
+        with contextlib.suppress(Exception):
+            self.state.record_turn("[定时任务]", reply)
+        self.emit("task_done", id=sched.get("id"), title=title, ok=ok, reply=reply, message_id=self._last_message_id)
+        self.emit("bubble", text=reply[:60])
 
     def _start_vision_consent(self, question: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         photo_path = None
@@ -1049,6 +1331,83 @@ class PetEngine:
             self.emit("tool_done", tool=tool_name, ok=bool(res.get("ok", True)), summary=self._brief_result(res))
             return res
 
+        # 0) 定时任务与自定义工具（仅本机主人；必须先于 shell 正则，避免「运行工具 X」被当成 shell 命令）
+        if origin == "owner":
+            cn_digit = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+            def _num_token(s: str) -> int:
+                s = str(s or "").strip()
+                if s.isdigit():
+                    return int(s)
+                if s in cn_digit:
+                    return cn_digit[s]
+                if "十" in s:
+                    left, _, right = s.partition("十")
+                    tens = cn_digit.get(left, 1) if left else 1
+                    ones = cn_digit.get(right, 0) if right else 0
+                    return tens * 10 + ones
+                return 0
+
+            if re.search(r"(有哪些(?:提醒|定时|闹钟)|我的(?:提醒|定时|闹钟)|定时任务列表|查看(?:定时|提醒)|看看(?:定时|提醒))", t):
+                res = run("pet_schedule", {"action": "list"})
+                return (res.get("text") or res.get("error") or "还没有定时任务。"), trace, tools, True, False, "reflex"
+            m_sch_rm = re.search(r"""(?:取消|删除|删掉|移除)(?:定时|提醒|闹钟)[\s:：]*[「"“']?(.{1,30}?)[」"”']?$""", t)
+            if m_sch_rm and "工具" not in m_sch_rm.group(1):
+                res = run("pet_schedule", {"action": "remove", "id": m_sch_rm.group(1).strip()})
+                return (res.get("text") or res.get("error") or "已取消。"), trace, tools, bool(res.get("ok")), False, "reflex"
+            m_daily = re.search(
+                r"每天\s*(早上|上午|中午|下午|晚上|夜里)?\s*(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*(?:[:：]\s*(\d{1,2})|[点时]\s*(半|\d{1,2})?)?\s*(?:提醒我?|叫我?|喊我?)?\s*(.*)$",
+                t,
+            )
+            if m_daily and m_daily.group(5).strip():
+                hh = _num_token(m_daily.group(2))
+                mm = 30 if (m_daily.group(4) == "半" or m_daily.group(3) == "半") else _num_token(m_daily.group(3) or m_daily.group(4) or 0)
+                if (m_daily.group(1) or "") in ("下午", "晚上", "夜里") and hh < 12:
+                    hh += 12
+                title = m_daily.group(5).strip(" ，,。!！～~")
+                res = run("pet_schedule", {"action": "add", "kind": "daily", "time": f"{hh:02d}:{mm:02d}", "text": title})
+                return (res.get("text") or res.get("error") or "定好啦。"), trace, tools, bool(res.get("ok")), False, "reflex"
+            m_every = re.search(r"每(?:隔)?\s*(\d{1,3}|[一二两三四五六七八九十]{1,3})\s*分钟\s*(?:提醒我?|叫我?|喊我?)?\s*(.*)$", t)
+            if m_every and m_every.group(2).strip():
+                title = m_every.group(2).strip(" ，,。!！～~")
+                res = run("pet_schedule", {"action": "add", "kind": "interval", "every_min": _num_token(m_every.group(1)), "text": title})
+                return (res.get("text") or res.get("error") or "定好啦。"), trace, tools, bool(res.get("ok")), False, "reflex"
+            m_once = re.search(r"(\d{1,4}|[一二两三四五六七八九十]{1,3})\s*分钟后\s*(?:提醒我?|叫我?|喊我?)?\s*(.*)$", t)
+            if m_once and m_once.group(2).strip():
+                title = m_once.group(2).strip(" ，,。!！～~")
+                res = run("pet_schedule", {"action": "add", "kind": "once", "after_min": _num_token(m_once.group(1)), "text": title})
+                return (res.get("text") or res.get("error") or "定好啦。"), trace, tools, bool(res.get("ok")), False, "reflex"
+
+            if re.search(r"(有哪些(?:自定义)?工具|工具列表|我的工具|工具?箱里有)", t):
+                res = run("pet_tool", {"action": "list"})
+                custom = [str(x.get("name")) for x in (res.get("tools") or [])]
+                if custom:
+                    reply = "我的自定义工具：" + "、".join(custom) + f"（共 {len(custom)} 个）；内建还有终端/文件/进程/系统/相机/社交等 {len(res.get('builtin') or [])} 项能力。说「运行工具 名字」就能用～"
+                else:
+                    reply = f"还没有自定义工具。内建能力有 {len(res.get('builtin') or [])} 项；可以说「添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp」加一个。"
+                return reply, trace, tools, True, False, "reflex"
+            m_tool_add = re.search(
+                r"""(?:添加|新增|新建|创建|加)\s*(?:一个|个)?\s*工具[\s:：]*(?:名叫|叫做|叫|名为|名字[:：=]?)?\s*[「"“']?([^\s,，:：=＝「」"“”']{1,12})[」"”']?\s*(?:[=＝:：,，]|命令(?:是|为)?[:：=]?)\s*(.+)$""",
+                t,
+            )
+            if not m_tool_add:
+                m_make = re.search(r"把(.{1,16}?)做成(?:一个|个)?工具[\s,，:：]*(?:命令[:：=]?|执行|用)?\s*(.+)$", t)
+                if m_make:
+                    m_tool_add = m_make
+            if m_tool_add:
+                name = m_tool_add.group(1).strip().strip("「」\"“”'")
+                command = m_tool_add.group(2).strip().strip("`").strip()
+                res = run("pet_tool", {"action": "add", "name": name, "command": command})
+                return (res.get("text") or res.get("error") or "工具登记完成。"), trace, tools, bool(res.get("ok")), False, "reflex"
+            m_tool_rm = re.search(r"""(?:删除|删掉|移除|取消)(?:自定义)?工具[\s:：]*[「"“']?(.{1,16}?)[」"”']?$""", t)
+            if m_tool_rm:
+                res = run("pet_tool", {"action": "remove", "name": m_tool_rm.group(1).strip()})
+                return (res.get("text") or res.get("error") or "工具已删除。"), trace, tools, bool(res.get("ok")), False, "reflex"
+            m_tool_run = re.search(r"""(?:运行|调用|执行|使用)(?:一下)?(?:自定义)?工具[\s:：]*[「"“']?([^\s「」"“”'，,]+)[」"”']?(?:\s+(.*))?$""", t)
+            if m_tool_run:
+                res = run("pet_tool", {"action": "run", "name": m_tool_run.group(1).strip(), "args": (m_tool_run.group(2) or "").strip()})
+                return (res.get("reply") or res.get("text") or res.get("error") or "工具执行完成。"), trace, tools, bool(res.get("ok")), False, "reflex"
+
         # 1) 明确的 shell / 重启请求 -> 完整 root 权限，危险命令自动走屏幕确认
         m_shell = re.search(r"(?:执行命令|运行命令|执行一下|执行|运行|跑一下|shell)\s*[:：]?\s*(.+)$", t, re.I)
         if m_shell and (re.search(r"(?:执行|运行|跑|shell)", t, re.I)):
@@ -1220,7 +1579,7 @@ class PetEngine:
             f"今天也想和你一起折腾这块板子！我的松果币有 {snap['nuts']} 枚啦～",
         ]
         base = phrases[int(time.time()) % len(phrases)]
-        hint = "你可以点屏幕喂我、摸我，或者对我说：「拍照」「看看系统状态」「执行 ls /root」「去串门」「云端识图」，我都会去做哦！"
+        hint = "你可以点屏幕喂我、摸我，或者对我说：「拍照」「看看系统状态」「执行 ls /root」「去串门」「云端识图」「每天 8 点提醒我喝水」「添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp」，我都会去做哦！"
         return base + hint, trace, tools, False, False, "reflex"
 
     # ------------------------------------------------------------ tick & utils
@@ -1234,6 +1593,7 @@ class PetEngine:
             try:
                 self.state.tick(persist=False)
                 self._drain_milestones()
+                self._check_schedules()
                 # 每分钟最多落盘一次（交互操作本身已即时保存），保护 eMMC/TF 卡寿命
                 if time.monotonic() - last_save >= 60.0:
                     last_save = time.monotonic()
@@ -1393,4 +1753,9 @@ class PetEngine:
                 s = res.get("sys") or {}
                 return f"对端 {res.get('peer')} 报告：温度 {s.get('temp_c', '?')}°C、可用内存 {s.get('mem_available_mb', '?')} MB。"
             return f"对端 {res.get('peer')} 的工具调用成功啦：{self._brief_result({'ok': True, 'note': str(res.get('result'))[:140]})}"
+        if tool in ("pet_schedule", "pet_tool"):
+            for key in ("text", "reply"):
+                v = res.get(key)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()[:420]
         return self._brief_result(res)
