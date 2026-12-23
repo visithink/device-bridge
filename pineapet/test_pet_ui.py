@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -21,15 +22,16 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-# 兼容开发包布局（<ROOT>/device_bridge/app）与 device-bridge 独立仓库布局（<ROOT>/app）
-DB_DIR = ROOT / "device_bridge" if (ROOT / "device_bridge" / "app" / "main.py").is_file() else ROOT
+# 兼容开发包布局（<ROOT>/device_bridge/app）与单仓根布局（<HERE>/app）
+DB_DIR = ROOT / "device_bridge" if (ROOT / "device_bridge" / "app" / "main.py").is_file() else HERE
 for _p in (str(HERE / "tools"), str(DB_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 import preview_mock  # noqa: E402
 
-spec = importlib.util.spec_from_file_location("pineapet_app_main", HERE / "app" / "main.py")
+PET_MAIN = (HERE / "app" / "main.py") if (HERE / "app" / "main.py").is_file() else (DB_DIR / "app" / "main.py")
+spec = importlib.util.spec_from_file_location("pineapet_app_main", PET_MAIN)
 pet_main = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pet_main)
 
@@ -1734,7 +1736,7 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in self.ui._sheet_model("play")["rows"]], ["play_pat", "play_local", "play_peer"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("train")["rows"]], ["train_start", "train_delegate"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("sleep")["rows"]], ["sleep_go", "wake_up"])
-        self.assertEqual([r["id"] for r in self.ui._sheet_model("more")["rows"]], ["t_ai", "t_remote"])
+        self.assertEqual([r["id"] for r in self.ui._sheet_model("more")["rows"]], ["t_call", "t_ai", "t_remote"])
         self.assertEqual([t["id"] for t in self.ui._sheet_model("more")["tiles"]],
                          ["t_photo", "t_vision", "t_social", "t_inbox", "t_delegate", "t_speak"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("ai")["rows"]], ["ai_begin", "ai_clear"])
@@ -1907,6 +1909,8 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertEqual(pet_main.parse_pet_command("远端配置"), {"kind": "open_sheet", "sheet": "remote"})
         self.assertEqual(pet_main.parse_pet_command("打开远端设置"), {"kind": "open_sheet", "sheet": "remote"})
         self.assertEqual(pet_main.parse_pet_command("配置远端服务器"), {"kind": "open_sheet", "sheet": "remote"})
+        self.assertEqual(pet_main.parse_pet_command("打电话"), {"kind": "call"})
+        self.assertEqual(pet_main.parse_pet_command("我们语音通话吧"), {"kind": "call"})
         self.assertEqual(pet_main.parse_pet_command("喂食")["kind"], "care")
         self.assertEqual(pet_main.parse_pet_command("拍照")["kind"], "photo")
         self.assertEqual(pet_main.parse_pet_command("今天天气怎么样")["kind"], "chat")
@@ -1938,8 +1942,11 @@ class HomeDrawerSheetTests(unittest.TestCase):
             "delegate": ["委派对端", "问问对端在干嘛", "让对端讲个笑话", "求一句鼓励"],
             "dossier": ["灵宠档案", "本领熟练度", "距进化", "换个名字", "初次贴贴"],
             "inbox": ["好友来信", "全部已读", "栗栗 · 传话"],
-            "ai": ["AI 设置", "等待生成二维码", "生成配对二维码", "清除 API Key"],
+            "ai": ["AI 设置", "等待生成二维码", "生成配对二维码", "清除 API Key", "全链路自检"],
             "remote": ["远端配置", "尚未配置远端", "生成配置二维码", "清除远端配置"],
+            "diary": ["今日与我", "写今天的日记"],
+            "achv": ["成就图鉴", "刷新进度"],
+            "report": ["成长周报", "导出成长档案"],
         }
         for kind in pet_main.SHEET_KINDS:
             texts.clear()
@@ -2299,6 +2306,417 @@ class HomeDrawerSheetTests(unittest.TestCase):
             "device_name": "果仔-a", "registered": True, "online": True,
         }})
         self.assertIsNone(ui._remote_setup)
+
+
+class RealtimeCallUITests(unittest.TestCase):
+    """3.4 实时 AI 通话：更多抽屉入口、整屏模态、挂断/静音热区、事件回填与半双工送麦。"""
+
+    def setUp(self):
+        self.ui = pet_main.PetApp()
+        self.ui.pet = {
+            "name": "果仔", "level": 3, "xp": 20, "xp_need": 80, "xp_ratio": 0.25,
+            "satiety": 70, "mood": 80, "energy": 60, "affection": 50, "nuts": 12,
+            "mood_face": "happy", "mood_label": "开心", "resting": False, "form": 1,
+            "stage_name": "松果崽", "top_skill": "社交 Lv.2", "next_stage": {"level": 5, "name": "松果精灵"},
+            "unread": 0, "friend_count": 1, "memory_count": 4, "badges": [],
+            "skills": {}, "inbox": [],
+        }
+        self.ui.connected = True
+        self.ui.ai_info = {"configured": True, "model": "MiniCPM-o-5.5"}
+        self.calls = []
+        self.take_events = []
+        self.feed_gate = threading.Event()
+
+        def fake_action(body, timeout=15.0):
+            self.calls.append(dict(body))
+            op = body.get("op")
+            if op == "call_start":
+                return {"ok": True, "state": "listening"}
+            if op == "call_take":
+                events, self.take_events = self.take_events, []
+                return {"ok": True, "state": "speaking" if events else "listening", "events": events}
+            if op == "call_feed":
+                self.feed_gate.set()
+                return {"ok": True}
+            if op == "call_stop":
+                return {"ok": True}
+            return {"ok": True, "reply": "好耶", "message_id": "m-call"}
+
+        self.ui.client.pet_action = fake_action
+        self.ui.client.pet_get = lambda path, timeout=3.0: {"ok": True}
+        self.ui.client.ensure_agent = lambda timeout=10.0: True
+        self.ui.recorder = FakeRecorder()
+
+    def tearDown(self):
+        self.ui._call_stop.set()
+        self.ui.end_call()
+
+    def _tap(self, xy):
+        x, y = xy
+        self.ui.handle_touch(x, y, False, True, False)
+        self.ui.handle_touch(x, y, False, False, True)
+
+    def _wait(self, cond, timeout=2.5):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if cond():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def _calls(self, op):
+        return [c for c in self.calls if c.get("op") == op]
+
+    def test_70_more_sheet_has_call_entry(self):
+        model = self.ui._sheet_model("more")
+        ids = [r["id"] for r in model["rows"]]
+        self.assertEqual(ids[0], "t_call", "AI 通话放在更多抽屉第一行")
+        call_row = model["rows"][0]
+        self.assertEqual(call_row["icon"], "call")
+        self.assertTrue(call_row["primary"], "已配 AI 时通话是主推操作")
+
+    def test_71_start_call_opens_modal_and_reaches_listening(self):
+        self.ui.sheet = {"kind": "more"}
+        self.ui.start_call()
+        self.assertTrue(self.ui.call["on"])
+        self.assertEqual(self.ui.sheet, None, "开机通话应关掉抽屉")
+        self.assertTrue(self._wait(lambda: self.ui.call["state"] == "listening"))
+        self.assertEqual(len(self._calls("call_start")), 1, "只发一次 call_start")
+
+        # 模态期间点底层 Tab 不切页，点静音只切开关
+        self._tap(_center(pet_main.TAB_RECTS["chat"]))
+        self.assertEqual(self.ui.view, "home")
+        self._tap(_center(pet_main.CALL_RECT_MUTE))
+        self.assertTrue(self.ui.call["muted"])
+        self._tap(_center(pet_main.CALL_RECT_MUTE))
+        self.assertFalse(self.ui.call["muted"])
+
+        # 整屏模态可安全渲染
+        canvas = preview_mock.MockImageModule.Image(640, 480)
+        self.ui.render(canvas)
+        self.assertEqual(canvas._img.size, (640, 480))
+
+    def test_72_take_events_fill_text_and_audio_then_hangup(self):
+        self.ui.start_call()
+        self.assertTrue(self._wait(lambda: self.ui.call["state"] == "listening"))
+        import struct
+        pcm = struct.pack("<5h", 100, -100, 300, -300, 500)
+        self.take_events = [
+            {"type": "text", "text": "我在呢"},
+            {"type": "audio", "pcm_b64": base64.b64encode(pcm).decode("ascii")},
+            {"type": "turn_end", "text": "我在呢，今天想玩点啥？"},
+        ]
+        self.assertTrue(self._wait(lambda: "今天想玩点啥" in str(self.ui.call["text"])))
+        self.assertTrue(
+            any("今天想玩点啥" in str(m.get("text") or "") for m in self.ui.chat_messages),
+            "一轮说完要写进对话历史",
+        )
+        self._tap(_center(pet_main.CALL_RECT_HANG))
+        self.assertFalse(self.ui.call["on"])
+        self.assertEqual(self.ui.call["state"], "closed")
+        self.assertTrue(self._wait(lambda: bool(self._calls("call_stop")), ), "挂断应通知后台停会话")
+        # 收尾后不再继续 take，避免空转打后台
+        n = len(self._calls("call_take"))
+        time.sleep(0.4)
+        self.assertLessEqual(len(self._calls("call_take")), n + 3)
+
+    def test_73_call_requires_ai_key(self):
+        self.ui.ai_info = {"configured": False}
+        self.ui.start_call()
+        self.assertFalse(self.ui.call["on"], "没配 Key 不进通话")
+        self.assertIn("AI", str(self.ui.title))
+        self.assertEqual(self._calls("call_start"), [])
+
+
+class AgentVoiceQueueTests(unittest.TestCase):
+    """回归：语音 Agent 不再吞话 —— 忙时排队、忙完自动接上；ASR 空文本给出提示；忙时也允许先录音。"""
+
+    def setUp(self):
+        self.ui = pet_main.PetApp()
+        self.ui.pet = {
+            "name": "果仔", "level": 3, "mood_face": "happy", "form": 1, "stage_name": "松果崽",
+            "satiety": 70, "mood": 80, "energy": 60, "affection": 50, "nuts": 12,
+            "xp": 20, "xp_need": 80, "xp_ratio": 0.25,
+        }
+        self.ui.connected = True
+        self.calls = []
+
+        def fake_action(body, timeout=15.0):
+            self.calls.append(dict(body))
+            return {"ok": True, "reply": "好嘞，已经处理～", "message_id": "m-queue-%d" % len(self.calls), "mode": "reflex"}
+
+        self.ui.client.pet_action = fake_action
+        self.ui.client.pet_get = lambda path, timeout=3.0: {"ok": True}
+        self.ui.client.ensure_agent = lambda timeout=10.0: True
+
+    def _wait_idle(self, timeout=2.5):
+        t0 = time.monotonic()
+        while self.ui.busy_op is not None and time.monotonic() - t0 < timeout:
+            self.ui.advance()
+            time.sleep(0.01)
+        self.ui.advance()
+
+    def test_74_busy_chat_is_queued_then_runs_after_previous_op(self):
+        self.ui.busy_op = "思考与执行"   # 上一条语音还在思考/上一步还没结束
+        self.ui.busy_label = "思考与执行"
+        self.ui.busy_since = time.monotonic()
+        self.ui.execute_intent({"kind": "chat", "text": "设置定时任务,每天早上7点闹钟"}, from_voice=True)
+        self.assertEqual(self.calls, [], "忙的时候不能并发发请求")
+        self.assertEqual(self.ui.queued_chat, "设置定时任务,每天早上7点闹钟", "忙的时候必须排队而不是丢弃")
+        self.assertIn("忙", self.ui.reply)
+        # 上一件事结束（busy 清空）后的下一帧 advance 自动接上排队的话
+        self.ui.busy_op = None
+        self.ui.busy_label = ""
+        self.ui.advance()
+        t0 = time.monotonic()
+        while not self.calls and time.monotonic() - t0 < 2.0:
+            self.ui.advance()
+            time.sleep(0.01)
+        self.assertTrue(self.calls, "上一件事结束后应自动发出排队的对话请求")
+        self.assertEqual(self.calls[-1].get("op"), "chat")
+        self.assertEqual(self.calls[-1].get("text"), "设置定时任务,每天早上7点闹钟")
+        self.assertEqual(self.ui.queued_chat, "")
+        self._wait_idle()
+        self.assertEqual(self.ui.reply, "好嘞，已经处理～")
+        self.assertNotEqual(self.ui.bubble, "思考中…", "回复到达后占位气泡必须被替换")
+        self.assertTrue(self.ui.bubble.startswith("好嘞"))
+
+    def test_78_stale_thinking_bubble_replaced_by_reply_event(self):
+        self.ui.bubble = "思考中…"
+        self.ui.bubble_until = time.monotonic() + 30.0
+        self.ui._handle_reply_message("定好啦！每天 07:00 提醒你「闹钟响啦」", mode="reflex", message_id="m-ev-1")
+        self.assertNotEqual(self.ui.bubble, "思考中…")
+        self.assertTrue(self.ui.bubble.startswith("定好啦"))
+        self.assertEqual(self.ui.title, "松果灵宠")
+
+    def test_75_queued_chat_keeps_latest_only(self):
+        self.ui.busy_op = "思考与执行"
+        self.ui.busy_since = time.monotonic()
+        self.ui.execute_intent({"kind": "chat", "text": "第一条"}, from_voice=True)
+        self.ui.execute_intent({"kind": "chat", "text": "打开应用商店"}, from_voice=True)
+        self.assertEqual(self.ui.queued_chat, "打开应用商店", "连说多句时只留最新一句，避免执行过时指令")
+        self.ui.busy_op = None
+        self.ui.advance()
+        t0 = time.monotonic()
+        while not self.calls and time.monotonic() - t0 < 2.0:
+            self.ui.advance()
+            time.sleep(0.01)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0].get("text"), "打开应用商店")
+        self._wait_idle()
+
+    def test_76_empty_asr_text_prompts_instead_of_silent_drop(self):
+        self.ui.execute_intent = mock.Mock()
+        self.ui._inbox.put(("asr_done", "   "))
+        self.ui.advance()
+        self.ui.execute_intent.assert_not_called()
+        self.assertEqual(self.ui.title, "没听清")
+        self.assertIn("再说一次", self.ui.reply)
+
+    def test_77_can_start_recording_while_busy(self):
+        class FakeRecorder:
+            def reset(self, flag):
+                pass
+
+            def record(self, ms):
+                return b"\x00\x00" * 160 if ms > 0 else b""
+
+            def finish(self):
+                pass
+
+        self.ui.recorder = FakeRecorder()
+        self.ui.voice.state = "ready"
+        self.ui.busy_op = "行动"   # 例如上一件事 / 语音朗读还在忙
+        self.ui.busy_since = time.monotonic()
+        self.ui.start_recording()
+        self.assertTrue(self.ui.recording, "忙的时候也应能按住说话（松手后自动排队）")
+        self.ui.recording = False
+        self.ui._rec_stop.set()
+
+
+class GrowthAndProactiveLifeUITests(unittest.TestCase):
+    """3.4 主动性 + 成长沉淀：life 事件驱动表演、气泡排队、档案里的日记/成就/周报入口、AI 全链路自检。"""
+
+    def setUp(self):
+        self.ui = pet_main.PetApp()
+        self.ui.pet = {
+            "name": "果仔", "level": 3, "xp": 20, "xp_need": 80, "xp_ratio": 0.25,
+            "satiety": 70, "mood": 80, "energy": 60, "affection": 50, "nuts": 12,
+            "mood_face": "happy", "mood_label": "开心", "resting": False, "form": 1,
+            "stage_name": "松果崽", "top_skill": "社交 Lv.2",
+            "unread": 0, "friend_count": 1, "memory_count": 4, "badges": [],
+            "diary_count": 3, "streak": 2, "achievement_got": 4, "achievement_total": 10,
+            "skills": {}, "inbox": [],
+        }
+        self.ui.bridge = {"peers": [], "link_online": False, "mode": "direct"}
+        self.ui.connected = True
+        self.calls = []
+        self.stub = {"ok": True, "reply": "好耶"}
+
+        def fake_action(body, timeout=15.0):
+            self.calls.append(dict(body))
+            return dict(self.stub)
+
+        self.ui.client.pet_action = fake_action
+        self.ui.client.pet_get = lambda path, timeout=3.0: {"ok": True}
+        self.ui.client.ensure_agent = lambda timeout=10.0: True
+
+    def _flush(self, timeout=2.5):
+        t0 = time.monotonic()
+        while self.ui.busy_op is not None and time.monotonic() - t0 < timeout:
+            self.ui.advance()
+            time.sleep(0.01)
+        self.ui.advance()
+
+    def _tap(self, xy):
+        x, y = xy
+        self.ui.handle_touch(x, y, False, True, False)
+        self.ui.handle_touch(x, y, False, False, True)
+
+    def _render_texts(self):
+        texts = []
+        orig = pet_main.draw_text
+
+        def spy(dst, x, y, text, color, font="pet16"):
+            texts.append(str(text))
+            return orig(dst, x, y, text, color, font)
+
+        dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
+        with mock.patch.object(pet_main, "draw_text", side_effect=spy):
+            self.ui.render(dst)
+        return texts
+
+    def test_80_life_event_sets_scene_action_and_speaks(self):
+        self.ui._handle_event({"seq": 1, "type": "life", "act": "stroll", "face": "curious",
+                               "text": "我在这儿溜达一下～", "reason": "idle"})
+        self.assertEqual(self.ui.life["act"], "stroll")
+        self.assertEqual(self.ui.life["face"], "calm", "curious 应映射到现有表情集")
+        self.assertGreater(self.ui.life["until"], time.monotonic() - 0.001)
+        self.assertIn("溜达", self.ui.bubble)
+        self.assertTrue(any(p["kind"] == "spark" for p in self.ui.particles))
+        # 舞台表情被 life.face 覆盖，且动画在持续时间内有效
+        now = time.monotonic()
+        self.assertEqual(self.ui._scene_face(now + 1.0), "calm")
+        self.assertNotIn(self.ui._scene_face(self.ui.life["until"] + 5.0), ("calm",), "过期后回到情绪表情")
+        self.assertEqual(self.ui._scene_face(now), self.ui._scene_face(now), "同一时刻表情稳定")
+
+    def test_81_silent_life_does_not_speak(self):
+        self.ui.bubble = ""
+        self.ui.bubble_until = 0.0
+        self.ui._handle_event({"seq": 1, "type": "life", "act": "hum", "face": "happy",
+                               "text": "", "silent": True})
+        self.assertEqual(self.ui.life["act"], "hum")
+        self.assertEqual(self.ui.bubble, "", "静音时段只做动作不说话")
+
+    def test_82_bubble_queue_keeps_order_and_caps_three(self):
+        self.ui.bubble = ""
+        self.ui.bubble_until = 0.0
+        for i in range(5):
+            self.ui.say(f"第{i}句", 0.01)
+        self.assertEqual(self.ui.bubble, "第0句")
+        self.assertEqual([t for t, _ in self.ui.bubble_q], ["第1句", "第2句", "第3句"], "最多排队 3 句")
+        self.ui.bubble_until = time.monotonic() - 1
+        self.ui._pump_bubble()
+        self.assertEqual(self.ui.bubble, "第1句")
+        self.assertEqual(len(self.ui.bubble_q), 2)
+
+    def test_83_dossier_exposes_growth_entries_and_opens_sub_sheets(self):
+        model = self.ui._sheet_model("dossier")
+        for key in ("rename_rect", "diary_rect", "achv_rect", "report_rect"):
+            self.assertIn(key, model)
+        # 四个按钮互不重叠且都在面板内
+        rects = [model[k] for k in ("rename_rect", "diary_rect", "achv_rect", "report_rect")]
+        px, py, pw, ph = model["panel"]
+        for r in rects:
+            self.assertGreaterEqual(r[0], px)
+            self.assertLessEqual(r[0] + r[2], px + pw)
+            self.assertLessEqual(r[1] + r[3], py + ph)
+        for i, r1 in enumerate(rects):
+            for r2 in rects[i + 1:]:
+                self.assertFalse(rects_overlap(r1, r2), "档案抽屉按钮重叠")
+        self.ui.sheet = {"kind": "dossier"}
+        self._tap(center(model["diary_rect"]))
+        self.assertEqual(self.ui.sheet, {"kind": "diary"})
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "diary_list")
+        self.ui.sheet = {"kind": "dossier"}
+        self._tap(center(model["achv_rect"]))
+        self.assertEqual(self.ui.sheet, {"kind": "achv"})
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "achievements")
+        self.ui.sheet = {"kind": "dossier"}
+        self._tap(center(model["report_rect"]))
+        self.assertEqual(self.ui.sheet, {"kind": "report"})
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "growth_report")
+
+    def test_84_growth_actions_call_ops_and_fill_caches(self):
+        self.ui.sheet = {"kind": "diary"}
+        model = self.ui._sheet_model("diary")
+        self.stub = {"ok": True, "entry": {"day": "2026-12-23", "text": "今天陪主人改代码啦"},
+                     "diary": [{"day": "2026-12-23", "text": "今天陪主人改代码啦"}], "reply": "日记写好啦"}
+        self._tap(center(model["write_rect"]))
+        self.assertEqual(self.calls[-1]["op"], "diary_write")
+        self._flush()
+        self.assertTrue(self.ui.diary, "写完后本地日记缓存应更新")
+        self.assertIn("改代码", self.ui.diary[0]["text"])
+
+        self.ui.sheet = {"kind": "report"}
+        self.stub = {"ok": True, "path": "/root/pet/exports/growth.json", "reply": "成长档案已导出到本机宠物目录。"}
+        self._tap(center(self.ui._sheet_model("report")["export_rect"]))
+        self.assertEqual(self.calls[-1]["op"], "export")
+        self._flush()
+        self.assertIsNone(self.ui.sheet, "导出会先收起抽屉")
+
+    def test_85_ai_sheet_probe_button_runs_full_chain_check(self):
+        self.ui.sheet = {"kind": "ai"}
+        self.stub = {"ok": True, "configured": True, "checks": [
+            {"id": "chat", "label": "对话", "state": "ok", "detail": "收到回复"},
+            {"id": "tts", "label": "朗读", "state": "ok", "detail": "合成成功"},
+            {"id": "vision", "label": "识图", "state": "manual", "detail": "配置就绪，按需确认"},
+        ]}
+        model = self.ui._sheet_model("ai")
+        self._tap(center(model["probe_rect"]))
+        self.assertEqual(self.calls[-1]["op"], "ai_probe")
+        self._flush()
+        self.assertIsNotNone(self.ui.probe)
+        self.assertEqual(self.ui.probe["checks"][0]["state"], "ok")
+
+    def test_86_diary_achv_report_render_real_values(self):
+        self.ui.diary = [{"day": "2026-12-23", "text": "今天被摸头三次，很满足", "stats": {"xp": 12}}]
+        self.ui.achv = {"achievements": [
+            {"id": "care_50", "name": "被照顾 50 次", "desc": "累计被照顾次数", "got": True,
+             "cur": 50, "target": 50, "reward": 20},
+            {"id": "xp_1000", "name": "累计 1000 EXP", "desc": "长期陪伴", "got": False,
+             "cur": 320, "target": 1000, "reward": 60},
+        ], "got": 1, "total": 2}
+        self.ui.report = {
+            "ok": True, "days": 7, "xp": 210, "care": 18, "tasks": 4, "social": 3, "chats": 26,
+            "diary_days": 5, "active_days": 5, "streak": 2, "level": 3, "stage_name": "松果崽",
+            "total_xp": 640, "top_skill": "社交 Lv.2", "achievements": ["被照顾 50 次"],
+            "series": [{"day": f"2026-12-{17 + i:02d}", "xp": 10 + i * 5} for i in range(7)],
+        }
+        self.ui.sheet = {"kind": "diary"}
+        joined = "\n".join(self._render_texts())
+        self.assertIn("今天被摸头三次", joined)
+        self.assertIn("12-23", joined)
+        self.ui.sheet = {"kind": "achv"}
+        joined = "\n".join(self._render_texts())
+        self.assertIn("被照顾 50 次", joined)
+        self.assertIn("320/1000", joined)
+        self.ui.sheet = {"kind": "report"}
+        joined = "\n".join(self._render_texts())
+        for want in ("210", "18", "连续 2 天", "被照顾 50 次"):
+            self.assertIn(want, joined)
+        self.ui.sheet = None
+
+    def test_87_header_drops_exp_capsule_keeps_essentials(self):
+        self.ui.sheet = None
+        texts = self._render_texts()
+        self.assertFalse([t for t in texts if t.startswith("EXP ") and t.endswith("%")],
+                         "顶栏不再画经验百分比胶囊（收进档案）")
+        for keep in ("果仔", "Lv.3", "松果崽"):
+            self.assertIn(keep, texts)
 
 
 if __name__ == "__main__":

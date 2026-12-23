@@ -1,8 +1,8 @@
-id: device_bridge
-name: DeviceBridge
-name[zh]: 设备桥
-version: 1.0.0
+id: pineapet
+name: PineaPet
+name[zh]: 松果灵宠
+version: 3.4.0
 icon: icon.png
-author: DeviceBridge
-desc: Natural-language bridge between two MaixCAM2 boards for synced peer tool calls
-desc[zh]: 两块 MaixCAM2 自然语言互联，按住说话即可调用对端工具
+author: PineaCAM Pet
+desc: Growing desktop pet agent with built-in DeviceBridge (proactive life loop with LLM self-reflection, self-written diary, achievements, weekly report, AI end-to-end self-check)
+desc[zh]: 会成长的桌面宠物 Agent（已合并设备桥）：3.4 起它会自己决定动作与说话（云端 LLM 自省 + 本地规则兜底）、每天深夜自己写日记，档案抽屉里可看日记/成就/周报并导出成长档案，AI 设置抽屉支持全链路真跑自检

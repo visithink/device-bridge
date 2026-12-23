@@ -215,13 +215,18 @@ class SocialAndPolicyTests(PetEngineCase):
             if r.get("ok"):
                 ok_cnt += 1
         self.assertLessEqual(ok_cnt, 16, "社交突发请求应触发每分钟限流")
-        # 每日收礼上限 150
+        # 每日收礼上限 150（成就奖励的松果币不计入收礼上限，单独剔除）
         self.eng.state._social_hits.clear()
         nuts0 = self.eng.state.data["nuts"]
+        owned0 = set(self.eng.state.data["achievements"])
         for i in range(12):
             r = self.eng.state.apply_social(sender_board="c", sender_card={"name": "墩墩"}, kind="gift", text="礼", nuts=30, event_id=f"gift-cap-{i}")
             self.assertTrue(r.get("ok"))
-        self.assertLessEqual(self.eng.state.data["nuts"] - nuts0, 150)
+        reward = sum(
+            int(a.get("reward") or 0) for a in pet_state.ACHIEVEMENTS
+            if a["id"] in set(self.eng.state.data["achievements"]) - owned0
+        )
+        self.assertLessEqual(self.eng.state.data["nuts"] - nuts0 - reward, 150)
 
     def test_13_shell_policy_owner_vs_remote(self):
         v, _, _ = pet_policy.classify_shell("ls -la /root", origin="owner", permission_mode="full")
@@ -1058,6 +1063,411 @@ class NewAgentOpsTests(PetEngineCase):
         self.eng.chat_owner("记住 我喜欢松果")
         hist2 = self.eng.handle_action({"op": "history", "limit": 10})
         self.assertTrue(any(m["role"] == "user" and "松果" in m["content"] for m in hist2["messages"]))
+
+
+class AgentReliabilityTests(PetEngineCase):
+    """回归：语音 Agent 的定时任务 / 打开应用 必须真的落地（不能靠小模型自觉调工具）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.eng.ai_enabled = True  # 云端 AI 在线（Key 用 mock 注入）
+
+    APPS = [
+        {"id": "app_store", "name": "App Store", "name_zh": "应用商店"},
+        {"id": "settings", "name": "Settings", "name_zh": "设置"},
+        {"id": "camera", "name": "Camera", "name_zh": "相机"},
+        {"id": "pineapet", "name": "PineaPet", "name_zh": "松果灵宠"},
+        {"id": "local_chat", "name": "Local Chat", "name_zh": "本地聊天"},
+    ]
+
+    def test_46_owner_fast_path_schedule_and_apps_even_when_llm_misses_tools(self):
+        # 模型在线，但这次只回文字不调工具（板 A 实测 MiniCPM5 的失败模式）：确定性快车道必须兜住
+        llm_calls = {"n": 0}
+
+        def fake_req(*a, **k):
+            llm_calls["n"] += 1
+            return {"choices": [{"message": {"role": "assistant", "content": "上班辛苦啦，加油～"}}]}
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000111"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req), \
+             mock.patch.object(pet_agent, "list_apps", return_value={"ok": True, "apps": [dict(a) for a in self.APPS]}), \
+             mock.patch.object(self.eng, "emit") as m_emit:
+            r = self.eng.chat_owner("设置定时任务,每天早上7点闹钟")
+            self.assertEqual(r.get("mode"), "reflex", r)
+            self.assertEqual(llm_calls["n"], 0, "定时任务快车道不应请求云端 LLM")
+            sch = self.eng.state.public_schedules()
+            self.assertEqual(len(sch), 1)
+            self.assertEqual((sch[0]["kind"], sch[0]["time"], sch[0]["title"]), ("daily", "07:00", "闹钟响啦"))
+            self.assertIn("07:00", r["reply"])
+
+            # 打开应用：真的发出 switch_app 事件（前台才能切到 app_store）
+            r2 = self.eng.handle_action({"op": "chat", "text": "打开应用商店", "ui_pid": 4321})
+            self.assertEqual(r2.get("mode"), "reflex", r2)
+            sw = [c for c in m_emit.call_args_list if c[0] and c[0][0] == "switch_app"]
+            self.assertTrue(sw, "打开应用商店必须发出 switch_app")
+            self.assertEqual(sw[-1][1].get("app_id"), "app_store")
+            self.assertIn("应用商店", r2["reply"])
+
+            m_emit.reset_mock()
+            r3 = self.eng.handle_action({"op": "chat", "text": "打开设置", "ui_pid": 4321})
+            sw3 = [c for c in m_emit.call_args_list if c[0] and c[0][0] == "switch_app"]
+            self.assertTrue(sw3)
+            self.assertEqual(sw3[-1][1].get("app_id"), "settings")
+
+            # 「打开其他app」：先列出常用应用让主人挑，不假装已经切换
+            m_emit.reset_mock()
+            r4 = self.eng.handle_action({"op": "chat", "text": "打开其他app", "ui_pid": 4321})
+            self.assertEqual(r4.get("mode"), "reflex", r4)
+            self.assertFalse([c for c in m_emit.call_args_list if c[0] and c[0][0] == "switch_app"])
+            self.assertIn("应用商店", r4["reply"])
+            self.assertIn("板上装了 5 个应用", r4["reply"])
+            self.assertEqual(llm_calls["n"], 0, "打开应用快车道不应请求云端 LLM")
+
+            # 只是陈述「每天 8 点上班」不能被当成定时指令（交给 LLM 正常闲聊）
+            r5 = self.eng.chat_owner("我每天8点上班")
+            self.assertEqual(r5.get("mode"), "agent", r5)
+            self.assertEqual(llm_calls["n"], 1)
+            self.assertEqual(len(self.eng.state.public_schedules()), 1)
+
+    def test_47_claim_guard_nudges_once_when_model_only_pretends(self):
+        first = {"choices": [{"message": {"role": "assistant", "content": "好的，已经帮你设置好每个工作日九点半的闹钟啦～"}}]}
+        fc = {"choices": [{"message": {"tool_calls": [{"id": "c1", "type": "function", "function": {"name": "pet_schedule", "arguments": json.dumps({"action": "add", "kind": "daily", "time": "09:30", "text": "开晨会"}, ensure_ascii=False)}}]}}]}
+        fin = {"choices": [{"message": {"role": "assistant", "content": "定好啦！每天 09:30 提醒你开晨会～"}}]}
+        seq = [first, fc, fin]
+        seen = []
+
+        def fake_req(ai_cfg, key, messages, tools, **kw):
+            seen.append(json.dumps(messages, ensure_ascii=False))
+            return seq[len(seen) - 1]
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000111"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req):
+            r = self.eng.chat_owner("以后每个工作日早上九点半叫我开晨会")
+        self.assertEqual(r.get("mode"), "agent", r)
+        self.assertIn("pet_schedule", r.get("tools_used", []))
+        self.assertEqual([(s["time"], s["title"]) for s in self.eng.state.public_schedules()], [("09:30", "开晨会")])
+        self.assertEqual(len(seen), 3, "第一次纯文字承诺应触发一次系统校验纠偏，随后模型补上工具调用")
+        self.assertIn("系统校验", seen[1])
+
+        # 模型两次都只肯回文字：最多纠偏一次，第二句回复如实采用，不无限重试
+        seq2 = [
+            {"choices": [{"message": {"content": "好的，我马上帮你打开应用商店！"}}]},
+            {"choices": [{"message": {"content": "抱歉，这件事我现在没能动手完成。"}}]},
+        ]
+        idx = {"i": 0}
+
+        def fake_req2(*a, **k):
+            idx["i"] += 1
+            return seq2[min(idx["i"] - 1, 1)]
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000111"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req2):
+            r2 = self.eng.chat_owner("把应用商店打开")
+        self.assertEqual(idx["i"], 2)
+        self.assertEqual(r2["reply"], "抱歉，这件事我现在没能动手完成。")
+        self.assertNotIn("board_apps", r2.get("tools_used", []))
+
+        # 普通闲聊（没有做事动词）不做纠偏，只请求一次
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000111"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=[{"choices": [{"message": {"content": "你好呀，今天也要开心～"}}]}]):
+            r3 = self.eng.chat_owner("你好呀")
+        self.assertEqual(r3["reply"], "你好呀，今天也要开心～")
+
+    def test_48_board_apps_list_result_is_compact_and_switch_follows(self):
+        apps = [{"id": f"app_{i:02d}", "name": f"App {i:02d}", "name_zh": f"应用{i:02d}"} for i in range(58)]
+        apps[0] = {"id": "app_store", "name": "App Store", "name_zh": "应用商店"}
+        apps[10] = {"id": "settings", "name": "Settings", "name_zh": "设置"}
+        steps = [
+            {"choices": [{"message": {"tool_calls": [{"id": "c1", "type": "function", "function": {"name": "board_apps", "arguments": '{"op":"list"}'}}]}}]},
+            {"choices": [{"message": {"tool_calls": [{"id": "c2", "type": "function", "function": {"name": "board_apps", "arguments": '{"op":"switch","app_id":"app_store"}'}}]}}]},
+            {"choices": [{"message": {"content": "好嘞，正在切到应用商店～"}}]},
+        ]
+        captured = []
+
+        def fake_req(ai_cfg, key, messages, tools, **kw):
+            captured.append(json.loads(json.dumps(messages, ensure_ascii=False)))
+            return steps[len(captured) - 1]
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000111"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req), \
+             mock.patch.object(pet_agent, "list_apps", return_value={"ok": True, "apps": apps, "count": len(apps)}), \
+             mock.patch.object(self.eng, "emit") as m_emit:
+            r = self.eng.handle_action({"op": "chat", "text": "帮我把那个买东西的应用打开", "ui_pid": 4321})
+        self.assertTrue(r.get("ok"), r)
+        self.assertIn("board_apps", r.get("tools_used", []))
+        self.assertNotIn("reflex", str(r.get("mode")))  # 模糊说法交给 LLM 多步工具循环
+        # 第二轮请求里 board_apps list 的工具结果是完整、未截断、可解析的紧凑 JSON（58 个应用全在）
+        tool_msgs = [m for m in captured[1] if m.get("role") == "tool"]
+        self.assertTrue(tool_msgs)
+        payload = json.loads(tool_msgs[0]["content"])
+        self.assertEqual(len(payload["apps"]), 58)
+        self.assertIn("settings", [a["id"] for a in payload["apps"]])
+        self.assertLessEqual(len(tool_msgs[0]["content"]), 3200)
+        # 第三步模型真的调了 switch → 前台收到 switch_app 事件
+        sw = [c for c in m_emit.call_args_list if c[0] and c[0][0] == "switch_app"]
+        self.assertTrue(sw, "board_apps switch 必须触发 switch_app 事件")
+        self.assertEqual(sw[-1][1].get("app_id"), "app_store")
+        self.assertNotIn("系统校验", json.dumps(captured[-1], ensure_ascii=False))
+
+
+class GrowthDigestAndLifeTests(PetEngineCase):
+    """v3.4：宠物作为 Agent 的主动性（自省/动作）与成长沉淀（日记/成就/周报/自检）。"""
+
+    # ---------------------------------------------------------- 日记 / 成就
+    def test_50_day_rollover_writes_diary_and_resets(self):
+        st = self.eng.state
+        st.data["day"] = {"key": "2026-01-01", "counts": {"care": 3, "xp": 45, "tasks": 1}, "level0": 1}
+        st.tick(now=time.time())
+        diary = st.data["diary"]
+        self.assertEqual(len(diary), 1)
+        self.assertEqual(diary[0]["day"], "2026-01-01")
+        self.assertIn("主人", diary[0]["text"])
+        self.assertEqual(st.data["day"]["counts"], {}, "跨天后当天计数必须清零")
+        self.assertNotEqual(st.data["day"]["key"], "2026-01-01")
+
+    def test_51_day_rollover_skips_empty_day(self):
+        st = self.eng.state
+        st.data["day"] = {"key": "2026-01-02", "counts": {}, "level0": 1}
+        st.tick(now=time.time())
+        self.assertEqual(st.data["diary"], [], "什么都没发生的一天不该生成空日记")
+
+    def test_52_care_counts_flow_into_today(self):
+        st = self.eng.state
+        st.care("feed", food="nut")
+        counts = st.data["day"]["counts"]
+        self.assertEqual(int(counts.get("care") or 0), 1)
+        self.assertEqual(int(counts.get("feed") or 0), 1)
+        self.assertGreater(int(counts.get("xp") or 0), 0)
+
+    def test_53_achievements_unlock_reward_and_event(self):
+        st = self.eng.state
+        nuts0 = int(st.data["nuts"])
+        with st.lock:
+            st.data["stats"]["care"] = 60
+            st._milestones.clear()
+            new = st.check_achievements_locked()
+        ids = [n["id"] for n in new]
+        self.assertIn("care_50", ids)
+        self.assertEqual(int(st.data["nuts"]) - nuts0, 10, "成就奖励松果币应到账")
+        self.eng._drain_milestones()
+        evs = [e for e in self.eng.events_after(0)["events"] if e["type"] == "growth" and e.get("kind") == "badge"]
+        self.assertTrue(any("贴心饲养员" in str(e.get("text")) for e in evs))
+        # 幂等：重复检查不再重复发奖
+        with st.lock:
+            again = st.check_achievements_locked()
+        self.assertFalse([a for a in again if a["id"] == "care_50"])
+
+    def test_54_achievements_view_progress(self):
+        st = self.eng.state
+        with st.lock:
+            st.data["stats"]["care"] = 25
+        items = {a["id"]: a for a in st.achievements_view()}
+        self.assertEqual(items["care_50"]["cur"], 25)
+        self.assertEqual(items["care_50"]["target"], 50)
+        self.assertFalse(items["care_50"]["got"])
+        snap = st.ui_snapshot("a")
+        self.assertEqual(snap["achievement_total"], len(pet_state.ACHIEVEMENTS))
+
+    def test_55_growth_report_sums_week(self):
+        st = self.eng.state
+        today = st.day_key()
+        yday = st.day_key(time.time() - 86400)
+        with st.lock:
+            st.data["diary"] = [
+                {"day": yday, "ts": time.time() - 86400, "text": "昨天", "stats": {"xp": 30, "care": 2, "tasks": 1, "social": 1, "chats": 4}},
+            ]
+            st.data["day"] = {"key": today, "counts": {"xp": 10, "care": 1, "chats": 2}, "level0": 1}
+        rep = st.growth_report()
+        self.assertEqual(rep["xp"], 40)
+        self.assertEqual(rep["care"], 3)
+        self.assertEqual(rep["tasks"], 1)
+        self.assertEqual(rep["chats"], 6)
+        self.assertEqual(len(rep["series"]), 7)
+        self.assertEqual(rep["series"][-1]["day"], today)
+        payload = self.eng.growth_report_payload()
+        self.assertTrue(payload["ok"])
+        self.assertIn("最近 7 天", payload["reply"])
+
+    def test_56_export_writes_redacted_json(self):
+        st = self.eng.state
+        st.care("pat")
+        st.remember("主人喜欢蓝莓味", tag="喜好")
+        res = self.eng.export_payload()
+        self.assertTrue(res["ok"], res)
+        raw = Path(res["path"]).read_text(encoding="utf-8")
+        self.assertNotIn("pet-unit-test-token", raw)
+        self.assertIn("achievements", raw)
+        self.assertIn("diary", raw)
+        Path(res["path"]).unlink(missing_ok=True)
+
+    def test_57_diary_write_uses_agent_wording(self):
+        st = self.eng.state
+        st.care("feed", food="nut")
+        fake = {"choices": [{"message": {"content": "今天主人喂我吃了松子，我把壳都收好了。"}}]}
+        with mock.patch.object(self.eng, "_load_key", return_value=("k-test", "")), \
+             mock.patch.object(pet_agent, "request_completion", return_value=fake):
+            res = self.eng._self_diary(force=True)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["entry"]["author"], "self")
+        self.assertIn("松子", res["entry"]["text"])
+        self.assertTrue(any(e["type"] == "diary_written" for e in self.eng.events_after(0)["events"]))
+
+    def test_58_diary_write_falls_back_when_llm_fails(self):
+        self.eng.state.care("play")
+        with mock.patch.object(self.eng, "_load_key", return_value=("k-test", "")), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=pet_agent.BridgeError("ai_error", "boom")):
+            res = self.eng._self_diary(force=True)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("今天", res["entry"]["text"])
+        self.assertNotEqual(res["entry"].get("author"), "self")
+
+    # ---------------------------------------------------------- 主动生活
+    def test_59_local_life_act_priorities(self):
+        st = self.eng.state
+        now = time.time()
+        st.data["satiety"] = 20
+        self.assertEqual(self.eng._local_life_act(now)[0], "beg")
+        st.data["satiety"] = 80
+        st.data["energy"] = 10
+        st.data["resting"] = False
+        self.assertEqual(self.eng._local_life_act(now)[0], "sleepy")
+        st.data["energy"] = 80
+        st.data["mood"] = 30
+        self.assertEqual(self.eng._local_life_act(now)[0], "miss")
+        st.data["mood"] = 85
+        st.data["life"]["last_interact_ts"] = now - 3600
+        act, text, reason = self.eng._local_life_act(now)
+        self.assertEqual(reason, "miss_you")
+        self.assertTrue(text)
+        st.data["life"]["last_interact_ts"] = now - 10
+        act2, text2, reason2 = self.eng._local_life_act(now)
+        self.assertIn(reason2, ("idle", "quiet"))
+
+    def test_60_quiet_hours_silence_bubbles(self):
+        st = self.eng.state
+        st.data["satiety"] = 80
+        st.data["energy"] = 80
+        st.data["mood"] = 85
+        st.data["resting"] = False
+        st.data["life"]["last_interact_ts"] = time.time()
+        night = time.mktime((2026, 6, 1, 3, 30, 0, 0, 0, -1))
+        self.assertTrue(self.eng._is_quiet_hour(night))
+        act, text, reason = self.eng._local_life_act(night)
+        self.assertEqual(text, "", "静音时段不说话")
+        self.assertEqual(reason, "quiet")
+
+    def test_61_life_once_emits_event_and_releases_lock(self):
+        st = self.eng.state
+        st.data["satiety"] = 80
+        st.data["energy"] = 80
+        st.data["mood"] = 85
+        st.data["life"]["last_interact_ts"] = time.time()
+        now = time.time()
+        self.assertTrue(self.eng._life_lock.acquire(blocking=False))
+        self.eng._life_lock.release()
+        self.eng._life_once(now)
+        self.assertTrue(self.eng._life_lock.acquire(blocking=False), "life 执行完必须释放互斥锁")
+        self.eng._life_lock.release()
+        evs = [e for e in self.eng.events_after(0)["events"] if e["type"] == "life"]
+        self.assertTrue(evs)
+        self.assertIn(evs[-1]["act"], pet_agent.LIFE_ACT_FACE)
+        self.assertIn("face", evs[-1])
+        self.assertEqual(st.data["life"]["last_kind"], evs[-1]["act"])
+
+    def test_62_life_llm_quota_and_gap(self):
+        now = time.time()
+        self.assertTrue(self.eng._life_llm_day_ok(now))
+        self.eng._life_llm_ts = now - 10
+        self.eng._life_llm_day = {"day": time.strftime("%Y-%m-%d", time.localtime(now)), "n": 1}
+        self.assertFalse(self.eng._life_llm_day_ok(now), "15 分钟内不得重复调用云端")
+        self.eng._life_llm_ts = 0
+        self.eng._life_llm_day = {"day": time.strftime("%Y-%m-%d", time.localtime(now)), "n": pet_agent.LIFE_LLM_DAY_CAP}
+        self.assertFalse(self.eng._life_llm_day_ok(now), "每日配额用尽后必须停下")
+
+    def test_63_life_no_key_stays_local(self):
+        st = self.eng.state
+        st.data["satiety"] = 80
+        st.data["energy"] = 80
+        st.data["mood"] = 85
+        st.data["life"]["last_interact_ts"] = time.time()
+        with mock.patch.object(pet_agent, "request_completion") as m_req:
+            self.eng._life_once(time.time())
+        m_req.assert_not_called()
+        ev = [e for e in self.eng.events_after(0)["events"] if e["type"] == "life"][-1]
+        self.assertNotEqual(ev.get("reason"), "agent")
+
+    def test_64_maybe_life_respects_ui_and_gap(self):
+        st = self.eng.state
+        st.data["life"]["last_ts"] = time.time()
+        with mock.patch.object(self.eng, "_life_once") as m_once:
+            self.eng._maybe_life()  # 距上次行为太近
+        m_once.assert_not_called()
+        st.data["life"]["last_ts"] = 0
+        with mock.patch.object(self.eng, "_ui_active", return_value=False), \
+             mock.patch.object(self.eng, "_life_once") as m_once2:
+            self.eng._maybe_life()  # 没人在看时不动作
+        m_once2.assert_not_called()
+
+    # ---------------------------------------------------------- 云端自检
+    def test_65_ai_probe_without_key(self):
+        res = self.eng.ai_probe_payload()
+        self.assertFalse(res["configured"])
+        self.assertEqual([c["state"] for c in res["checks"]], ["skipped", "skipped", "skipped"])
+        self.assertIn("AI 设置", res["reply"])
+
+    def test_66_ai_probe_ok_path(self):
+        fake = {"choices": [{"message": {"content": "在的"}}]}
+        with mock.patch.object(self.eng, "_load_key", return_value=("k-test", "")), \
+             mock.patch.object(pet_agent, "request_completion", return_value=fake), \
+             mock.patch.object(pet_agent, "tts_synthesize", return_value={"seconds": 1.2, "text": "你好"}):
+            res = self.eng.ai_probe_payload()
+        states = {c["id"]: c["state"] for c in res["checks"]}
+        self.assertEqual(states["chat"], "ok")
+        self.assertEqual(states["tts"], "ok")
+        self.assertEqual(states["vision"], "manual")
+        self.assertTrue(res["ok"])
+        self.assertIn("自检通过", res["reply"])
+
+    def test_67_ai_probe_reports_failure(self):
+        with mock.patch.object(self.eng, "_load_key", return_value=("k-test", "")), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=pet_agent.BridgeError("ai_error", "401")), \
+             mock.patch.object(pet_agent, "tts_synthesize", side_effect=RuntimeError("no tts")):
+            res = self.eng.ai_probe_payload()
+        self.assertFalse(res["ok"])
+        states = {c["id"]: c["state"] for c in res["checks"]}
+        self.assertEqual(states["chat"], "fail")
+        self.assertEqual(states["tts"], "fail")
+        self.assertIn("自检发现问题", res["reply"])
+
+    # ---------------------------------------------------------- 新增 ops / 语音
+    def test_68_new_ops_work_from_ui(self):
+        self.eng.state.care("pat")
+        for op in ("diary_list", "growth_report", "achievements", "export"):
+            res = self.eng.handle_action({"op": op, "ui_pid": 4321})
+            self.assertTrue(res.get("ok"), f"{op} 应成功: {res}")
+            self.assertTrue(res.get("reply"))
+        res = self.eng.handle_action({"op": "diary_write", "ui_pid": 4321})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res.get("diary"))
+        Path([r for r in [res] if r][0].get("path") or "").exists() if res.get("path") else None
+
+    def test_69_voice_growth_intents(self):
+        self.eng.state.care("pat")
+        r1 = self.eng.handle_action({"op": "chat", "text": "写一篇日记", "ui_pid": 4321})
+        self.assertTrue(r1.get("ok"), r1)
+        self.assertTrue(self.eng.state.data["diary"], "语音写日记应落一篇")
+        r2 = self.eng.handle_action({"op": "chat", "text": "我的成长周报", "ui_pid": 4321})
+        self.assertIn("最近 7 天", str(r2.get("reply") or ""))
+        r3 = self.eng.handle_action({"op": "chat", "text": "我有哪些成就", "ui_pid": 4321})
+        self.assertIn("成就", str(r3.get("reply") or ""))
+        r4 = self.eng.handle_action({"op": "chat", "text": "看看日记", "ui_pid": 4321})
+        self.assertIn("日记", str(r4.get("reply") or ""))
+
+    def test_70_interaction_ts_tracks_ui_actions(self):
+        self.eng.state.data["life"]["last_interact_ts"] = 0
+        self.eng.handle_action({"op": "care", "ui_pid": 4321}) if False else None
+        self.eng.handle_action({"op": "history", "ui_pid": 4321})
+        self.assertGreater(float(self.eng.state.data["life"]["last_interact_ts"]), 0)
 
 
 if __name__ == "__main__":

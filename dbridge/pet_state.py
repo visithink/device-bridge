@@ -49,6 +49,23 @@ BADGES: dict[str, str] = {
     "first_photo": "咔嚓留念",
 }
 
+# 里程碑式成就（由数值推进自动解锁，与 BADGES 的事件徽章并存）
+# 字段：id / 名称 / 描述 / 指标键 / 目标值 / 奖励松果币
+ACHIEVEMENTS: list[dict[str, Any]] = [
+    {"id": "care_50", "name": "贴心饲养员", "desc": "累计照顾 50 次", "metric": "care", "target": 50, "reward": 10},
+    {"id": "care_200", "name": "灵魂伴侣", "desc": "累计照顾 200 次", "metric": "care", "target": 200, "reward": 30},
+    {"id": "tasks_20", "name": "板边小帮手", "desc": "完成 20 次任务", "metric": "tasks", "target": 20, "reward": 10},
+    {"id": "xp_1000", "name": "成长之星", "desc": "累计经验 1000", "metric": "total_xp", "target": 1000, "reward": 15},
+    {"id": "level_10", "name": "守护觉醒", "desc": "等级达到 Lv.10", "metric": "level", "target": 10, "reward": 15},
+    {"id": "friends_3", "name": "跨板交际花", "desc": "认识 3 位跨板好友", "metric": "friends", "target": 3, "reward": 20},
+    {"id": "social_20", "name": "礼尚往来", "desc": "累计社交互动 20 次", "metric": "social", "target": 20, "reward": 15},
+    {"id": "photos_10", "name": "专属摄影师", "desc": "累计拍下 10 张照片", "metric": "photos", "target": 10, "reward": 10},
+    {"id": "diary_7", "name": "小小日记本", "desc": "写满 7 篇日记", "metric": "diary", "target": 7, "reward": 10},
+    {"id": "streak_3", "name": "朝夕相伴", "desc": "连续 3 天有互动", "metric": "streak", "target": 3, "reward": 20},
+]
+
+DIARY_MAX = 60
+
 SOCIAL_KINDS = ("visit", "play", "gift", "message", "praise")
 
 SCHEDULE_KINDS = ("once", "daily", "interval")
@@ -186,6 +203,11 @@ class PetState:
             "schedules": [],
             "custom_tools": [],
             "achievements": [],
+            "achievements_ts": {},
+            "diary": [],
+            "day": {"key": "", "counts": {}, "level0": 1},
+            "streak": {"days": 0, "last": ""},
+            "life": {"last_ts": 0.0, "last_kind": "", "last_interact_ts": now, "counts": {}},
             "seen_events": {},
             "gift_day": {"day": 0, "received": 0},
             "care_xp_win": {"start": now, "xp": 0},
@@ -239,6 +261,294 @@ class PetState:
             self._milestones.clear()
             return out
 
+    # ------------------------------------------------- 日记 / 成就 / 周报
+    @staticmethod
+    def day_key(now: float | None = None) -> str:
+        return time.strftime("%Y-%m-%d", time.localtime(time.time() if now is None else now))
+
+    def _bump_locked(self, kind: str, n: int = 1) -> None:
+        """累计当天行为计数（日记与周报的数据来源）。"""
+        day = self.data.get("day")
+        if not isinstance(day, dict):
+            day = {"key": self.day_key(), "counts": {}, "level0": int(self.data.get("level") or 1)}
+            self.data["day"] = day
+        if day.get("key") != self.day_key():
+            # 跨天时先结算旧的一天
+            self._roll_day_locked(time.time())
+            day = self.data["day"]
+        counts = day.setdefault("counts", {})
+        counts[kind] = int(counts.get(kind) or 0) + int(n)
+
+    def touch_locked(self, now: float | None = None) -> None:
+        """记录一次主人互动（主动行为据此判断“多久没人理我”）。"""
+        life = self.data.get("life")
+        if not isinstance(life, dict):
+            life = {"last_ts": 0.0, "last_kind": "", "last_interact_ts": 0.0, "counts": {}}
+            self.data["life"] = life
+        life["last_interact_ts"] = round(time.time() if now is None else float(now), 3)
+
+    def _diary_text_locked(self, day: dict[str, Any], now: float | None = None) -> str:
+        counts = day.get("counts") if isinstance(day.get("counts"), dict) else {}
+        parts: list[str] = []
+        care = int(counts.get("care") or 0)
+        feed = int(counts.get("feed") or 0)
+        play = int(counts.get("play") or 0)
+        train = int(counts.get("train") or 0)
+        tasks = int(counts.get("tasks") or 0)
+        social = int(counts.get("social") or 0)
+        chats = int(counts.get("chats") or 0)
+        xp = int(counts.get("xp") or 0)
+        level0 = int(day.get("level0") or self.data.get("level") or 1)
+        level_now = int(self.data.get("level") or level0)
+        if care:
+            detail = []
+            if feed:
+                detail.append(f"喂了我 {feed} 次")
+            if play:
+                detail.append(f"陪我玩了 {play} 回")
+            if train:
+                detail.append(f"带我训练了 {train} 次")
+            tail = ("，" + "、".join(detail)) if detail else ""
+            parts.append(f"今天主人照顾了我 {care} 次{tail}")
+        if tasks:
+            parts.append(f"我帮主人干了 {tasks} 件小活")
+        if social:
+            parts.append(f"和隔壁板子的小伙伴互动了 {social} 次")
+        if chats:
+            parts.append(f"我们聊了 {chats} 句天")
+        if level_now > level0:
+            parts.append(f"我长到了 Lv.{level_now}")
+        if xp:
+            parts.append(f"攒下 {xp} 点经验")
+        if not parts:
+            return "今天安安静静地待在板子里，看着屏幕的光一点点变暗，有点想主人。"
+        head = "今天我" if len(parts) == 1 else "今天发生了不少事：我"
+        body = "，".join(parts)
+        return f"{head}{body}。明天也要一起玩呀～"
+
+    def _roll_day_locked(self, now: float | None = None) -> dict[str, Any] | None:
+        """跨天结算：把当天计数写成一篇日记、维护连续互动天数，然后重置当天计数。"""
+        now = time.time() if now is None else now
+        today = self.day_key(now)
+        day = self.data.get("day")
+        if not isinstance(day, dict):
+            self.data["day"] = {"key": today, "counts": {}, "level0": int(self.data.get("level") or 1)}
+            return None
+        if day.get("key") == today:
+            return None
+        prev_key = str(day.get("key") or "")
+        counts = day.get("counts") if isinstance(day.get("counts"), dict) else {}
+        entry = None
+        if prev_key and sum(int(v or 0) for v in counts.values()) > 0:
+            entry = {
+                "day": prev_key,
+                "ts": round(now, 3),
+                "text": self._diary_text_locked(day, now),
+                "stats": {k: int(v or 0) for k, v in counts.items()},
+                "level": int(self.data.get("level") or 1),
+            }
+            diary = self.data.setdefault("diary", [])
+            diary.append(entry)
+            if len(diary) > DIARY_MAX:
+                del diary[:-DIARY_MAX]
+        # 连续互动天数
+        streak = self.data.get("streak")
+        if not isinstance(streak, dict):
+            streak = {"days": 0, "last": ""}
+            self.data["streak"] = streak
+        if prev_key and sum(int(v or 0) for v in counts.values()) > 0:
+            if str(streak.get("last") or "") == prev_key:
+                pass
+            else:
+                streak["days"] = int(streak.get("days") or 0) + 1
+                streak["last"] = prev_key
+        elif prev_key and str(streak.get("last") or "") not in ("", prev_key):
+            streak["days"] = 0
+        self.data["day"] = {"key": today, "counts": {}, "level0": int(self.data.get("level") or 1)}
+        return entry
+
+    def close_day(self, now: float | None = None, force: bool = False) -> dict[str, Any] | None:
+        """手动结算当天（force 时即使未跨天也写一篇）。"""
+        with self.lock:
+            now = time.time() if now is None else now
+            if force:
+                day = self.data.get("day") if isinstance(self.data.get("day"), dict) else {}
+                counts = day.get("counts") if isinstance(day.get("counts"), dict) else {}
+                if not counts:
+                    return None
+                entry = {
+                    "day": str(day.get("key") or self.day_key(now)),
+                    "ts": round(now, 3),
+                    "text": self._diary_text_locked(day, now),
+                    "stats": {k: int(v or 0) for k, v in counts.items()},
+                    "level": int(self.data.get("level") or 1),
+                }
+                diary = self.data.setdefault("diary", [])
+                if diary and str(diary[-1].get("day")) == str(entry["day"]):
+                    diary[-1] = entry
+                else:
+                    diary.append(entry)
+                if len(diary) > DIARY_MAX:
+                    del diary[:-DIARY_MAX]
+                day["counts"] = {}
+                self.save()
+                return entry
+            entry = self._roll_day_locked(now)
+            if entry:
+                self.save()
+            return entry
+
+    def set_last_diary_text(self, text: str) -> bool:
+        """用宠物自己（LLM）写的第一人称日记替换模板文本。"""
+        clean = " ".join(str(text or "").split())
+        if not clean:
+            return False
+        with self.lock:
+            diary = self.data.get("diary") or []
+            if not diary:
+                return False
+            diary[-1]["text"] = clean[:400]
+            diary[-1]["author"] = "self"
+            self.save()
+            return True
+
+    def _metrics_locked(self) -> dict[str, int]:
+        d = self.data
+        stats = d.get("stats") or {}
+        streak = d.get("streak") if isinstance(d.get("streak"), dict) else {}
+        return {
+            "care": int(stats.get("care") or 0),
+            "tasks": int(stats.get("tasks_ok") or 0),
+            "total_xp": int(d.get("total_xp") or 0),
+            "level": int(d.get("level") or 1),
+            "friends": len(d.get("friends") or {}),
+            "social": int(stats.get("social_sent") or 0) + int(stats.get("social_recv") or 0),
+            "photos": int(stats.get("photos") or 0),
+            "diary": len(d.get("diary") or []),
+            "streak": int(streak.get("days") or 0),
+        }
+
+    def check_achievements_locked(self) -> list[dict[str, Any]]:
+        """按数值解锁成就；返回本次新解锁的列表（用于发徽章事件）。"""
+        metrics = self._metrics_locked()
+        owned = self.data.setdefault("achievements", [])
+        ts_map = self.data.setdefault("achievements_ts", {})
+        new: list[dict[str, Any]] = []
+        for item in ACHIEVEMENTS:
+            aid = item["id"]
+            if aid in owned:
+                continue
+            if metrics.get(item["metric"], 0) >= int(item["target"]):
+                owned.append(aid)
+                ts_map[aid] = round(time.time(), 3)
+                nuts = int(item.get("reward") or 0)
+                self.data["nuts"] = int(self.data.get("nuts") or 0) + nuts
+                new.append({"id": aid, "name": item["name"], "desc": item["desc"], "nuts": nuts})
+                self._milestones.append({
+                    "type": "badge",
+                    "badge": item["name"],
+                    "text": f"达成成就「{item['name']}」：{item['desc']}，奖励 {nuts} 枚松果币",
+                    "achievement": aid,
+                })
+        return new
+
+    def achievements_view(self) -> list[dict[str, Any]]:
+        with self.lock:
+            metrics = self._metrics_locked()
+            owned = set(self.data.get("achievements") or [])
+            ts_map = self.data.get("achievements_ts") or {}
+            out = []
+            for item in ACHIEVEMENTS:
+                cur = min(int(metrics.get(item["metric"], 0)), int(item["target"]))
+                out.append({
+                    "id": item["id"],
+                    "name": item["name"],
+                    "desc": item["desc"],
+                    "got": item["id"] in owned,
+                    "cur": cur,
+                    "target": int(item["target"]),
+                    "reward": int(item.get("reward") or 0),
+                    "ts": ts_map.get(item["id"]),
+                })
+            return out
+
+    def public_diary(self, limit: int = 7) -> list[dict[str, Any]]:
+        with self.lock:
+            self._roll_day_locked(time.time())
+            diary = self.data.get("diary") or []
+            limit = max(1, min(DIARY_MAX, int(limit or 7)))
+            return [
+                {"day": e.get("day"), "text": e.get("text"), "stats": e.get("stats") or {}, "level": e.get("level")}
+                for e in reversed(diary[-limit:])
+            ]
+
+    def growth_report(self, now: float | None = None) -> dict[str, Any]:
+        """最近 7 天成长周报：把日记（含今天未结算的部分）汇总成可展示的数字。"""
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            self._roll_day_locked(now)
+            keys = [self.day_key(now - i * 86400) for i in range(6, -1, -1)]  # 7 天，最早在前
+            bucket = {k: {"xp": 0, "care": 0, "tasks": 0, "social": 0, "chats": 0} for k in keys}
+            for e in self.data.get("diary") or []:
+                k = str(e.get("day") or "")
+                if k in bucket:
+                    st = e.get("stats") or {}
+                    for f in ("xp", "care", "tasks", "social", "chats"):
+                        bucket[k][f] = int(st.get(f) or 0)
+            day = self.data.get("day") or {}
+            today = self.day_key(now)
+            if str(day.get("key") or "") == today and today in bucket:
+                st = day.get("counts") or {}
+                for f in ("xp", "care", "tasks", "social", "chats"):
+                    bucket[today][f] = int(st.get(f) or 0)
+            total = {f: sum(bucket[k][f] for k in keys) for f in ("xp", "care", "tasks", "social", "chats")}
+            new_ach = [
+                a["name"] for a in self.achievements_view()
+                if a.get("ts") and now - float(a["ts"]) <= 7 * 86400
+            ]
+            diary_days = sum(1 for k in keys if any(bucket[k][f] for f in bucket[k]))
+            return {
+                "ok": True,
+                "days": 7,
+                "start": keys[0],
+                "end": today,
+                "xp": total["xp"],
+                "care": total["care"],
+                "tasks": total["tasks"],
+                "social": total["social"],
+                "chats": total["chats"],
+                "diary_days": diary_days,
+                "active_days": diary_days,
+                "streak": int((self.data.get("streak") or {}).get("days") or 0),
+                "level": int(self.data.get("level") or 1),
+                "stage_name": stage_for_level(int(self.data.get("level") or 1))["name"],
+                "total_xp": int(self.data.get("total_xp") or 0),
+                "top_skill": self._top_skill_locked(),
+                "achievements": new_ach,
+                "series": [{"day": k, **bucket[k]} for k in keys],
+            }
+
+    def _top_skill_locked(self) -> str:
+        skills = self.data.get("skills") or {}
+        if not skills:
+            return "—"
+        key, val = max(skills.items(), key=lambda kv: (int(kv[1].get("lv", 1)), int(kv[1].get("xp", 0))))
+        return f"{SKILL_NAMES.get(key, key)} Lv.{val.get('lv', 1)}"
+
+    def export_data(self) -> dict[str, Any]:
+        """导出可分享的成长档案（已脱敏：不含 token/路径/内存原文）。"""
+        with self.lock:
+            return {
+                "exported_ts": round(time.time(), 3),
+                "card": self.public_card_locked(),
+                "metrics": self._metrics_locked(),
+                "achievements": self.achievements_view(),
+                "diary": self.public_diary(DIARY_MAX),
+                "report": self.growth_report(),
+                "skills": {k: {"lv": int(v.get("lv", 1)), "xp": int(v.get("xp", 0)), "label": SKILL_NAMES[k]}
+                           for k, v in (self.data.get("skills") or {}).items()},
+            }
+
     # -------------------------------------------------------------------- tick
     def tick(self, now: float | None = None, persist: bool = True) -> None:
         with self.lock:
@@ -267,6 +577,9 @@ class PetState:
                 for key, ts in list(seen.items()):
                     if now - float(ts) > 86400:
                         seen.pop(key, None)
+            # 跨天结算日记 / 连续互动 / 成就推进
+            self._roll_day_locked(now)
+            self.check_achievements_locked()
             if persist:
                 self.save()
 
@@ -283,6 +596,7 @@ class PetState:
         gain = max(1, int(round(amount * mult))) if amount > 0 else 0
         data["xp"] = int(data["xp"]) + gain
         data["total_xp"] = int(data["total_xp"]) + gain
+        self._bump_locked("xp", gain)
         leveled = False
         while int(data["xp"]) >= xp_needed(int(data["level"])):
             data["xp"] = int(data["xp"]) - xp_needed(int(data["level"]))
@@ -460,7 +774,11 @@ class PetState:
                 ok = False
                 text = f"还没学会这种照顾方式：{action}"
 
+            if ok and action in ("feed", "pat", "play", "train"):
+                self._bump_locked("care")
+                self._bump_locked(action)
             self._grant_badge_locked("first_care")
+            self.check_achievements_locked()
             self.save()
             return {
                 "ok": ok,
@@ -490,11 +808,14 @@ class PetState:
             res = self._add_xp_locked(xp, note or "完成小任务")
             if photo:
                 d["stats"]["photos"] = int(d["stats"]["photos"]) + 1
+                self._bump_locked("photos")
             self._grant_badge_locked("first_task")
             if d["stats"]["tasks_ok"] >= 10:
                 self._grant_badge_locked("task_10")
             if d["stats"]["tasks_ok"] >= 50:
                 self._grant_badge_locked("task_50")
+            self._bump_locked("tasks")
+            self.check_achievements_locked()
             self.save()
             res["gain_nuts"] = nuts
             return res
@@ -533,6 +854,8 @@ class PetState:
                 entry["mode"] = str(mode)
             hist.append(entry)
             self.data["history"] = hist[-16:]
+            self._bump_locked("chats")
+            self.touch_locked()
             self.save()
 
     def set_name(self, name: str) -> dict[str, Any]:
@@ -987,6 +1310,7 @@ class PetState:
             )
             d["inbox"] = inbox[-40:]
             d["stats"]["social_recv"] = int(d["stats"]["social_recv"]) + 1
+            self._bump_locked("social")
             self._grant_badge_locked("first_friend")
             if d["stats"]["social_recv"] + d["stats"]["social_sent"] >= 10:
                 self._grant_badge_locked("social_10")
@@ -1012,6 +1336,7 @@ class PetState:
             if ok:
                 d["nuts"] = max(0, int(d["nuts"]) - (nuts_cost if kind == "gift" else 0))
                 d["stats"]["social_sent"] = int(d["stats"]["social_sent"]) + 1
+                self._bump_locked("social")
                 d["mood"] = _clamp(d["mood"] + 4)
                 self._add_skill_xp_locked("social", 10)
                 res = self._add_xp_locked(12, "跨板社交")
@@ -1142,6 +1467,10 @@ class PetState:
                 "skills": {k: {"lv": int(v["lv"]), "xp": int(v["xp"]), "label": SKILL_NAMES[k]} for k, v in d["skills"].items()},
                 "top_skill": f"{SKILL_NAMES[top_skill_key]} Lv.{top_skill['lv']}",
                 "badges": [BADGES[b] for b in d["achievements"] if b in BADGES][-6:],
+                "diary_count": len(d.get("diary") or []),
+                "streak": int((d.get("streak") or {}).get("days") or 0),
+                "achievement_got": len([a for a in d.get("achievements") or [] if any(x["id"] == a for x in ACHIEVEMENTS)]),
+                "achievement_total": len(ACHIEVEMENTS),
                 "stats": dict(d["stats"]),
                 "friends": friends,
                 "friend_count": len(d["friends"]),

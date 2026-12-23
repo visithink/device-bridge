@@ -172,7 +172,8 @@ SHEET_X, SHEET_W, SHEET_BOTTOM = 10, 620, 474
 SHEET_HEADER_H, SHEET_PAD_BOTTOM = 72, 14
 SHEET_ROW_H, SHEET_ROW_GAP = 56, 8
 SHEET_TILE_H, SHEET_TILE_GAP = 58, 8
-SHEET_KINDS = ("feed", "play", "train", "sleep", "more", "social", "delegate", "inbox", "dossier", "ai", "remote")
+SHEET_KINDS = ("feed", "play", "train", "sleep", "more", "social", "delegate", "inbox", "dossier", "ai", "remote",
+               "diary", "achv", "report")
 SHEET_ACCENTS = {
     "feed": "amber", "play": "green", "train": "purple", "sleep": "sky",
     "more": "mint", "social": "orange", "delegate": "sky", "inbox": "amber", "dossier": "mint", "ai": "mint", "remote": "sky",
@@ -1470,11 +1471,20 @@ class PetApp:
         self.busy_label = ""
         self.busy_since = 0.0
         self.busy_kind = None
+        self.queued_chat = ""      # 忙的时候收到的对话请求（只留最新一条），忙完自动接上
 
         self.particles = []
         self.cheer_until = 0.0
         self.chewing_until = 0.0
         self.flash_until = 0.0
+
+        # ---- 3.4 主动生活：宠物自己决定动作/说话，前台只负责演出来
+        self.life = {"act": "", "face": "", "until": 0.0, "reason": ""}
+        self.bubble_q = []          # 气泡排队，避免主动行为互相覆盖
+        self.diary = []             # 日记（档案 › 日记）
+        self.achv = None            # 成就进度
+        self.report = None          # 成长周报
+        self.probe = None           # AI 全链路自检结果
 
         self.preview_img = None
         self.preview_path = ""
@@ -1569,6 +1579,30 @@ class PetApp:
         if bubble:
             self.bubble = str(bubble)[:60]
             self.bubble_until = time.monotonic() + 4.5
+
+    def say(self, text, seconds=4.0):
+        """说一句：当前没气泡就直接说；正在说就排队（最多积 3 句），不互相覆盖。"""
+        text = str(text or "").strip()
+        if not text:
+            return
+        now = time.monotonic()
+        if not self.bubble or now >= self.bubble_until:
+            self.bubble = text[:60]
+            self.bubble_until = now + seconds
+            return
+        if len(self.bubble_q) < 3:
+            self.bubble_q.append((text[:60], seconds))
+
+    def _pump_bubble(self):
+        now = time.monotonic()
+        if self.bubble and now < self.bubble_until:
+            return
+        if self.bubble_q:
+            text, seconds = self.bubble_q.pop(0)
+            self.bubble = text
+            self.bubble_until = now + seconds
+        elif self.bubble:
+            self.bubble = ""
 
     def _spawn_anim(self, kind, count=8):
         now = time.monotonic()
@@ -1766,6 +1800,10 @@ class PetApp:
         use_title = title
         if use_title is None:
             use_title = "松果灵宠" if mode in ("agent", "local_reflex", "local_fallback", "agent_steps_limit", "reflex") else ("等你确认" if mode == "pending_confirm" else "松果灵宠")
+        if self.bubble == "思考中…":
+            # 回复到了：把「思考中…」占位气泡换成真实回复，避免它挂到 30 秒超时才消失
+            self.bubble = ""
+            self.bubble_until = 0.0
         self.set_dialog(use_title, text, text[:40] if not self.bubble else None)
         self._push_chat("pet", text, title=str(use_title))
 
@@ -1823,6 +1861,27 @@ class PetApp:
             if time.monotonic() > self.bubble_until:
                 self.bubble = str(evt.get("text") or "")[:48]
                 self.bubble_until = time.monotonic() + 4.0
+        elif et == "life":
+            act = str(evt.get("act") or "")
+            face = str(evt.get("face") or "")
+            dur = 7.0 if act in ("stroll", "stretch") else 5.0
+            self.life = {
+                "act": act, "face": _SCENE_ALIASES.get(face, face),
+                "until": time.monotonic() + dur, "reason": str(evt.get("reason") or ""),
+            }
+            if act in ("stretch", "look"):
+                self._spawn_anim("star", 3)
+            elif act in ("stroll", "hum"):
+                self._spawn_anim("spark", 4)
+            elif act in ("beg", "miss"):
+                self._spawn_anim("heart", 3)
+            if not evt.get("silent"):
+                self.say(str(evt.get("text") or ""), 5.0)
+        elif et == "diary_written":
+            text = str(evt.get("text") or "").strip()
+            if text:
+                self.set_dialog("今日份日记", text, "我把今天记下来啦")
+                self._push_chat("pet", text, title="📔 日记")
         elif et == "tool_start":
             tool = str(evt.get("tool") or "")
             summary = str(evt.get("args_summary") or "")
@@ -1888,6 +1947,9 @@ class PetApp:
     def _handle_result(self, label, result, err):
         if label.startswith("桥·"):
             self._handle_bridge_result(label, result, err)
+            return
+        if label in ("看日记", "看成就", "看周报", "写日记", "导出数据", "AI自检"):
+            self._handle_growth_result(label, result, err)
             return
         if label in ("AI配对", "清除AI Key", "取消AI配对"):
             self._handle_ai_result(label, result, err)
@@ -2284,7 +2346,10 @@ class PetApp:
             r2 = (SHEET_X + 16, panel[1] + 332, SHEET_W - 32, SHEET_ROW_H)
             for item, rect in zip(specs, (r1, r2)):
                 item["rect"] = rect
-            return self._sheet_base_model(kind, "AI 设置", sub, panel, rows=specs)
+            model = self._sheet_base_model(kind, "AI 设置", sub, panel, rows=specs)
+            # 3.4 云端全链路自检：右栏空白处放一个小按钮，不占行位
+            model["probe_rect"] = (SHEET_X + SHEET_W - 170, panel[1] + 208, 154, 32)
+            return model
 
         if kind == "remote":
             panel = (SHEET_X, 60, SHEET_W, 414)
@@ -2329,13 +2394,37 @@ class PetApp:
             form = max(1, min(4, int(pet.get("form") or 1)))
             sub = f"{str(pet.get('name') or '果仔')} · {str(pet.get('stage_name') or '松果崽')} · Lv.{int(pet.get('level') or 1)} · 形态 {form}/4"
             model = self._sheet_base_model(kind, "灵宠档案", sub, panel)
-            model["rename_rect"] = (26, panel[1] + 326, 170, 44)
+            model["rename_rect"] = (26, panel[1] + 326, 148, 44)
+            model["diary_rect"] = (184, panel[1] + 326, 130, 44)
+            model["achv_rect"] = (322, panel[1] + 326, 130, 44)
+            model["report_rect"] = (460, panel[1] + 326, 130, 44)
             return model
 
         if kind == "inbox":
             panel = (SHEET_X, 144, SHEET_W, 330)
             model = self._sheet_base_model(kind, "好友来信", f"未读 {unread} 条 · 最多显示最近 3 条", panel)
             model["action_rect"] = (26, panel[1] + 268, 200, 44) if unread > 0 else None
+            return model
+
+        if kind == "diary":
+            panel = (SHEET_X, 88, SHEET_W, 386)
+            sub = f"已记下 {int(pet.get('diary_count') or 0)} 篇 · 连续陪伴 {int(pet.get('streak') or 0)} 天" if self.diary else "还没有日记，点下面让我写一篇"
+            model = self._sheet_base_model(kind, "今日与我", sub, panel)
+            model["write_rect"] = (26, panel[1] + 322, 180, 44)
+            return model
+
+        if kind == "achv":
+            panel = (SHEET_X, 88, SHEET_W, 386)
+            got = int(pet.get("achievement_got") or 0)
+            total = int(pet.get("achievement_total") or 0)
+            model = self._sheet_base_model(kind, "成就图鉴", f"已解锁 {got}/{total} 个 · 进度来自真实陪伴数据", panel)
+            model["refresh_rect"] = (26, panel[1] + 322, 180, 44)
+            return model
+
+        if kind == "report":
+            panel = (SHEET_X, 88, SHEET_W, 386)
+            model = self._sheet_base_model(kind, "成长周报", "最近 7 天 · 数据来自每天的真实互动", panel)
+            model["export_rect"] = (26, panel[1] + 322, 180, 44)
             return model
         return None
 
@@ -2556,6 +2645,15 @@ class PetApp:
         if rr and hit_rect(x, y, rr):
             self._sheet_choose("dossier_rename")
             return
+        # 3.4 成长入口：档案 › 日记/成就/周报，各抽屉内的一键操作
+        for key, rid in (("diary_rect", "growth_diary"), ("achv_rect", "growth_achv"),
+                         ("report_rect", "growth_report"), ("write_rect", "growth_diary_write"),
+                         ("refresh_rect", "growth_achv_refresh"), ("export_rect", "growth_export"),
+                         ("probe_rect", "ai_probe")):
+            box = model.get(key)
+            if box and hit_rect(x, y, box):
+                self._sheet_choose(rid)
+                return
 
     def _read_inbox(self):
         """读完好友来信：回放最新一条，并让后台把未读清零。"""
@@ -2565,6 +2663,82 @@ class PetApp:
         txt = f"{latest.get('from_pet') or '好友'}给你寄来了「{kind_names.get(latest.get('kind'), '互动')}」：{latest.get('text') or '祝你今天开心！'}"
         self.set_dialog("好友消息", txt)
         self._worker_call("已读好友消息", lambda: self.client.pet_action({"op": "read_inbox", "ui_pid": os.getpid()}, timeout=8.0))
+
+    # ------------------------------------------------- 3.4 成长沉淀（抽屉入口）
+    def _growth_fetch(self, what):
+        """拉日记/成就/周报：回包后原地重绘抽屉，开关抽屉时也顺带刷新。"""
+        if what == "diary":
+            return self._worker_call("看日记", lambda: self.client.pet_action({"op": "diary_list"}, timeout=8.0))
+        if what == "achv":
+            return self._worker_call("看成就", lambda: self.client.pet_action({"op": "achievements"}, timeout=8.0))
+        return self._worker_call("看周报", lambda: self.client.pet_action({"op": "growth_report"}, timeout=8.0))
+
+    def _open_growth_sheet(self, kind):
+        self._leave_ai_sheet()
+        self._leave_remote_sheet()
+        self.sheet = {"kind": kind}
+        self._growth_fetch(kind)
+
+    def _growth_write_diary(self):
+        if self._worker_call("写日记", lambda: self.client.pet_action({"op": "diary_write", "force": True}, timeout=40.0)):
+            self.set_dialog("回想今天", "让我把今天的事写进日记…", "我想想今天～")
+
+    def _growth_export(self):
+        if self._worker_call("导出数据", lambda: self.client.pet_action({"op": "export"}, timeout=12.0)):
+            self.set_dialog("正在导出", "把成长数据打包成 JSON 存到本机…", "打包中～")
+
+    def _ai_probe(self):
+        if self._worker_call("AI自检", lambda: self.client.pet_action({"op": "ai_probe"}, timeout=90.0), kind="probe"):
+            self.set_dialog("云端自检", "真实发一次对话和一次朗读，大约十几秒…", "让我试试云端通不通～")
+
+    def _handle_growth_result(self, label, result, err):
+        """日记/成就/周报/导出/自检：结果回填缓存并原地重绘，不打断主界面。"""
+        if err is not None:
+            msg = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
+            self.set_dialog("没办成", msg[:140] if msg else "后台没有响应")
+            return
+        result = result if isinstance(result, dict) else {}
+        self._apply_refresh(result)
+        if label == "看日记":
+            self.diary = list(result.get("diary") or [])
+            return
+        if label == "看成就":
+            if result.get("achievements") is not None:
+                self.achv = result
+            return
+        if label == "看周报":
+            self.report = result.get("report") or self.report
+            return
+        if label == "写日记":
+            entry = result.get("entry") if isinstance(result.get("entry"), dict) else {}
+            self.diary = list(result.get("diary") or self.diary)
+            txt = str((entry or {}).get("text") or result.get("reply") or "写好啦～")
+            if result.get("ok") is False:
+                self.set_dialog("再等等", txt)
+                return
+            self.set_dialog("📔 日记", txt)
+            self._push_chat("pet", txt, title="📔 日记")
+            self._growth_fetch("diary")
+            return
+        if label == "导出数据":
+            path = str(result.get("path") or "")
+            txt = str(result.get("reply") or "导出完成。")
+            self.set_dialog("成长档案", txt + (f"\n{path}" if path else ""))
+            return
+        if label == "AI自检":
+            self.probe = result
+            self._show_probe_result(result)
+
+    def _show_probe_result(self, result):
+        checks = result.get("checks") or []
+        mark = {"ok": "✅", "fail": "❌", "skipped": "－", "manual": "✋"}
+        lines = []
+        for c in checks[:3]:
+            lines.append(f"{mark.get(str(c.get('state')), '·')} {c.get('label') or c.get('id')}：{c.get('detail') or c.get('state')}")
+        head = "云端链路可用" if result.get("configured") and all(str(c.get("state")) != "fail" for c in checks) else (
+            "还没配置 Key" if not result.get("configured") else "有环节没通")
+        body = head + ("\n" + "\n".join(lines) if lines else "")
+        self.set_dialog("AI 全链路自检", body, head)
 
     def _sheet_choose(self, rid):
         """处理抽屉里的选项：二级抽屉原地切换，动作类选项先收起抽屉再下发。"""
@@ -2601,6 +2775,33 @@ class PetApp:
             self._leave_ai_sheet()
             self._leave_remote_sheet()
             self.sheet = {"kind": "inbox"}
+            return
+        if rid == "t_probe":
+            self._close_sheet()
+            self._ai_probe()
+            return
+        if rid == "growth_diary":
+            self._open_growth_sheet("diary")
+            return
+        if rid == "growth_achv":
+            self._open_growth_sheet("achv")
+            return
+        if rid == "growth_report":
+            self._open_growth_sheet("report")
+            return
+        if rid == "growth_diary_write":
+            self._growth_write_diary()
+            return
+        if rid == "growth_achv_refresh":
+            self._growth_fetch("achv")
+            return
+        if rid == "growth_export":
+            self._close_sheet()
+            self._growth_export()
+            return
+        if rid == "ai_probe":
+            self._close_sheet()
+            self._ai_probe()
             return
         if rid == "inbox_read_all":
             self._close_sheet()
@@ -2839,8 +3040,12 @@ class PetApp:
         threading.Thread(target=_run, daemon=True).start()
 
     def start_recording(self):
-        if self.busy_op is not None or self.recording:
+        if self.recording:
             return
+        if self.call.get("on"):
+            # 实时 AI 通话正占用麦克风：不打断通话
+            return
+        # 即使模型正在思考/朗读也允许先说：松手后若上一件事还没做完，会自动排队，忙完接着处理（不再直接吞掉）
         self._stop_audio()
         if self.voice.state == "loading":
             self.set_dialog("语音加载中", f"离线语音模型还需约 {max(1, 20 - self.voice.loading_seconds())} 秒，可先用下方按钮。")
@@ -3049,17 +3254,35 @@ class PetApp:
         text = str(intent.get("text") or "").strip()
         if not text:
             return
+        self._start_chat(text, from_voice=from_voice)
+
+    def _start_chat(self, text, from_voice=False):
+        """发起一次宠物大脑对话：模型在忙时不丢话，先排队（只留最新一条），忙完自动执行。"""
+        text = str(text or "").strip()
+        if not text:
+            return False
+        if self.busy_op is not None:
+            self.queued_chat = text
+            self.set_dialog("等我一下下", f"我正忙着「{self.busy_op}」，忙完马上处理：“{text[:26]}”")
+            return False
 
         def _chat():
             return self.client.pet_action({"op": "chat", "text": text, "ui_pid": os.getpid()}, timeout=58.0)
-        if self.busy_op is not None:
-            self._worker_call("思考与执行", _chat)  # 走统一的「请稍等」提示，不重复入队
-            return
         self.set_dialog("收到你的话", f"“{text}”\n让我想一想怎么帮你…")
         self.bubble = "思考中…"
         self.bubble_until = time.monotonic() + 30.0
         if self._worker_call("思考与执行", _chat):
             self._push_chat("user", text)
+            return True
+        return False
+
+    def _drain_queued_chat(self):
+        """上一件事办完了：把忙的时候排进来的那句语音/文字接上处理。"""
+        if self.stop or self.busy_op is not None or self.recording or self.call.get("on") or not self.queued_chat:
+            return
+        text = self.queued_chat
+        self.queued_chat = ""
+        self._start_chat(text, from_voice=True)
 
     def speak_text(self, text):
         if not text.strip():
@@ -3667,7 +3890,12 @@ class PetApp:
                 if not isinstance(item, tuple) or not item:
                     continue
                 if item[0] == "asr_done":
-                    self.execute_intent(parse_pet_command(item[1]), from_voice=True)
+                    heard = str(item[1] or "").strip()
+                    if heard:
+                        self.execute_intent(parse_pet_command(heard), from_voice=True)
+                    else:
+                        # 没识别出文字不能静默吞掉（否则用户以为说了没反应）
+                        self.set_dialog("没听清", "刚刚没听清，再说一次试试～可以说“打开应用商店”“每天早上7点叫我起床”。")
                 elif item[0] == "asr_err":
                     self.set_dialog("没听清，再试一次吧", str(item[1])[:80])
                 elif item[0] == "rec_err":
@@ -3687,6 +3915,7 @@ class PetApp:
 
         # 粒子与预览超时清理
         self.particles = [p for p in self.particles if now - p["born"] < p["life"]]
+        self._pump_bubble()
         if self.preview_img is not None and now > self.preview_until:
             self.preview_img = None
         if self._audio_proc is not None and now > self._audio_deadline:
@@ -3701,6 +3930,8 @@ class PetApp:
             self.busy_op = None
             self.busy_label = ""
             self.set_dialog("等得有点久", "上一步响应超时了，你可以再试一次或先做别的互动。")
+        # 忙的时候排进来的那句话，等上一件事结束后自动接上处理
+        self._drain_queued_chat()
 
     # ------------------------------------------------------------- render
     # ------------------------------------------------------------ render
@@ -3713,6 +3944,9 @@ class PetApp:
             return "hungry"
         face = str(self.pet.get("mood_face") or "happy")
         face = _SCENE_ALIASES.get(face, face)
+        life_face = str((self.life or {}).get("face") or "")
+        if life_face in _SCENE_FACES and t < float((self.life or {}).get("until") or 0):
+            face = life_face
         if cheering and face not in ("sleepy", "tired"):
             face = "excited"
         if face not in _SCENE_FACES:
@@ -3924,12 +4158,7 @@ class PetApp:
         else:
             dot_c, link_s = p["dim"], "单机"
         draw_pill(dst, cx, 13, 68, 26, link_s, p["muted"], p["panel_dark"], p["border_soft"], dot_col=dot_c, font="pet12")
-        cx += 74
-
-        # EXP 迷你胶囊（剩余宽度够才画，不挤占右侧按钮）
-        ratio = max(0.0, min(1.0, float(self.pet.get("xp_ratio") or 0)))
-        if cx + 58 <= 430:
-            draw_pill(dst, cx, 13, 58, 26, f"EXP {int(round(ratio * 100))}%", p["mint"], p["panel_dark"], p["border_soft"], font="pet12")
+        # 3.4 顶栏只留必要信息：经验百分比收进「档案」，首页保持干净留白
 
         # 右侧：设备桥 & 退出（92×38 / 94×38）
         bx, by, bw, bh = RECTS["bridge"]
@@ -4007,6 +4236,12 @@ class PetApp:
             self._render_sheet_ai(dst, p, model)
         elif kind == "remote":
             self._render_sheet_remote(dst, p, model)
+        elif kind == "diary":
+            self._render_sheet_diary(dst, p, model)
+        elif kind == "achv":
+            self._render_sheet_achv(dst, p, model)
+        elif kind == "report":
+            self._render_sheet_report(dst, p, model)
         else:
             for row in model.get("rows") or []:
                 self._render_sheet_row(dst, p, row)
@@ -4139,10 +4374,20 @@ class PetApp:
         line2 = ("成就：" + " · ".join(badges[:4])) if badges else "成就：还没有，多陪我互动解锁徽章吧"
         draw_text(dst, dx0 + 12, dy0 + 7, wrap_lines(line1, dw0 - 24, font="pet12", max_lines=1)[0], p["text"], "pet12")
         draw_text(dst, dx0 + 12, dy0 + 29, wrap_lines(line2, dw0 - 24, font="pet12", max_lines=1)[0], p["amber"] if badges else p["muted"], "pet12")
-        # 底部：换名字按钮 + 提示
+        # 底部：换名字 + 三个成长沉淀入口（日记 / 成就 / 周报）
         rx, ry, rw, rh = [int(v) for v in model["rename_rect"]]
         draw_button(dst, (rx, ry, rw, rh), "换个名字", p, border=pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.5)), fill=p["panel2"], font="pet16", label_color=p["amber"])
-        draw_text(dst, rx + rw + 16, ry + 15, "全权限 Agent · 点空白处或 × 关闭", p["dim"], "pet12")
+        for key, label, accent in (("diary_rect", f"日记 {int(pet.get('diary_count') or 0)}", "mint"),
+                                   ("achv_rect", f"成就 {int(pet.get('achievement_got') or 0)}/{int(pet.get('achievement_total') or 0)}", "amber"),
+                                   ("report_rect", f"周报 · {int(pet.get('streak') or 0)}天", "sky")):
+            box = model.get(key)
+            if not box:
+                continue
+            bx, by, bw, bh = [int(v) for v in box]
+            rgb = PALETTE_RGB.get(accent, PALETTE_RGB["mint"])
+            draw_button(dst, (bx, by, bw, bh), label, p, border=pal_color(mix_rgb(PALETTE_RGB["border"], rgb, 0.5)),
+                        fill=pal_color(mix_rgb(PALETTE_RGB["panel2"], rgb, 0.14)), font="pet16",
+                        label_color=p.get(accent, p["mint"]))
 
     def _render_sheet_inbox(self, dst, p, model):
         """好友来信抽屉：最近 3 条 + 全部已读。"""
@@ -4179,6 +4424,122 @@ class PetApp:
             draw_text(dst, ax + aw + 16, ay + 15, "回放最新一条来信，并清掉红点", p["dim"], "pet12")
         else:
             draw_text(dst, 26, py + 282, "读过的来信不会丢，新的来信会再亮起红点。", p["dim"], "pet12")
+
+    def _render_sheet_diary(self, dst, p, model):
+        """日记抽屉：最近 3 篇 + 一键「写今天的日记」。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        entries = [e for e in (self.diary or []) if isinstance(e, dict)][:3]
+        if not entries:
+            draw_text(dst, px + 32, py + 86, "今天的日记还没写", p["text"], "pet18")
+            draw_text(dst, px + 32, py + 114, "点下面按钮，我先按真实数据记一篇，再让它用自己的口吻重写。", p["muted"], "pet12")
+        for i, entry in enumerate(entries):
+            rx, ry, rw, rh = 26, py + 72 + i * 70, 588, 62
+            draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], p["border_soft"], 1)
+            day = str(entry.get("day") or "")[-5:]
+            draw_pill(dst, rx + 10, ry + 8, 64, 24, day, p["mint"], p["panel_dark"], p["mint"], font="pet12")
+            stats = entry.get("stats") if isinstance(entry.get("stats"), dict) else {}
+            tail = f"EXP {int(stats.get('xp') or 0)}" if stats else ""
+            if tail:
+                draw_text(dst, rx + 82, ry + 8, tail, p["dim"], "pet12")
+            body = wrap_lines(str(entry.get("text") or ""), rw - 96, font="pet12", max_lines=2)
+            for li, seg in enumerate(body[:2]):
+                draw_text(dst, rx + 82, ry + 28 + li * 18, seg, p["text"] if li == 0 else p["muted"], "pet12")
+        wr = model.get("write_rect")
+        if wr:
+            wx, wy, ww, wh = [int(v) for v in wr]
+            draw_button(dst, (wx, wy, ww, wh), "写今天的日记", p, border=p["mint"],
+                        fill=pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.2)),
+                        font="pet16", label_color=p["mint"])
+            draw_text(dst, wx + ww + 16, wy + 15, "先写真实数据，未配置 Key 也能记", p["dim"], "pet12")
+
+    def _render_sheet_achv(self, dst, p, model):
+        """成就抽屉：2 列 × 3 行，进度条来自真实累计计数。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        items = []
+        if isinstance(self.achv, dict):
+            items = [a for a in (self.achv.get("achievements") or []) if isinstance(a, dict)]
+        if not items:
+            draw_text(dst, px + 32, py + 86, "正在读成就" if self.achv is None else "还没有成就数据", p["text"], "pet18")
+            draw_text(dst, px + 32, py + 114, "多陪它互动，进度会自己攒起来。", p["muted"], "pet12")
+        for i, item in enumerate(items[:6]):
+            col, row = i % 2, i // 2
+            rx, ry, rw, rh = 26 + col * 300, py + 72 + row * 72, 288, 64
+            got = bool(item.get("got"))
+            acc = PALETTE_RGB["amber"] if got else PALETTE_RGB["mint"]
+            border = pal_color(mix_rgb(PALETTE_RGB["border"], acc, 0.55 if got else 0.25))
+            draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], border, 1)
+            name = wrap_lines(str(item.get("name") or ""), rw - 100, font="pet16", max_lines=1)[0]
+            draw_text(dst, rx + 12, ry + 6, name, p["amber"] if got else p["text"], "pet16")
+            tag = "已拿到" if got else f"{int(item.get('cur') or 0)}/{int(item.get('target') or 1)}"
+            tw = max(52, int(text_width(tag, "pet12")) + 18)
+            draw_pill(dst, rx + rw - 10 - tw, ry + 6, tw, 22, tag, p["mint"] if got else p["muted"],
+                      p["panel_dark"], p["mint"] if got else p["border"], font="pet12")
+            ratio = 1.0 if got else min(1.0, float(item.get("cur") or 0) / float(max(1, int(item.get("target") or 1))))
+            draw_bar(dst, rx + 12, ry + 34, rw - 100, 8, ratio, p["amber"] if got else p["mint"], p["panel_dark"])
+            desc = wrap_lines(str(item.get("desc") or ""), rw - 100, font="pet12", max_lines=1)[0]
+            draw_text(dst, rx + 12, ry + 46, desc, p["dim"], "pet12")
+            draw_text(dst, rx + rw - 74, ry + 34, f"+{int(item.get('reward') or 0)}币", p["amber"], "pet12")
+        rr = model.get("refresh_rect")
+        if rr:
+            bx, by, bw, bh = [int(v) for v in rr]
+            draw_button(dst, (bx, by, bw, bh), "刷新进度", p, border=p["mint"],
+                        fill=pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.16)),
+                        font="pet16", label_color=p["mint"])
+            draw_text(dst, bx + bw + 16, by + 15, "成就与松果币奖励由后台自动结算", p["dim"], "pet12")
+
+    def _render_sheet_report(self, dst, p, model):
+        """成长周报：7 天 EXP 柱状 + 五维汇总 + 导出。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        rep = self.report if isinstance(self.report, dict) else None
+        if not rep:
+            draw_text(dst, px + 32, py + 86, "正在统计最近 7 天", p["text"], "pet18")
+            draw_text(dst, px + 32, py + 114, "数字全部来自真实互动记录。", p["muted"], "pet12")
+            er = model.get("export_rect")
+            if er:
+                ex, ey, ew, eh = [int(v) for v in er]
+                draw_button(dst, (ex, ey, ew, eh), "导出成长档案", p, border=p["sky"],
+                            fill=pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["sky"], 0.18)),
+                            font="pet16", label_color=p["sky"])
+            return
+        series = [s for s in (rep.get("series") or []) if isinstance(s, dict)][:7]
+        peak = max([int(s.get("xp") or 0) for s in series] + [1])
+        bx, by, bw, bh = 26, py + 76, 588, 108
+        draw_card(dst, bx, by, bw, bh, 12, p["panel2"], p["border_soft"], 1)
+        draw_text(dst, bx + 12, by + 6, "每天的经验值", p["dim"], "pet12")
+        draw_text(dst, bx + 96, by + 6, f"共 {int(rep.get('xp') or 0)} EXP · 活跃 {int(rep.get('active_days') or 0)}/7 天", p["mint"], "pet12")
+        col_w = (bw - 32) // 7
+        for i, s in enumerate(series):
+            v = int(s.get("xp") or 0)
+            h = max(3, int(round(v / float(peak) * 58)))
+            sx = bx + 16 + i * col_w
+            draw_card(dst, sx + 8, by + 78 - h, col_w - 20, h, 4,
+                      p["mint"] if v else p["panel_dark"], p["mint"] if v else p["border_soft"], 0)
+            draw_center(dst, sx + col_w // 2 - 2, by + 84, str(s.get("day") or "")[-2:], p["dim"], "pet12")
+        items = [
+            ("照顾", int(rep.get("care") or 0), p["mint"]),
+            ("干活", int(rep.get("tasks") or 0), p["sky"]),
+            ("社交", int(rep.get("social") or 0), p["pink"]),
+            ("聊天", int(rep.get("chats") or 0), p["amber"]),
+            ("日记", int(rep.get("diary_days") or 0), p["mint"]),
+        ]
+        for i, (label, val, col) in enumerate(items):
+            cx = 26 + i * 119
+            draw_card(dst, cx, py + 194, 110, 50, 10, p["panel2"], p["border_soft"], 1)
+            draw_text(dst, cx + 12, py + 200, label, p["dim"], "pet12")
+            draw_text(dst, cx + 12, py + 218, str(val), col, "pet20")
+        info = (f"Lv.{int(rep.get('level') or 1)} {str(rep.get('stage_name') or '')} · 连续 {int(rep.get('streak') or 0)} 天 · "
+                f"最擅长 {str(rep.get('top_skill') or '—')} · 累计 {int(rep.get('total_xp') or 0)} EXP")
+        draw_text(dst, 26, py + 258, wrap_lines(info, 588, font="pet12", max_lines=1)[0], p["text"], "pet12")
+        new_ach = [str(a) for a in (rep.get("achievements") or []) if str(a).strip()]
+        draw_text(dst, 26, py + 280, "本周新成就：" + ("、".join(new_ach[:4]) if new_ach else "还没有，继续陪我吧"),
+                  p["amber"] if new_ach else p["muted"], "pet12")
+        er = model.get("export_rect")
+        if er:
+            ex, ey, ew, eh = [int(v) for v in er]
+            draw_button(dst, (ex, ey, ew, eh), "导出成长档案", p, border=p["sky"],
+                        fill=pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["sky"], 0.18)),
+                        font="pet16", label_color=p["sky"])
+            draw_text(dst, ex + ew + 16, ey + 15, "JSON 存本机宠物目录，不含 Key", p["dim"], "pet12")
 
     def _render_sheet_ai(self, dst, p, model):
         """AI 设置抽屉：左侧二维码/状态卡 + 右侧说明/配对码/倒计时 + 底部两行操作。"""
@@ -4311,6 +4672,12 @@ class PetApp:
         else:
             draw_text(dst, rx, qy + 158, "配对成功前，对话仍走本地反射", p["dim"], "pet12")
 
+        pr = model.get("probe_rect")
+        if pr:
+            bx, by_, bw_, bh_ = [int(v) for v in pr]
+            draw_button(dst, (bx, by_, bw_, bh_), "全链路自检", p, border=p["mint"],
+                        fill=pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.16)),
+                        font="pet14", label_color=p["mint"])
         for row_item in model.get("rows") or []:
             self._render_sheet_row(dst, p, row_item)
         draw_center(dst, px + pw // 2, py + ph - 22, "一次性配对 · 关闭抽屉即取消 · 成功后自动关闭配对页", p["dim"], "pet12")
@@ -4480,16 +4847,26 @@ class PetApp:
         draw_center(dst, px + pw // 2, py + ph - 22, "一次性配置页 · 关闭抽屉即取消 · 服务器端强制 ID 与名称唯一", p["dim"], "pet12")
 
     def _render_stage_live(self, dst, p, t):
-        """舞台动态层：精灵插画 + 粒子（不依赖任何可交互按钮）。"""
+        """舞台动态层：精灵插画 + 主动生活动作（轻微浮动）+ 粒子。"""
         now = time.monotonic()
         form = max(1, min(4, int(self.pet.get("form") or 1)))
         face = self._scene_face(t)
         pose = int(t * 1.7) % 2
         sprite = _asset_scene(form, face, pose)
+        life_act = ""
+        if t < float((self.life or {}).get("until") or 0):
+            life_act = str(self.life.get("act") or "")
+        bob = 0
+        if life_act == "stroll":
+            bob = int(round(2.0 * math.sin(t * 3.4)))
+        elif life_act == "stretch":
+            bob = -2 if (t % 1.4) < 0.7 else 1
+        elif life_act == "hum":
+            bob = int(round(1.5 * math.sin(t * 2.2)))
         drawn = False
         if sprite is not None:
             try:
-                dst.draw_image(SCENE_VIEW_X, SCENE_VIEW_Y, sprite)
+                dst.draw_image(SCENE_VIEW_X, SCENE_VIEW_Y + bob, sprite)
                 drawn = True
             except Exception:
                 drawn = False

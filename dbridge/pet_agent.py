@@ -80,6 +80,28 @@ LOCAL_HARNESS_TOOLS: dict[str, dict[str, Any]] = {
 }
 
 
+# ---------------------------------------------------------------- 主动生活
+# 宠物是 Agent：闲时由它自己决定要不要动、要不要开口。云端可用时用 LLM 自省
+# （低频、有配额、静音时段闭嘴、只用只读上下文），没有 Key 时退回本地规则。
+LIFE_ACT_FACE = {
+    "stroll": "happy",
+    "stretch": "calm",
+    "look": "calm",
+    "hum": "happy",
+    "beg": "hungry",
+    "sleepy": "sleepy",
+    "miss": "miss",
+    "chat": "excited",
+}
+LIFE_QUIET_START = 23      # 23:00 — 07:00 静音（只做无声小动作，不说话）
+LIFE_QUIET_END = 7
+LIFE_GAP_ACTIVE = 75.0     # 白天两次主动行为的最小间隔（秒）
+LIFE_GAP_QUIET = 600.0     # 静音时段间隔更长，省电
+LIFE_LLM_GAP = 900.0       # 两次「LLM 自省」至少间隔 15 分钟
+LIFE_LLM_DAY_CAP = 16      # 每天最多 16 次云端自省，防止烧 Key
+LIFE_MISS_AFTER = 2700.0   # 45 分钟没人理，主动表达想念
+
+
 class PetEngine:
     """挂在 dbridge Agent 内的常驻宠物引擎（本进程单实例由 Agent.pet_engine 惰性创建）。"""
 
@@ -116,6 +138,9 @@ class PetEngine:
         self._stop = threading.Event()
         self.realtime: RealtimeCall | None = None
         self._call_voice_failed_at = 0.0
+        self._life_lock = threading.Lock()
+        self._life_llm_ts = 0.0
+        self._life_llm_day = {"day": "", "n": 0}
         self._ticker = threading.Thread(target=self._tick_loop, name=f"pet-tick-{self.device_id}", daemon=True)
         self._ticker.start()
 
@@ -412,6 +437,8 @@ class PetEngine:
             raise BridgeError("invalid_request", "body must be a JSON object")
         op = str(body.get("op") or "").strip().lower()
         self.touch_ui(int(body["ui_pid"]) if body.get("ui_pid") else None)
+        with contextlib.suppress(Exception):
+            self.state.touch_locked()
         self._drain_milestones()
 
         if op == "ai_setup_begin":
@@ -642,8 +669,20 @@ class PetEngine:
                 res = dict(res, reply=reply, message_id=self._last_message_id)
             return dict(res, pending=self.pending_for_ui())
 
-        raise BridgeError("invalid_args", f"未知的宠物操作：{op}")
+        if op in ("diary_list", "diary_write", "growth_report", "achievements", "export", "ai_probe"):
+            if op == "diary_list":
+                return self.diary_payload(int(body.get("limit") or 7))
+            if op == "diary_write":
+                return self._self_diary(force=bool(body.get("force", True)))
+            if op == "growth_report":
+                return self.growth_report_payload()
+            if op == "achievements":
+                return self.achievements_payload()
+            if op == "export":
+                return self.export_payload()
+            return self.ai_probe_payload()
 
+        raise BridgeError("invalid_args", f"未知的宠物操作：{op}")
     def handle_local_harness(self, alias: str, body: dict[str, Any]) -> str:
         """供 O5 Harness 自定义 HTTP 工具调用（只允许 localhost，仅开放安全本地宠物工具）。"""
         spec = LOCAL_HARNESS_TOOLS.get(alias)
@@ -1184,6 +1223,109 @@ class PetEngine:
         names = "、".join(str(t.get("name")) for t in tools)
         return f"我的自定义工具：{names}（共 {len(tools)} 个）。说「运行工具 名字」就能用。"
 
+    # ------------------------------------------------------- 成长沉淀快照
+    def diary_payload(self, limit: int = 7) -> dict[str, Any]:
+        diary = self.state.public_diary(limit)
+        if not diary:
+            return {"ok": True, "diary": [], "reply": "我还没写过日记呢，跟我说「写日记」我就能记下今天的事。"}
+        head = diary[0]
+        lines = [f"• {e['day']}：{e['text']}" for e in diary[:3]]
+        return {
+            "ok": True,
+            "diary": diary,
+            "reply": f"最近一篇日记（{head['day']}）：{head['text']}\n" + "\n".join(lines[1:]),
+        }
+
+    def growth_report_payload(self) -> dict[str, Any]:
+        rep = self.state.growth_report()
+        reply = (
+            f"最近 7 天：我涨了 {rep['xp']} 点经验，被照顾 {rep['care']} 次，"
+            f"帮主人干活 {rep['tasks']} 件，社交 {rep['social']} 次，聊了 {rep['chats']} 句。"
+            f"现在 Lv.{rep['level']}（{rep['stage_name']}），连续陪伴 {rep['streak']} 天，最擅长 {rep['top_skill']}。"
+        )
+        if rep.get("achievements"):
+            reply += f" 新解锁成就：{'、'.join(rep['achievements'][:3])}。"
+        return {"ok": True, "report": rep, "reply": reply}
+
+    def achievements_payload(self) -> dict[str, Any]:
+        items = self.state.achievements_view()
+        got = [a for a in items if a.get("got")]
+        doing = sorted([a for a in items if not a.get("got")], key=lambda a: -(a["cur"] / max(1, a["target"])))[:2]
+        parts = [f"已解锁 {len(got)}/{len(items)} 个成就"]
+        if got:
+            parts.append("拿到的有：" + "、".join(a["name"] for a in got[-4:]))
+        if doing:
+            parts.append("正在努力：" + "、".join(f"{a['name']} {a['cur']}/{a['target']}" for a in doing))
+        return {"ok": True, "achievements": items, "got": len(got), "total": len(items), "reply": "；".join(parts) + "。"}
+
+    def export_payload(self) -> dict[str, Any]:
+        data = self.state.export_data()
+        out_dir = _root_dir() / "pet" / "exports"
+        ts = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        path = out_dir / f"growth_{ts}.json"
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(path, 0o600)
+        except OSError as exc:
+            return {"ok": False, "reply": f"导出失败：{type(exc).__name__}", "error": str(exc)[:120]}
+        return {"ok": True, "path": str(path), "bytes": path.stat().st_size, "reply": "成长档案已导出到本机宠物目录。"}
+
+    def ai_probe_payload(self) -> dict[str, Any]:
+        """云端全链路自检：对话真实打一次；朗读真实合成一次；识图只校验配置不自动上传。"""
+        key, note = self._load_key()
+        result: dict[str, Any] = {
+            "ok": True, "configured": bool(key), "model": self.model,
+            "endpoint": str(self.ai_cfg.get("endpoint") or ""),
+            "checks": [],
+        }
+        if not key:
+            for name, label in (("chat", "对话"), ("tts", "朗读"), ("vision", "识图")):
+                result["checks"].append({"id": name, "label": label, "state": "skipped", "detail": note or "未配置 Key"})
+            result["reply"] = f"还没配置 Key：{note or '未配置'}。先在「更多 → AI 设置」扫码配对。"
+            return result
+
+        t0 = time.monotonic()
+        try:
+            resp = request_completion(
+                self.ai_cfg, key,
+                [{"role": "user", "content": "只回复两个字：在的"}],
+                [], model=self.model, timeout_s=15.0, max_tokens=16,
+            )
+            msg = ((resp.get("choices") or [{}])[0].get("message") or {})
+            text = self._clean_reply(extract_tool_calls(msg, set())[0] or msg.get("content") or "")
+            ms = int((time.monotonic() - t0) * 1000)
+            result["checks"].append({"id": "chat", "label": "对话", "state": "ok" if text else "fail",
+                                     "detail": f"{ms} ms · {text[:30] or '空回复'}", "ms": ms})
+        except BridgeError as exc:
+            result["checks"].append({"id": "chat", "label": "对话", "state": "fail", "detail": f"{exc.code}: {exc.message}"[:120]})
+        except Exception as exc:  # noqa: BLE001
+            result["checks"].append({"id": "chat", "label": "对话", "state": "fail", "detail": f"{type(exc).__name__}"[:120]})
+
+        t0 = time.monotonic()
+        try:
+            audio = tts_synthesize("你好呀，我是你的松果小宝贝。", self.pet_cfg, self.ai_cfg, style="活泼可爱")
+            ms = int((time.monotonic() - t0) * 1000)
+            ok = bool(audio.get("seconds") or audio.get("path") or audio.get("pcm"))
+            result["checks"].append({"id": "tts", "label": "朗读", "state": "ok" if ok else "fail",
+                                     "detail": f"{ms} ms · 约 {audio.get('seconds') or '?'} 秒", "ms": ms})
+        except Exception as exc:  # noqa: BLE001
+            result["checks"].append({"id": "tts", "label": "朗读", "state": "fail", "detail": f"{type(exc).__name__}: {exc}"[:120]})
+
+        result["checks"].append({
+            "id": "vision", "label": "识图", "state": "manual",
+            "detail": "配置就绪；识图需你在画面上确认后才会上传这一张照片",
+        })
+        bad = [c for c in result["checks"] if c["state"] == "fail"]
+        result["ok"] = not bad
+        if bad:
+            result["reply"] = "自检发现问题：" + "；".join(f"{c['label']} {c['detail']}" for c in bad)
+        else:
+            result["reply"] = f"自检通过：对话与朗读都正常（{self.model}）；识图保持手动确认。"
+        return result
+
     def tools_snapshot(self) -> dict[str, Any]:
         """供前台工具页读取：内建能力清单 + 已添加的自定义工具。"""
         return {
@@ -1353,7 +1495,19 @@ class PetEngine:
         if not key:
             mode = "local_reflex"
         else:
+            # 确定性优先：主人的定时任务 / 打开应用 / 自定义工具等高频指令直接本地执行，
+            # 不依赖小模型每次都能正确发出 tool_calls（实测 MiniCPM5 会口头答应却不调工具，或在 list 后不 switch）。
+            if is_owner:
+                fast = self._reflex_owner(user_text, origin=origin, quick_only=True)
+                if fast is not None:
+                    f_reply, f_trace, f_tools, f_work, f_photo, _f_mode = fast
+                    return self._finish_turn(
+                        user_text, self._clean_reply(f_reply), origin, record_owner_history, "reflex",
+                        f_trace, f_tools, f_work, f_photo,
+                    )
             try:
+                nudged = False
+                switched = False
                 for _step in range(max_steps):
                     remain_ms = int((deadline - time.monotonic()) * 1000)
                     if remain_ms < 2200:
@@ -1367,6 +1521,16 @@ class PetEngine:
                     if not calls:
                         reply = self._clean_reply(text)
                         if reply:
+                            # 校验：主人明确让做事，但模型只回了文字、没调用任何工具（口头答应/推脱），
+                            # 或只调过 board_apps(list) 却没接着 switch —— 给模型一次纠偏机会，仍不动手就如实采用其文字。
+                            app_list_only = "board_apps" in tools_used and not switched
+                            can_nudge = is_owner and not nudged and (not tools_used or app_list_only)
+                            if can_nudge and self._looks_like_action_request(user_text):
+                                nudged = True
+                                hint = "若要切换应用，请调用 board_apps 并传 op=switch 和对应的 app_id。" if "board_apps" in tools_used else ""
+                                messages.append({"role": "assistant", "content": text[:800]})
+                                messages.append({"role": "user", "content": "【系统校验】你刚才只回复了文字，没有调用任何工具。" + hint + "如果主人的请求需要动手（定时提醒/打开应用/执行命令/查状态/拍照等），请立刻调用对应工具去执行，再按工具的真实结果回复；确实不需要工具就简短说明原因，绝不能声称已经完成。"})
+                                continue
                             return self._finish_turn(user_text, reply, origin, record_owner_history, mode, trace, tools_used, work_ok, photo_taken)
                         continue
 
@@ -1391,6 +1555,8 @@ class PetEngine:
                         if ok_flag:
                             work_ok = True
                         tools_used.append(cname)
+                        if cname == "board_apps" and str(cargs.get("op") or "list").lower() == "switch":
+                            switched = True
                         if cname == "board_camera" and res.get("path"):
                             photo_taken = True
                         trace.append({"tool": cname, "ok": ok_flag, "summary": self._brief_result(res)})
@@ -1405,7 +1571,17 @@ class PetEngine:
                         return self._finish_turn(user_text, reply, origin, False, "pending_confirm", trace, tools_used, work_ok, photo_taken, save_last=False)
 
                     for p in tool_payloads:
-                        body_json = redact_text(json.dumps(p["res"], ensure_ascii=False, default=str), self._secret_values())[:3200]
+                        payload_res = p["res"]
+                        if p["call"].get("name") == "board_apps" and isinstance(payload_res, dict) and isinstance(payload_res.get("apps"), list):
+                            # list 结果按最精简字段喂给模型：几十个应用也能完整放进 3200 字预算，避免截断后模型看不到部分应用
+                            payload_res = {
+                                "count": payload_res.get("count", len(payload_res["apps"])),
+                                "apps": [
+                                    {"id": a.get("id"), "name": a.get("name_zh") or a.get("name") or a.get("id")}
+                                    for a in payload_res["apps"][:80] if isinstance(a, dict)
+                                ],
+                            }
+                        body_json = redact_text(json.dumps(payload_res, ensure_ascii=False, default=str), self._secret_values())[:3200]
                         if native:
                             messages.append({"role": "tool", "tool_call_id": p["call"]["id"], "content": body_json})
                         else:
@@ -1499,7 +1675,69 @@ class PetEngine:
         self.emit("reply", message_id=self._last_message_id, reply=reply, role="pet")
 
     # --------------------------------------------------------- reflex fallback
-    def _reflex_owner(self, text: str, origin: str = "owner") -> tuple[str, list[dict[str, Any]], list[str], bool, bool, str]:
+    # 口语里对常见应用的叫法 → 板端应用 id
+    APP_SPOKEN_ALIAS: dict[str, str] = {
+        "设备桥": "device_bridge", "设备页": "device_bridge",
+        "灵宠": "pineapet", "宠物": "pineapet", "松果灵宠": "pineapet", "灵宠应用": "pineapet",
+        "设置": "settings", "系统设置": "settings",
+        "应用商店": "app_store", "应用市场": "app_store", "商店": "app_store",
+        "相机": "camera", "摄像头": "camera", "照相机": "camera",
+        "相册": "photos", "照片": "photos", "图库": "photos",
+        "语音": "speech", "语音识别": "speech",
+        "文件浏览器": "http_file_browser", "文件管理": "http_file_browser", "文件": "http_file_browser",
+        "扫码": "scan_qrcode", "二维码": "scan_qrcode", "扫描二维码": "scan_qrcode",
+        "文字识别": "ocr", "ocr": "ocr",
+        "本地聊天": "local_chat", "聊天": "local_chat",
+        "贪吃蛇": "gesture_snake", "手势贪吃蛇": "gesture_snake",
+        "跑分": "benchmark", "跑分测试": "benchmark",
+        "图像生成": "image_generation", "画图": "image_generation", "ai画图": "image_generation",
+        "讲解牌": "guide_card", "景区讲解牌": "guide_card",
+        "热成像": "thermal_camera", "热成像仪": "thermal_camera",
+        "maixhub": "maixhub", "picoclaw": "picoclaw", "pico claw": "picoclaw",
+    }
+    # 应用总览里优先展示的常用应用（按显示名）
+    APP_OVERVIEW_ORDER: tuple[str, ...] = (
+        "应用商店", "设置", "相机", "相册", "语音识别", "本地聊天", "文字识别",
+        "扫描二维码", "图像生成", "手势贪吃蛇", "PicoClaw", "跑分测试", "MaixHub 客户端",
+    )
+    # 「没调工具却口头答应/推脱」校验：只在主人明确让做事（非疑问句）时触发一次纠偏重试
+    ACTION_REQUEST_RE = re.compile(
+        r"(设置|设个|设一个|定个|定一个|添加|新建|创建|打开|启动|切换|切到|进入|执行|运行|重启|关机|"
+        r"拍照|拍张|拍一张|朗读|念出|记住|删除|删掉|取消|安装|卸载|提醒|叫我|喊我|闹钟|定时)"
+    )
+    QUESTION_TEXT_RE = re.compile(
+        r"(吗|？|\?|怎么|如何|为什么|能不能|可不可以|可以吗|是什么|什么|哪个|哪些|在哪|哪里|有没有|几个|几点|多少|是否)"
+    )
+
+    def _looks_like_action_request(self, text: str) -> bool:
+        t = str(text or "").strip()
+        if not t or len(t) > 200:
+            return False
+        if self.QUESTION_TEXT_RE.search(t):
+            return False
+        return bool(self.ACTION_REQUEST_RE.search(t))
+
+    @classmethod
+    def _apps_overview_text(cls, apps: list[dict[str, Any]], limit: int = 8) -> str:
+        labels: list[str] = []
+        for a in apps:
+            if not isinstance(a, dict):
+                continue
+            zh = str(a.get("name_zh") or a.get("name") or a.get("id") or "").strip()
+            if zh and zh not in labels:
+                labels.append(zh)
+        picks = [n for n in cls.APP_OVERVIEW_ORDER if n in labels][:limit]
+        if len(picks) < min(limit, len(labels)):
+            for name in labels:
+                if name in picks or name in ("松果灵宠", "PineaPet"):
+                    continue
+                picks.append(name)
+                if len(picks) >= limit:
+                    break
+        names = "、".join(picks) if picks else "（暂无）"
+        return f"板上装了 {len(labels)} 个应用，常用的有：{names}… 想打开哪个直接说「打开 + 名字」就行～"
+
+    def _reflex_owner(self, text: str, origin: str = "owner", quick_only: bool = False) -> tuple[str, list[dict[str, Any]], list[str], bool, bool, str] | None:
         t = text.strip()
         trace: list[dict[str, Any]] = []
         tools: list[str] = []
@@ -1511,6 +1749,79 @@ class PetEngine:
             trace.append({"tool": tool_name, "ok": bool(res.get("ok", True)), "summary": self._brief_result(res)})
             self.emit("tool_done", tool=tool_name, ok=bool(res.get("ok", True)), summary=self._brief_result(res))
             return res
+
+        def _apps_intent():
+            """应用列表 / 打开应用 / 回首页 的确定性处理；不匹配时返回 None。"""
+            if re.search(r"(回到首页|回首页|返回首页|返回桌面|回桌面|回主界面)", t):
+                res = run("board_sys", {"op": "back_to_home"})
+                reply = "好，我先收起宠物界面回桌面啦，后台会一直陪着你～" if res.get("ok") else str(res.get("error") or "回首页失败")
+                return reply, trace, tools, bool(res.get("ok")), False, "reflex"
+            if re.search(r"(有哪些应用|装了什么应用|有什么应用|应用列表|可以打开什么应用|能打开什么应用|都有哪些应用)", t):
+                res = run("board_apps", {"op": "list"})
+                apps = res.get("apps") or []
+                if not apps:
+                    return ("我这边没查到应用列表呢。", trace, tools, True, False, "reflex")
+                return (self._apps_overview_text(apps), trace, tools, True, False, "reflex")
+            m_open = re.search(r"(?:打开|切换到|切到|进入|启动)\s*[「\"']?([\w\u4e00-\u9fa5 _-]{1,24})[」\"']?\s*$", t)
+            if not m_open:
+                return None
+            kw = m_open.group(1).strip().lower()
+            kw = re.sub(r"^(?:一下|下|一个|这个|那个|我的)", "", kw).strip()
+            if not kw or re.search(r"(灯|补光|串口|热点|录音|麦克风|蓝牙|wifi)$", kw):
+                return None
+            generic = kw in ("app", "apps", "应用", "软件", "程序", "应用列表") or bool(
+                re.search(r"^(?:其他|其它|别的|另外|另外的|随便|随便一个|任意|任意一个|某个|换个|换一个)(?:的)?(?:app|apps|应用|软件|程序|的)?$", kw, re.I)
+            )
+            if generic:
+                try:
+                    apps = (list_apps() or {}).get("apps") or []
+                except Exception:
+                    apps = []
+                if not apps:
+                    return ("我这边没查到应用列表呢。", trace, tools, False, False, "reflex")
+                return (self._apps_overview_text(apps), trace, tools, True, False, "reflex")
+            if kw in ("设备桥", "设备页", "device_bridge", "bridge"):
+                if origin != "owner":
+                    return None
+                self.emit("switch_app", app_id="device_bridge")
+                return ("好，马上切到「设备」页～", trace, tools, True, False, "reflex")
+            try:
+                apps = (list_apps() or {}).get("apps") or []
+            except Exception:
+                apps = []
+            hit = ""
+            hit_label = ""
+            alias_hit = self.APP_SPOKEN_ALIAS.get(kw)
+            for a in apps:
+                aid = str(a.get("id") or "")
+                if not aid:
+                    continue
+                aid_l = aid.lower()
+                aname = str(a.get("name") or "").strip().lower()
+                azh = str(a.get("name_zh") or "").strip().lower()
+                names = {n for n in (aid_l, aname, azh) if n}
+                if kw in names or (alias_hit and alias_hit == aid_l):
+                    hit, hit_label = aid, str(a.get("name_zh") or a.get("name") or aid)
+                    break
+            if not hit:
+                for a in apps:
+                    aid = str(a.get("id") or "")
+                    if not aid:
+                        continue
+                    aname = str(a.get("name") or "").strip().lower()
+                    azh = str(a.get("name_zh") or "").strip().lower()
+                    if (aname and (kw in aname or aname in kw)) or (azh and (kw in azh or azh in kw)) or (kw and kw in aid.lower()):
+                        hit, hit_label = aid, str(a.get("name_zh") or a.get("name") or aid)
+                        break
+            if hit == "pineapet":
+                return ("我就在这儿呀，不用再打开我自己啦～", trace, tools, True, False, "reflex")
+            if not hit:
+                if not apps:
+                    return (f"我这会儿没拿到应用列表，暂时没法打开「{kw}」。", trace, tools, False, False, "reflex")
+                return (f"本机没找到「{kw}」这个应用呢～ {self._apps_overview_text(apps, limit=6)}", trace, tools, False, False, "reflex")
+            res = run("board_apps", {"op": "switch", "app_id": hit})
+            reply = f"好，正在打开「{hit_label}」～" if res.get("ok") else str(res.get("error") or "切换失败")
+            return reply, trace, tools, bool(res.get("ok")), False, "reflex"
 
         # 0) 定时任务与自定义工具（仅本机主人；必须先于 shell 正则，避免「运行工具 X」被当成 shell 命令）
         if origin == "owner":
@@ -1536,26 +1847,36 @@ class PetEngine:
             if m_sch_rm and "工具" not in m_sch_rm.group(1):
                 res = run("pet_schedule", {"action": "remove", "id": m_sch_rm.group(1).strip()})
                 return (res.get("text") or res.get("error") or "已取消。"), trace, tools, bool(res.get("ok")), False, "reflex"
+            sched_cue = bool(re.search(r"(提醒|叫我|喊我|喊醒|叫醒|闹钟|闹铃|定时|日程)", t))
+
+            def _sched_title(raw: str) -> str:
+                title = str(raw or "").strip(" ，,。!！～~")
+                title = re.sub(r"^(?:的|一个|个)", "", title).strip(" ，,。!！～~")
+                if not title or title in ("闹钟", "闹铃", "提醒", "提醒我", "叫我", "喊我", "叫醒", "定时"):
+                    return "闹钟响啦"
+                return title
+
             m_daily = re.search(
                 r"每天\s*(早上|上午|中午|下午|晚上|夜里)?\s*(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*(?:[:：]\s*(\d{1,2})|[点时]\s*(半|\d{1,2})?)?\s*(?:提醒我?|叫我?|喊我?)?\s*(.*)$",
                 t,
             )
-            if m_daily and m_daily.group(5).strip():
+            if m_daily and sched_cue:
                 hh = _num_token(m_daily.group(2))
                 mm = 30 if (m_daily.group(4) == "半" or m_daily.group(3) == "半") else _num_token(m_daily.group(3) or m_daily.group(4) or 0)
                 if (m_daily.group(1) or "") in ("下午", "晚上", "夜里") and hh < 12:
                     hh += 12
-                title = m_daily.group(5).strip(" ，,。!！～~")
-                res = run("pet_schedule", {"action": "add", "kind": "daily", "time": f"{hh:02d}:{mm:02d}", "text": title})
-                return (res.get("text") or res.get("error") or "定好啦。"), trace, tools, bool(res.get("ok")), False, "reflex"
+                if 0 <= hh <= 23 and 0 <= mm <= 59:
+                    title = _sched_title(m_daily.group(5))
+                    res = run("pet_schedule", {"action": "add", "kind": "daily", "time": f"{hh:02d}:{mm:02d}", "text": title})
+                    return (res.get("text") or res.get("error") or "定好啦。"), trace, tools, bool(res.get("ok")), False, "reflex"
             m_every = re.search(r"每(?:隔)?\s*(\d{1,3}|[一二两三四五六七八九十]{1,3})\s*分钟\s*(?:提醒我?|叫我?|喊我?)?\s*(.*)$", t)
-            if m_every and m_every.group(2).strip():
-                title = m_every.group(2).strip(" ，,。!！～~")
+            if m_every and sched_cue:
+                title = _sched_title(m_every.group(2))
                 res = run("pet_schedule", {"action": "add", "kind": "interval", "every_min": _num_token(m_every.group(1)), "text": title})
                 return (res.get("text") or res.get("error") or "定好啦。"), trace, tools, bool(res.get("ok")), False, "reflex"
             m_once = re.search(r"(\d{1,4}|[一二两三四五六七八九十]{1,3})\s*分钟后\s*(?:提醒我?|叫我?|喊我?)?\s*(.*)$", t)
-            if m_once and m_once.group(2).strip():
-                title = m_once.group(2).strip(" ，,。!！～~")
+            if m_once and sched_cue:
+                title = _sched_title(m_once.group(2))
                 res = run("pet_schedule", {"action": "add", "kind": "once", "after_min": _num_token(m_once.group(1)), "text": title})
                 return (res.get("text") or res.get("error") or "定好啦。"), trace, tools, bool(res.get("ok")), False, "reflex"
 
@@ -1588,6 +1909,25 @@ class PetEngine:
             if m_tool_run:
                 res = run("pet_tool", {"action": "run", "name": m_tool_run.group(1).strip(), "args": (m_tool_run.group(2) or "").strip()})
                 return (res.get("reply") or res.get("text") or res.get("error") or "工具执行完成。"), trace, tools, bool(res.get("ok")), False, "reflex"
+
+        # 3.5 确定性快车道（LLM 在线时由 _run_brain 优先调用）：只处理规则最明确、最怕模型「口头答应却不动手」的高频诉求。
+        if quick_only:
+            return _apps_intent()
+
+        # 0.5) 成长沉淀：日记 / 周报 / 成就（纯读取或本地写入，不碰 shell）
+        if origin == "owner":
+            if re.search(r"(写(?:一篇|个|份)?日记|记录(?:一下)?今天|写写今天|把今天记下来)", t):
+                res = self._self_diary(force=True)
+                return (str(res.get("reply") or "日记写好啦。"), trace, tools, bool(res.get("ok")), False, "reflex")
+            if re.search(r"(成长周报|周报|这周的成长|最近一周|我(?:最近)?成长得怎么样|这周怎么样)", t):
+                res = self.growth_report_payload()
+                return (str(res.get("reply") or ""), trace, tools, True, False, "reflex")
+            if re.search(r"(我有哪些成就|成就|徽章|勋章)", t) and not re.search(r"(打开|切换|应用)", t):
+                res = self.achievements_payload()
+                return (str(res.get("reply") or ""), trace, tools, True, False, "reflex")
+            if re.search(r"(看看?日记|日记本|今天写了什么|读过?日记|翻翻?日记)", t):
+                res = self.diary_payload(7)
+                return (str(res.get("reply") or ""), trace, tools, True, False, "reflex")
 
         # 1) 明确的 shell / 重启请求 -> 完整 root 权限，危险命令自动走屏幕确认
         m_shell = re.search(r"(?:执行命令|运行命令|执行一下|执行|运行|跑一下|shell)\s*[:：]?\s*(.+)$", t, re.I)
@@ -1641,48 +1981,9 @@ class PetEngine:
         if re.search(r"(系统状态|CPU|cpu|内存|温度|磁盘|剩余空间|IP|网络地址|占用情况)", t, re.I):
             res = run("board_sys", {"op": "info"})
             return self._summarize_tool_result("board_sys", res), trace, tools, True, False, "reflex"
-        if re.search(r"(有哪些应用|装了什么应用|应用列表|可以打开什么应用)", t):
-            res = run("board_apps", {"op": "list"})
-            return self._summarize_tool_result("board_apps", res), trace, tools, True, False, "reflex"
-        if re.search(r"(回到首页|回首页|返回首页|返回桌面|回桌面|回主界面)", t):
-            res = run("board_sys", {"op": "back_to_home"})
-            reply = "好，我先收起宠物界面回桌面啦，后台会一直陪着你～" if res.get("ok") else str(res.get("error") or "回首页失败")
-            return reply, trace, tools, bool(res.get("ok")), False, "reflex"
-        m_open_app = re.search(r"(?:打开|切换到|切到|进入|启动)\s*[「\"']?([\w\u4e00-\u9fa5 _-]{1,24})[」\"']?\s*$", t)
-        if m_open_app and not re.search(r"(灯|补光|串口|热点|录音|麦克风)$", m_open_app.group(1)):
-            kw = m_open_app.group(1).strip().lower()
-            try:
-                apps = (list_apps() or {}).get("apps") or []
-            except Exception:
-                apps = []
-            spoken_alias = {
-                "设备桥": "device_bridge", "灵宠": "pineapet", "宠物": "pineapet", "松果灵宠": "pineapet",
-                "设置": "settings", "系统设置": "settings", "应用商店": "app_store",
-            }
-            for a in apps:
-                if str(a.get("id") or "") == "pineapet":
-                    a.setdefault("name_zh", "松果灵宠")
-            hit = None
-            for a in apps:
-                aid = str(a.get("id") or "").lower()
-                aname = str(a.get("name") or "").strip().lower()
-                azh = str(a.get("name_zh") or "").strip().lower()
-                names = {n for n in (aid, aname, azh) if n}
-                if kw and (kw in names or spoken_alias.get(kw) == aid):
-                    hit = str(a.get("id") or "")
-                    break
-            if hit is None:
-                for a in apps:
-                    aname = str(a.get("name") or "").strip().lower()
-                    azh = str(a.get("name_zh") or "").strip().lower()
-                    aid = str(a.get("id") or "").lower()
-                    if kw and ((aname and (kw in aname or aname in kw)) or (azh and (kw in azh or azh in kw)) or (kw in aid)):
-                        hit = str(a.get("id") or "")
-                        break
-            if hit and hit != "pineapet":
-                res = run("board_apps", {"op": "switch", "app_id": hit})
-                reply = f"好，正在切到「{hit}」～" if res.get("ok") else str(res.get("error") or "切换失败")
-                return reply, trace, tools, bool(res.get("ok")), False, "reflex"
+        apps_res = _apps_intent()
+        if apps_res is not None:
+            return apps_res
 
         # 4) 跨板互动与设备桥
         if re.search(r"(链路|连接状态|对端在线吗|在线吗|设备桥状态)", t):
@@ -1765,7 +2066,6 @@ class PetEngine:
 
     # ------------------------------------------------------------ tick & utils
     def _tick_loop(self) -> None:
-        last_bubble = time.monotonic()
         last_save = time.monotonic()
         while not self._stop.is_set():
             self._stop.wait(5.0)
@@ -1779,23 +2079,184 @@ class PetEngine:
                 if time.monotonic() - last_save >= 60.0:
                     last_save = time.monotonic()
                     self.state.save()
-                # 每 ~2.5 分钟冒一句本地小气泡（不调用 LLM、不耗 API、不操作硬件）
-                now = time.monotonic()
-                if now - last_bubble > 150 and not self.chat_lock.locked():
-                    last_bubble = now
-                    d = self.state.data
-                    if d.get("resting"):
-                        bubble = "Zzz…梦里都是香脆的松子…"
-                    elif d["satiety"] < 35:
-                        bubble = "肚子咕咕叫了…主人有空能喂我一颗松子吗？"
-                    elif d["mood"] >= 80:
-                        bubble = "待在你的板子里真幸福，今天的风也是松果味的～"
-                    else:
-                        bubble = "我在这儿守着小灯呢，有事随时喊我！"
-                    self.emit("bubble", text=bubble)
+                self._maybe_life()
             except Exception:
                 # 后台心跳绝不能因任何意外崩掉
                 continue
+
+    # ------------------------------------------------------------- 主动生活
+    @staticmethod
+    def _is_quiet_hour(now: float | None = None) -> bool:
+        hour = time.localtime(time.time() if now is None else now).tm_hour
+        if LIFE_QUIET_START <= LIFE_QUIET_END:
+            return LIFE_QUIET_START <= hour < LIFE_QUIET_END
+        return hour >= LIFE_QUIET_START or hour < LIFE_QUIET_END
+
+    def _life_gap(self, now: float) -> float:
+        gap = LIFE_GAP_QUIET if self._is_quiet_hour(now) else LIFE_GAP_ACTIVE
+        # 主人刚互动过就安静一点，别黏人；久没理则稍微主动些
+        idle = max(0.0, now - float((self.state.data.get("life") or {}).get("last_interact_ts") or now))
+        if idle < 120:
+            gap *= 1.8
+        elif idle > 1800:
+            gap *= 0.7
+        return gap
+
+    def _maybe_life(self) -> None:
+        """前台在看着的时候才「活着」：不打扰、不同时跑两次、不阻塞心跳。"""
+        if not self._ui_active() or self.chat_lock.locked():
+            return
+        now = time.time()
+        life = self.state.data.get("life")
+        if not isinstance(life, dict):
+            life = {}
+            with self.state.lock:
+                self.state.data["life"] = life
+        last = float(life.get("last_ts") or 0)
+        if last and now - last < self._life_gap(now):
+            return
+        if not self._life_lock.acquire(blocking=False):
+            return
+        try:
+            with self.state.lock:
+                self.state.data["life"]["last_ts"] = now
+                self.state.data["life"]["last_kind"] = "pending"
+            threading.Thread(target=self._life_once, args=(now,), name="pet-life", daemon=True).start()
+        except Exception:
+            self._life_lock.release()
+
+    def _local_life_act(self, now: float) -> tuple[str, str, str]:
+        """本地兜底决策：返回 (act, text, reason)。不联网、不碰硬件。"""
+        d = self.state.data
+        idle = max(0.0, now - float((d.get("life") or {}).get("last_interact_ts") or now))
+        if d.get("resting"):
+            return "sleepy", "", "resting"
+        if int(d.get("satiety") or 0) < 35:
+            lines = ["肚子咕咕叫啦…能喂我一颗松子吗？", "闻到了松子的香味（其实是馋了）…"]
+            return "beg", lines[int(now) % len(lines)], "hungry"
+        if int(d.get("energy") or 0) < 25:
+            return "sleepy", "眼皮有点重，想眯一小会儿…", "tired"
+        if idle >= LIFE_MISS_AFTER:
+            lines = [
+                "主人好久没理我了…我一直在看着屏幕等你。",
+                "刚刚自己数了 300 颗松果，你还没回来。",
+            ]
+            return "miss", lines[int(now) % len(lines)], "miss_you"
+        if int(d.get("mood") or 0) < 42:
+            lines = ["有点闷闷的…陪我玩一下下好吗？", "想被摸摸头，一下就好。"]
+            return "miss", lines[int(now) % len(lines)], "low_mood"
+        idle_acts = [
+            ("stroll", "去屏幕边上溜达一圈～"),
+            ("stretch", "伸个懒腰，尾巴都拉长了！"),
+            ("look", "东看看西看看，这块板子真好玩。"),
+            ("hum", "哼着只有松果听得懂的小调～"),
+        ]
+        act, text = idle_acts[int(now / 37) % len(idle_acts)]
+        if self._is_quiet_hour(now):
+            return act, "", "quiet"
+        return act, text, "idle"
+
+    def _life_llm_day_ok(self, now: float) -> bool:
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        if self._life_llm_day.get("day") != day:
+            self._life_llm_day = {"day": day, "n": 0}
+        if self._life_llm_day["n"] >= LIFE_LLM_DAY_CAP:
+            return False
+        if self._life_llm_ts and now - self._life_llm_ts < LIFE_LLM_GAP:
+            return False
+        return True
+
+    def _llm_life_line(self, act: str, now: float) -> str:
+        """让 Agent 自己说一句（带真实状态上下文、极短提示、失败静默回退）。"""
+        key, _note = self._load_key()
+        if not key or not self._life_llm_day_ok(now):
+            return ""
+        snap = self.state.ui_snapshot(self.device_id)
+        idle_min = int(max(0.0, now - float((self.state.data.get("life") or {}).get("last_interact_ts") or now)) // 60)
+        system = (
+            f"你是住在松果派开发板里的桌面宠物「{snap['name']}」（{snap['stage_name']} Lv.{snap['level']}），"
+            "性格好奇、热心、有点小馋嘴。现在没有人跟你说话，你在自己待着。"
+            "请用第一人称说一句 12~24 字的自言自语或对主人的轻声招呼，不要提问超过一个，不要用括号描述动作，不要提到 AI 或模型。"
+        )
+        user = (
+            f"当前状态：饱食{snap['satiety']} 心情{snap['mood']} 精力{snap['energy']} 亲密{snap['affection']}，"
+            f"正在做的事：{act}，主人已 {idle_min} 分钟没互动，松果币 {snap['nuts']} 枚。"
+        )
+        try:
+            resp = request_completion(
+                self.ai_cfg, key,
+                [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                [], model=self.model, timeout_s=12.0, max_tokens=60,
+            )
+            msg = ((resp.get("choices") or [{}])[0].get("message") or {})
+            text = self._clean_reply(extract_tool_calls(msg, set())[0] or msg.get("content") or "")
+        except Exception:
+            return ""
+        self._life_llm_ts = now
+        self._life_llm_day["n"] = int(self._life_llm_day.get("n") or 0) + 1
+        return text[:40]
+
+    def _life_once(self, now: float) -> None:
+        act = "stroll"
+        text = ""
+        reason = "idle"
+        try:
+            act, text, reason = self._local_life_act(now)
+            # Agent 自省：只有「空闲类」动作才让 LLM 换上更有性格的说法（求关注/想念用固定表达更稳）
+            if reason in ("idle", "quiet") and not self._is_quiet_hour(now):
+                line = self._llm_life_line(act, now)
+                if line:
+                    text = line
+                    reason = "agent"
+            if self._is_quiet_hour(now):
+                text = ""
+            with self.state.lock:
+                life = self.state.data.setdefault("life", {})
+                life["last_ts"] = now
+                life["last_kind"] = act
+                counts = life.setdefault("counts", {})
+                counts[act] = int(counts.get(act) or 0) + 1
+            self.emit(
+                "life", act=act, face=LIFE_ACT_FACE.get(act, "calm"),
+                text=text, reason=reason, silent=(not text), ts=round(now, 3),
+            )
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                self._life_lock.release()
+
+    def _self_diary(self, force: bool = True) -> dict[str, Any]:
+        """写日记：先落一篇（真实数据模板），再让 Agent 用自己的口吻重写。"""
+        entry = self.state.close_day(force=force)
+        if not entry:
+            return {"ok": False, "reply": "今天还没发生什么值得记下来的事，等晚点再写吧。", "diary": self.state.public_diary(7)}
+        key, _note = self._load_key()
+        if key:
+            try:
+                snap = self.state.ui_snapshot(self.device_id)
+                system = (
+                    f"你是桌面宠物「{snap['name']}」。请用第一人称写今天的日记，2 句话以内，"
+                    "口吻可爱但不要浮夸，提到真实发生的事，不要用括号描述动作，不要提到 AI 或模型。"
+                )
+                user = f"今天的记录：{entry['text']}\n当前 Lv.{snap['level']}（{snap['stage_name']}），心情{snap['mood']}，亲密{snap['affection']}。"
+                resp = request_completion(
+                    self.ai_cfg, key,
+                    [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                    [], model=self.model, timeout_s=15.0, max_tokens=120,
+                )
+                msg = ((resp.get("choices") or [{}])[0].get("message") or {})
+                text = self._clean_reply(extract_tool_calls(msg, set())[0] or msg.get("content") or "")
+                if text:
+                    self.state.set_last_diary_text(text)
+                    entry = dict(entry, text=text, author="self")
+            except Exception:
+                pass
+        else:
+            entry = dict(entry, author="local")
+        self.emit("diary_written", day=entry.get("day"), text=entry.get("text"), author=entry.get("author") or "local")
+        return {"ok": True, "entry": entry, "diary": self.state.public_diary(7), "reply": f"日记写好啦：{entry.get('text')}"}
+
 
     @staticmethod
     def _clean_reply(text: str) -> str:

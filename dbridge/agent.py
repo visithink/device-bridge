@@ -759,7 +759,11 @@ def _make_handler(agent: Agent) -> type[BaseHTTPRequestHandler]:
             return
 
         def _send_json(self, status: int, payload: Any) -> None:
-            body = json_text(payload).encode("utf-8")
+            try:
+                body = json_text(payload).encode("utf-8")
+            except TypeError:
+                # 兜底：任何非 JSON 原生类型（如 bytes）转成字符串，避免一个响应把连接直接打崩
+                body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")

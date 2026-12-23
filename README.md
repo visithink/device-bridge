@@ -1,5 +1,7 @@
 # DeviceBridge × 松果灵宠：两台 MaixCAM2 同步互调 + 桌面宠物 Agent
 
+> **2026-12-23 更新 · PineaPet 3.4 + 实时 AI 通话 + 语音 Agent 可靠性修复**：① **实时 AI 通话**——首页「更多 → AI 通话」（或语音说“打电话 / 语音通话”）进入全屏通话模态，双工实时语音对话（见 [`docs/realtime-call.md`](docs/realtime-call.md)）。② **宠物会自己生活**——后台常驻「主动生活引擎」（云端 LLM 自省 + 本地规则兜底），每天深夜自己写日记；「档案」抽屉可看日记 / 成就 / 周报并导出成长档案；「AI 设置」抽屉新增「全链路自检」。③ **语音 Agent 可靠性**（本次修复“语音让设定时任务、打开其他 app 却没成”）：本机主人走 `_run_brain` 时先过**确定性快车道**（定时任务增/查/删、自定义工具、打开/切换/列举应用直接本地执行，0.2 秒内回执，不依赖模型自觉）；收紧定时指令正则（“我每天 8 点上班”不再误判为定时任务，`daily` 时间校验 00:00–23:59，标题清洗为「闹钟响啦」）；应用区新增 `APP_SPOKEN_ALIAS` 中英文别名表（说“设备桥 / 设置 / 应用商店 / 相机…”即可 `board_apps switch`）与「打开其他 app」总览回复；`board_apps list` 结果压缩后喂给模型（58 个应用完整进 3200 字预算）；LLM 分支加 **claim-guard**——模型只回文字没调工具时追加一次「【系统校验】」纠正并重试，且只有真的执行过 `switch` 才算已打开；系统提示词强化“没调用工具不许说已设置 / 已打开”。④ **前台语音队列**：忙时说话不再丢弃（`queued_chat` 只留最新一条，忙完自动接上）、录音不再被后台忙碌阻塞、没听清的 ASR 给出友好提示、回复到达立即替换「思考中…」气泡。⑤ **健壮性**：`/pet/action` 等 JSON 响应遇 `bytes` 等不可序列化值时以 `default=str` 兜底；AI 设置 / 远端配置的配对页在 403/415 提前拒绝前先消费请求体，避免 HTTP/1.1 连接被 RST 打断（Windows/移动端浏览器更稳）。⑥ **验证**：后台回归 **164 项通过**（1 项按环境跳过，新增 `test_46` 快车道、`test_47` claim-guard 一次纠偏 / 两次纯文字如实采用、`test_48` list 压缩与 switch 事件），前台 `test_pet_ui.py` **62 项通过**（新增 5 项忙时排队 / 空 ASR / 气泡替换）；板 A 实屏端到端 **8/8 PASS**（`VOICE_AGENT_E2E_PASS`：语音“设置定时任务，每天早上 7 点叫我起床”→“定好啦！每天 07:00 提醒你「闹钟响啦」”并落库；忙时排队→“打开其他 app”自动接上回 58 个常用应用总览；空 ASR 提示“没听清”；语音“打开应用商店”→ `switch_app=app_store`；后台“打开设置”→ `board_apps switch settings`；LLM 闲聊正常），实屏图见 [`docs/images/pet34-live-voice-schedule.jpg`](docs/images/pet34-live-voice-schedule.jpg)、[`docs/images/pet34-live-voice-apps.jpg`](docs/images/pet34-live-voice-apps.jpg)。
+>
 > **2026-12-23 更新 · PineaPet 3.3 远端配置（扫码设置 + 公网设备注册表）**：板端「更多 → 远端配置」抽屉（未配置自动生成一次性二维码，临时端口手机/电脑配置页填写远端服务器域名/IP、设备 ID、设备名称，测试并保存后热更新并立即注册；已配置显示注册/在线状态与 30 秒心跳）＋ 设备端 CLI `remote-config` ＋ 服务器端唯一 ID/名称注册表（`/remote/register`、`/remote/devices`、`/remote/devices/<id>`，409 `device_id_conflict` / `name_conflict`，持久化 `registry_file`，**当前免鉴权仅建议可信网络/临时公网验证**）。可独立部署 Hub：`python3 -m dbridge.cli hub --config hub.json --no-tunnels`（部署步骤与接口说明见 [`docs/remote-config.md`](docs/remote-config.md)）。后台回归 129 项、前台 `test_pet_ui.py` 45 项、24 个 UI 预览通过；板 A 已部署并完成真机验证（注册/配置 14/14、实屏 9/9，实屏图见 [`docs/images/pet33-live-remote-pair.jpg`](docs/images/pet33-live-remote-pair.jpg)、[`docs/images/pet33-live-remote-connected.jpg`](docs/images/pet33-live-remote-connected.jpg)）；说明见 [`pineapet/README.md`](pineapet/README.md)。
 >
 > **2026-12-23 更新 · PineaPet 3.2 扫码配对配置 AI Key**：板端「更多 → AI 设置」抽屉展示一次性二维码与 6 位配对码（5 分钟有效、关闭即取消）；手机/电脑打开配对页选服务商（ModelBest / OpenAI / DeepSeek / 自定义）、填 Endpoint/模型/API Key，**先真实测试连接再原子保存**（`ai.key` 0600，不重启 Agent 热更新 `agent.json`），板端立刻切到「已连接」；也可在抽屉里重新生成或清除 Key。安全边界：同源 JSON POST、CSP 禁止外部资源、Key 不回显/不写日志/不进模型上下文、失败回滚旧 Key、保存后自动关临时端口。后台 `test_ai_setup.py` 11 项 + 回归 118 项、前台 `test_pet_ui.py` 41 项通过；板 A 已部署 3.2.0 并完成真机验证（后台配对页 16/16、实屏 10/10，实屏图见 [`docs/images/pet32-live-ai-pair.jpg`](docs/images/pet32-live-ai-pair.jpg) 与 [`docs/images/pet32-ui-contact-sheet.png`](docs/images/pet32-ui-contact-sheet.png)）。实现与安全说明见 [`pineapet/README.md`](pineapet/README.md)。
@@ -234,14 +236,18 @@ device_bridge/
   test_local.py       电脑单机双实例自测：Hub 中继模式（13 项）
   test_direct.py      同网直连模式自测：双 Agent 直连互调（8 项）
   test_ai.py          AI 对话互通自测：mock OpenAI 兼容服务、ai.chat、/ai/chat、Key 权限与错误（6 项）
-  test_app_logic.py   板端应用纯逻辑自测（自然语言解析、AI 对话、结果格式化、2.0 小屏热区与补光单键，31 项）
+  test_app_logic.py   旧 DeviceBridge 2.x 前台纯逻辑自测（自然语言解析、AI 对话、结果格式化、小屏热区与补光单键，31 项；从 device_bridge/app/ 加载）
   test_small_screen.py 小屏布局与热区约束自测（640×480 无重叠/触控面积/页签切换，9 项）
-  test_pet.py         松果灵宠后台内核、权限/HITL、LLM 循环、定时/工具/画面问答与双 Agent HTTP 互调自测（40 项）
+  test_pet.py         松果灵宠后台内核、权限/HITL、LLM 循环、定时/工具/画面问答、主动生活/日记/成就/周报、语音快车道与 claim-guard 自测（64 项）
+  test_ai_setup.py    扫码配对 AI Key / 配对页 HTTP 守卫自测（11 项）
+  test_remote.py      远端配置与公网设备注册表（ID/名称唯一、心跳、409 冲突）自测（12 项）
+  test_realtime.py    实时 AI 通话会话、PCM 往返与脚本自测（10 项，音频依赖缺失时跳过 1 项）
   pineapet/
-    app/main.py       合并版前台应用 PineaPet 3.1（6 Tab + 底部抽屉：陪伴/对话/画面/工具/定时/设备，38 项 UI 逻辑自测）
-    app/app.yaml      version 3.1.0（已合并设备桥 + 抽屉交互）
-    test_pet_ui.py    灵宠 UI/交互/设备页/抽屉单测（38 项）
-    tools/render_preview.py  20 个界面状态预览渲染（含 9 种底部抽屉）
+    app/main.py       合并版前台应用 PineaPet 3.4（6 Tab + 底部抽屉 + 实时 AI 通话 + 语音排队；与单仓根目录 app/main.py 同一份源码）
+    app/app.yaml      version 3.4.0（已合并设备桥 + 抽屉交互 + 实时通话 + 主动生活）
+    test_pet_ui.py    灵宠 UI/交互/设备页/抽屉/实时通话/语音队列单测（62 项）
+    tools/render_preview.py  界面状态预览渲染（含 9 种底部抽屉）
+  device_bridge/app/  历史 DeviceBridge 2.x 前台应用（仅作参考，不再单独安装）
   tools/render_devicebridge_preview.py  旧设备桥 2.x 预览渲染（保留）
   docs/small-screen-ui/  小屏 UX 规划（PLAN.md、mockup.html、previews/）
 ```

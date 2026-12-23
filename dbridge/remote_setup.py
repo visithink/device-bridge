@@ -450,14 +450,28 @@ def _make_handler(manager: RemoteSetupManager) -> type[BaseHTTPRequestHandler]:
             else:
                 self._send_json(404, {"ok": False, "error": "页面不存在"})
 
+        def _drain_body(self, limit: int = MAX_POST_BYTES) -> None:
+            """提前拒绝时把请求体读掉再回包，避免 keep-alive 连接残留未读数据被 RST 打断。"""
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            if 0 < length <= limit:
+                try:
+                    self.rfile.read(length)
+                except Exception:
+                    pass
+
         def do_POST(self) -> None:  # noqa: N802
             parts = urlsplit(self.path)
             path = parts.path or "/"
             if not self._same_origin_ok():
+                self._drain_body()
                 self._send_json(403, {"ok": False, "error": "跨站请求已拒绝"})
                 return
             ctype = str(self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
+                self._drain_body()
                 self._send_json(415, {"ok": False, "error": "请求格式需为 JSON"})
                 return
             try:

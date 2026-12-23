@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-APP_DIR = ROOT / "app"
+# 单仓布局：根目录 app/ 已是合并版松果灵宠（PineaPet）；历史 DeviceBridge 2.x 前台应用保留在 device_bridge/app/
+APP_DIR = ROOT / "device_bridge" / "app"
 
 
 def load_app_module():
