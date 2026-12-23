@@ -392,6 +392,7 @@ def cmd_direct_init(args: argparse.Namespace) -> int:
 def cmd_agent(args: argparse.Namespace) -> int:
     raw, _ = _load_raw_config(args.config)
     config = AgentConfig.from_dict(raw)
+    config.config_path = os.path.abspath(args.config)
     Agent(config).serve_forever()
     return 0
 

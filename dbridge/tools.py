@@ -357,7 +357,7 @@ def _read_ai_key(path_value: Any) -> str:
         if not path.is_file():
             raise BridgeError(
                 "ai_config",
-                "未配置 AI 服务个人 API Key，请在电脑终端运行 dbridge set-ai-key --config ... --device a。",
+                "未配置 AI 服务个人 API Key，请在电脑终端运行 dbridge set-ai-key --config ... --device a，或在板端「更多 → AI 设置」扫码配对。",
             )
         if os.name != "nt":
             mode = path.stat().st_mode & 0o777

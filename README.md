@@ -1,5 +1,7 @@
 # DeviceBridge × 松果灵宠：两台 MaixCAM2 同步互调 + 桌面宠物 Agent
 
+> **2026-12-23 更新 · PineaPet 3.2 扫码配对配置 AI Key**：板端「更多 → AI 设置」抽屉展示一次性二维码与 6 位配对码（5 分钟有效、关闭即取消）；手机/电脑打开配对页选服务商（ModelBest / OpenAI / DeepSeek / 自定义）、填 Endpoint/模型/API Key，**先真实测试连接再原子保存**（`ai.key` 0600，不重启 Agent 热更新 `agent.json`），板端立刻切到「已连接」；也可在抽屉里重新生成或清除 Key。安全边界：同源 JSON POST、CSP 禁止外部资源、Key 不回显/不写日志/不进模型上下文、失败回滚旧 Key、保存后自动关临时端口。后台 `test_ai_setup.py` 11 项 + 回归 118 项、前台 `test_pet_ui.py` 41 项通过；板 A 已部署 3.2.0 并完成真机验证（后台配对页 16/16、实屏 10/10，实屏图见 [`docs/images/pet32-live-ai-pair.jpg`](docs/images/pet32-live-ai-pair.jpg) 与 [`docs/images/pet32-ui-contact-sheet.png`](docs/images/pet32-ui-contact-sheet.png)）。实现与安全说明见 [`pineapet/README.md`](pineapet/README.md)。
+>
 > **2026-12-23 更新 · PineaPet 3.1 底部抽屉交互**：陪伴页的「喂食 / 玩耍 / 训练 / 睡觉」4 个照顾键改为点击后从底部弹出对应**操作抽屉**（选具体选项才发请求），「拍照 / 识图 / 串门社交 / 好友来信 / 委派对端 / 朗读」收进「更多」抽屉（2×3 大瓦片 + 二级抽屉），舞台右上角新增「档案」胶囊；抽屉模态独占触摸（点面板外或 `×` 关闭、不误触底部 Tab），语音说“打开档案 / 更多操作”可直接拉起，照顾/改名结果即时回填四维与 `resting`/名字。3.1.0 已装到板 A 并完成 13/13 实屏验证（见文末），设计预览见 [`docs/images/pet31-ui-contact-sheet.png`](docs/images/pet31-ui-contact-sheet.png)。
 >
 > **2026-12-23 更新 · 已合并为单一应用（PineaPet 3.0）**：原「设备桥」前台应用（`device_bridge`）与「松果灵宠」（`pineapet`）已合并为一个应用 `pineapet`，**一块板首页只保留一个「松果灵宠」图标**，后台仍是同一个 `dbridge` 常驻 Agent。设备桥的全部能力（测试连通 / 系统信息 / 对端拍照 / 补光灯 / AI 互聊 / 问对端 AI / 刷新状态）并入灵宠的第 6 个 Tab「设备」：点顶栏「设备桥」按钮，或说“打开设备桥 / 测试连通 / 对端拍照 / 给对端补光 / 问对端AI：你好”直达，不再需要切换应用。`app/` 目录（DeviceBridge 前台 2.1）保留作历史参考，不再单独安装；玩法、6 Tab 小屏 UI 与真机验收见 [`pineapet/README.md`](pineapet/README.md)。

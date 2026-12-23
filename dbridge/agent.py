@@ -28,6 +28,7 @@ from .common import (
     ok_envelope,
     verify_auth_headers,
 )
+from .ai_setup import AiSetupManager
 from .pet_bridge import handle_local_harness, handle_pet_action, handle_pet_get, is_loopback_ip
 from .tools import CallContext, ToolSpec, build_tools, context_scope, preload_maix, validate_tool_args
 
@@ -50,6 +51,7 @@ class AgentConfig:
     max_depth: int = DEFAULT_MAX_DEPTH
     ai: dict[str, Any] = field(default_factory=dict)
     pet: dict[str, Any] = field(default_factory=dict)
+    config_path: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AgentConfig":
@@ -142,6 +144,7 @@ class Agent:
         self.port = config.port
         self._ui_probe_lock = threading.Lock()
         self._ui_probe_cache: tuple[float, bool] = (0.0, False)
+        self.ai_setup = AiSetupManager(self)
 
     # ---------------------------------------------------------------- helpers
     def _count(self, ok: bool, code: str | None = None) -> None:
@@ -626,6 +629,10 @@ class Agent:
                 eng.close()
             except Exception:
                 pass
+        try:
+            self.ai_setup.close()
+        except Exception:
+            pass
 
 
 def _make_handler(agent: Agent) -> type[BaseHTTPRequestHandler]:

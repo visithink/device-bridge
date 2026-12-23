@@ -12,9 +12,12 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "app"))
 sys.path.insert(0, str(HERE))
+_DB_ROOT = ROOT.parent / "device_bridge" if (ROOT.parent / "device_bridge" / "dbridge").is_dir() else ROOT
+sys.path.insert(0, str(_DB_ROOT))
 
 import main as pet_main  # noqa: E402
 import preview_mock  # noqa: E402
+from dbridge.qr_py import make_qr  # noqa: E402
 
 
 def make_sample_photo(path: Path):
@@ -276,6 +279,32 @@ def build_states(out_dir: Path):
     ui20.connected = True
     ui20.sheet = {"kind": "inbox"}
     cases.append(("20_sheet_inbox", ui20))
+
+    # 21~22. 3.2 AI 设置抽屉：待扫码（真实二维码） / 已连接
+    ui21 = pet_main.PetApp()
+    ui21.pet = dict(base_pet)
+    ui21.bridge = dict(base_bridge)
+    ui21.connected = True
+    ui21.ai_info = {"configured": False, "enabled": True, "model": "MiniCPM5-1B",
+                    "endpoint": "https://api.modelbest.cn/v1", "note": "尚未配置个人 API Key"}
+    ui21.sheet = {"kind": "ai"}
+    pair_url = "http://10.145.24.1:45678/ai-setup?code=123456"
+    qr = make_qr(pair_url)
+    ui21._ai_setup = {
+        "active": True, "code": "123456", "url": pair_url, "port": 45678,
+        "qr_size": qr["size"], "qr_rows": qr["rows"], "expires_in": 300,
+        "deadline": time.monotonic() + 245,
+    }
+    cases.append(("21_sheet_ai_pair", ui21))
+
+    ui22 = pet_main.PetApp()
+    ui22.pet = dict(base_pet)
+    ui22.bridge = dict(base_bridge)
+    ui22.connected = True
+    ui22.ai_info = {"configured": True, "enabled": True, "model": "deepseek-chat",
+                    "endpoint": "https://api.deepseek.com/v1", "note": ""}
+    ui22.sheet = {"kind": "ai"}
+    cases.append(("22_sheet_ai_connected", ui22))
 
     imgs = []
     for name, u in cases:

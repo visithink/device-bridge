@@ -172,10 +172,10 @@ SHEET_X, SHEET_W, SHEET_BOTTOM = 10, 620, 474
 SHEET_HEADER_H, SHEET_PAD_BOTTOM = 72, 14
 SHEET_ROW_H, SHEET_ROW_GAP = 56, 8
 SHEET_TILE_H, SHEET_TILE_GAP = 58, 8
-SHEET_KINDS = ("feed", "play", "train", "sleep", "more", "social", "delegate", "inbox", "dossier")
+SHEET_KINDS = ("feed", "play", "train", "sleep", "more", "social", "delegate", "inbox", "dossier", "ai")
 SHEET_ACCENTS = {
     "feed": "amber", "play": "green", "train": "purple", "sleep": "sky",
-    "more": "mint", "social": "orange", "delegate": "sky", "inbox": "amber", "dossier": "mint",
+    "more": "mint", "social": "orange", "delegate": "sky", "inbox": "amber", "dossier": "mint", "ai": "mint",
 }
 
 
@@ -207,7 +207,7 @@ MAX_SCHEDULES = 20
 MAX_CUSTOM_TOOLS = 16
 CAPTURE_DIR = "/root/devicebridge/pet/captures"
 BRIDGE_PREVIEW_PATH = "/tmp/pineapet_peer_preview.jpg"
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 TOOL_FALLBACK_CHIPS = ("终端命令", "文件读写", "进程管理", "系统信息", "本机拍照", "云端识图", "语音朗读", "补光灯")
 
 PET_HIT_RECT = (142, 58, 356, 204)
@@ -322,6 +322,10 @@ def parse_pet_command(raw_text):
         return {"kind": "open_sheet", "sheet": "dossier"}
     if compact in ("更多操作", "更多功能", "打开更多", "更多"):
         return {"kind": "open_sheet", "sheet": "more"}
+    if compact == "扫码配对" or re.search(
+        r"^(?:打开|配置|设置|扫码)?(?:ai设置|ai配置|ai配对|apikey|api key|配ai|配对ai|扫码配对)$", compact, re.I
+    ):
+        return {"kind": "open_sheet", "sheet": "ai"}
 
     # 4. 拍照 / 朗读 / 改名
     if re.search(r"(拍照|拍一张|拍张照|拍张照片|咔嚓|看看周围|看看镜头)", compact):
@@ -1198,6 +1202,28 @@ def draw_icon(dst, kind, cx, cy, col, bg_cut=None):
         dst.draw_line(int(cx + 5), int(cy - 4), int(cx + 8), int(cy), col, 2)
         dst.draw_line(int(cx + 8), int(cy), int(cx + 5), int(cy + 4), col, 2)
         dst.draw_circle(int(cx + 3), int(cy), 7, col, 1)
+    elif kind == "ai":
+        # 小芯片 + 天线 + 星点
+        round_rect(dst, cx - 8, cy - 6, 16, 13, 4, col)
+        dst.draw_circle(int(cx - 4), int(cy - 1), 2, bg_cut, -1)
+        dst.draw_circle(int(cx + 4), int(cy - 1), 2, bg_cut, -1)
+        dst.draw_line(int(cx - 3), int(cy + 3), int(cx + 3), int(cy + 3), bg_cut, 2)
+        dst.draw_line(int(cx), int(cy - 6), int(cx), int(cy - 10), col, 2)
+        dst.draw_circle(int(cx), int(cy - 11), 2, col, -1)
+        for oy in (-3, 0, 3):
+            dst.draw_line(int(cx - 11), int(cy + oy), int(cx - 8), int(cy + oy), col, 2)
+            dst.draw_line(int(cx + 8), int(cy + oy), int(cx + 11), int(cy + oy), col, 2)
+    elif kind == "qr":
+        # 二维码：三个定位角 + 右下点阵
+        for ox, oy in ((-8, -8), (3, -8), (-8, 3)):
+            round_rect(dst, cx + ox, cy + oy, 5, 5, 1, col)
+            dst.draw_rect(int(cx + ox + 1), int(cy + oy + 1), 3, 3, bg_cut, -1)
+            dst.draw_rect(int(cx + ox + 2), int(cy + oy + 2), 1, 1, col, -1)
+        for ox, oy in ((4, 4), (7, 4), (4, 7), (8, 8), (1, 4), (4, 1)):
+            dst.draw_rect(int(cx + ox), int(cy + oy), 2, 2, col, -1)
+    elif kind == "check":
+        dst.draw_line(int(cx - 7), int(cy), int(cx - 2), int(cy + 5), col, 3)
+        dst.draw_line(int(cx - 2), int(cy + 5), int(cx + 8), int(cy - 6), col, 3)
     else:
         dst.draw_circle(int(cx), int(cy), 5, col, -1)
 
@@ -1459,8 +1485,10 @@ class PetApp:
             "ok": True,
             "ts": 0.0,
         }
-        # 3.1 底部操作抽屉：None 或 {"kind": "feed"|"play"|"train"|"sleep"|"more"|"social"|"delegate"|"inbox"|"dossier"}
+        # 3.1 底部操作抽屉：None 或 {"kind": "feed"|"play"|"train"|"sleep"|"more"|"social"|"delegate"|"inbox"|"dossier"|"ai"}
         self.sheet = None
+        # 3.2 AI 扫码配对会话：{"active", "code", "url", "port", "qr_size", "qr_rows", "deadline", "expires_in"}
+        self._ai_setup = None
 
         self._lock = threading.Lock()
         self._inbox = queue.Queue(maxsize=80)
@@ -1780,10 +1808,29 @@ class PetApp:
                 self.request_switch(target)
         elif et == "back_to_home":
             self.stop = True
+        elif et == "ai_config_changed":
+            ai = dict(self.ai_info or {})
+            configured = bool(evt.get("configured"))
+            ai.update({
+                "configured": configured,
+                "enabled": True if configured else ai.get("enabled", True),
+                "model": str(evt.get("model") or ai.get("model") or ""),
+                "endpoint": str(evt.get("endpoint") or ai.get("endpoint") or ""),
+                "note": "" if configured else "尚未配置个人 API Key",
+            })
+            self.ai_info = ai
+            self._ai_setup = None
+            if configured:
+                model_name = ai.get("model") or "AI 模型"
+                self.set_dialog("AI 助手已连接", f"已切换到「{model_name}」，现在可以自然对话、看图识物和调用工具啦。", "我变聪明啦！")
+                self._push_chat("pet", f"AI 助手已连接：{model_name}，保存后已立刻生效。", title="AI 设置")
 
     def _handle_result(self, label, result, err):
         if label.startswith("桥·"):
             self._handle_bridge_result(label, result, err)
+            return
+        if label in ("AI配对", "清除AI Key", "取消AI配对"):
+            self._handle_ai_result(label, result, err)
             return
         if label in ("刷新工具", "刷新定时"):
             if err is None and isinstance(result, dict):
@@ -2104,6 +2151,15 @@ class PetApp:
             return self._sheet_rows_model(kind, "委派对端", sub, specs)
 
         if kind == "more":
+            ai = self.ai_info or {}
+            ai_ok = bool(ai.get("configured"))
+            ai_setup = self._ai_setup if isinstance(self._ai_setup, dict) else None
+            ai_active = bool(ai_setup and ai_setup.get("active") and float(ai_setup.get("deadline") or 0) > time.monotonic())
+            ai_tag = "待扫码" if ai_active else ("已连接" if ai_ok else "待配置")
+            rows = [
+                row("t_ai", "AI 设置", "扫码配 API Key 与模型 · 即扫即用", "ai", "mint",
+                    ai_tag, "ok" if ai_ok or ai_active else "warn", primary=not ai_ok),
+            ]
             tiles = [
                 {"id": "t_photo", "title": "拍照", "desc": "本机拍一张 · 舞台预览", "icon": "photo", "accent": "sky"},
                 {"id": "t_vision", "title": "识图", "desc": "云端看图 · 先确认再上传", "icon": "vision", "accent": "mint"},
@@ -2112,12 +2168,47 @@ class PetApp:
                 {"id": "t_delegate", "title": "委派对端", "desc": "让对端灵宠帮个小忙", "icon": "delegate", "accent": "purple"},
                 {"id": "t_speak", "title": "朗读", "desc": "把最近一句话念出来", "icon": "speak", "accent": "mint"},
             ]
-            rows = (len(tiles) + 1) // 2
-            h = SHEET_HEADER_H + rows * SHEET_TILE_H + max(0, rows - 1) * SHEET_TILE_GAP + SHEET_PAD_BOTTOM
+            rows_h = SHEET_ROW_H + SHEET_ROW_GAP
+            tile_rows = (len(tiles) + 1) // 2
+            h = SHEET_HEADER_H + rows_h + tile_rows * SHEET_TILE_H + max(0, tile_rows - 1) * SHEET_TILE_GAP + SHEET_PAD_BOTTOM
             panel = sheet_panel_rect(h)
-            for tile, rect in zip(tiles, sheet_tile_rects(panel[1], len(tiles))):
+            for item, rect in zip(rows, sheet_row_rects(panel[1], len(rows))):
+                item["rect"] = rect
+            tile_start_y = panel[1] + SHEET_HEADER_H + rows_h
+            for tile, rect in zip(tiles, sheet_tile_rects(tile_start_y - SHEET_HEADER_H, len(tiles))):
                 tile["rect"] = rect
-            return self._sheet_base_model(kind, "更多操作", "拍照、识图、串门、委派、来信和朗读都收在这里", panel, tiles=tiles)
+            return self._sheet_base_model(kind, "更多操作", "拍照、识图、串门、委派、来信、朗读和 AI 设置都收在这里", panel, rows=rows, tiles=tiles)
+
+        if kind == "ai":
+            panel = (SHEET_X, 60, SHEET_W, 414)
+            ai = self.ai_info or {}
+            configured = bool(ai.get("configured"))
+            ai_setup = self._ai_setup if isinstance(self._ai_setup, dict) else None
+            active = bool(ai_setup and ai_setup.get("active") and float(ai_setup.get("deadline") or 0) > time.monotonic())
+            expired = bool(ai_setup and not active)
+            model_name = str(ai.get("model") or "MiniCPM5-1B")[:22]
+            if active:
+                sub = "一次性二维码 · 5 分钟内有效 · 关闭抽屉即取消"
+            elif configured:
+                sub = f"已连接 · {model_name} · 可重新生成二维码更换 Key"
+            elif expired:
+                sub = "二维码已过期 · 请重新生成"
+            else:
+                sub = "手机扫码配置 API Key 与模型，保存后立即生效"
+            specs = [
+                row("ai_begin", "重新生成二维码" if (configured or active) else "生成配对二维码",
+                    "更换 API Key 或模型 · 5 分钟内有效" if configured else "手机扫码填写 · 5 分钟内有效",
+                    "qr", "mint",
+                    "已连接" if configured and not active else ("待扫码" if active else ("已过期" if expired else "未配置")),
+                    "ok" if configured or active else "warn", primary=not configured and not active),
+                row("ai_clear", "清除 API Key", "删除本机 Key · 对话回到本地模式" if configured else "当前未配置 API Key",
+                    "power", "red", "已配置" if configured else "无", "dim", primary=False),
+            ]
+            r1 = (SHEET_X + 16, panel[1] + 268, SHEET_W - 32, SHEET_ROW_H)
+            r2 = (SHEET_X + 16, panel[1] + 332, SHEET_W - 32, SHEET_ROW_H)
+            for item, rect in zip(specs, (r1, r2)):
+                item["rect"] = rect
+            return self._sheet_base_model(kind, "AI 设置", sub, panel, rows=specs)
 
         if kind == "dossier":
             panel = (SHEET_X, 88, SHEET_W, 386)
@@ -2134,18 +2225,105 @@ class PetApp:
             return model
         return None
 
+    def _quiet_cancel_ai_setup(self):
+        try:
+            self.client.pet_action({"op": "ai_setup_cancel"}, timeout=4.0)
+        except Exception:
+            pass
+
+    def _leave_ai_sheet(self):
+        """离开 AI 抽屉时取消后台一次性配对会话，避免临时端口继续暴露。"""
+        setup = self._ai_setup
+        self._ai_setup = None
+        was_ai = isinstance(self.sheet, dict) and self.sheet.get("kind") == "ai"
+        if was_ai or (isinstance(setup, dict) and setup.get("active")):
+            threading.Thread(target=self._quiet_cancel_ai_setup, daemon=True).start()
+
+    def _close_sheet(self):
+        self._leave_ai_sheet()
+        self.sheet = None
+
+    def _open_ai_sheet(self):
+        self.sheet = {"kind": "ai"}
+        ai = self.ai_info or {}
+        if bool(ai.get("configured")):
+            return
+        setup = self._ai_setup if isinstance(self._ai_setup, dict) else None
+        if setup and setup.get("active") and float(setup.get("deadline") or 0) > time.monotonic() and setup.get("qr_rows"):
+            return
+        self._ai_begin_setup()
+
+    def _ai_begin_setup(self):
+        if self.busy_op is not None:
+            return
+        self._worker_call(
+            "AI配对",
+            lambda: self.client.pet_action({"op": "ai_setup_begin", "ui_pid": os.getpid()}, timeout=12.0),
+            kind="ai",
+        )
+
+    def _ai_clear_key(self):
+        if self.busy_op is not None:
+            return
+        ai = self.ai_info or {}
+        if not ai.get("configured"):
+            self.set_dialog("AI 设置", "这台板子还没有配置 AI Key，不需要清除。", "还没配 Key 呢")
+            return
+        self._worker_call(
+            "清除AI Key",
+            lambda: self.client.pet_action({"op": "ai_clear_key", "ui_pid": os.getpid()}, timeout=8.0),
+            kind="ai",
+        )
+
+    def _handle_ai_result(self, label, result, err):
+        if label == "取消AI配对":
+            return
+        if err is not None:
+            msg = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
+            self.set_dialog("AI 设置没成功", (msg or f"执行失败：{type(err).__name__}")[:140])
+            return
+        if not isinstance(result, dict):
+            return
+        if label == "AI配对":
+            if not result.get("ok"):
+                self.set_dialog("AI 设置没成功", str(result.get("reply") or result.get("error") or "配对页没启动，请重试")[:140])
+                return
+            rows = result.get("qr_rows") if isinstance(result.get("qr_rows"), list) else []
+            if isinstance(result.get("ai"), dict):
+                self.ai_info = dict(result["ai"])
+            if isinstance(self.sheet, dict) and self.sheet.get("kind") == "ai" and rows:
+                expires_in = max(10, int(result.get("expires_in") or 300))
+                self._ai_setup = {
+                    "active": True,
+                    "code": str(result.get("code") or ""),
+                    "url": str(result.get("url") or ""),
+                    "port": int(result.get("port") or 0),
+                    "qr_size": int(result.get("qr_size") or len(rows)),
+                    "qr_rows": [str(r) for r in rows],
+                    "deadline": time.monotonic() + expires_in,
+                    "expires_in": expires_in,
+                }
+            else:
+                threading.Thread(target=self._quiet_cancel_ai_setup, daemon=True).start()
+            return
+        if label == "清除AI Key":
+            if isinstance(result.get("ai"), dict):
+                self.ai_info = dict(result["ai"])
+            self._ai_setup = None
+            self.set_dialog("AI 设置", str(result.get("reply") or "已清除本机 AI Key。")[:140], "已回到本地模式")
+
     def _sheet_touch(self, x, y):
         """抽屉打开时独占触摸：点面板外/× 关闭，点行/瓦片/底部按钮执行对应操作。"""
         sheet = self.sheet
         if not isinstance(sheet, dict):
-            self.sheet = None
+            self._close_sheet()
             return
         model = self._sheet_model(sheet.get("kind"))
         if model is None:
-            self.sheet = None
+            self._close_sheet()
             return
         if hit_rect(x, y, model["close"]) or not hit_rect(x, y, model["panel"]):
-            self.sheet = None
+            self._close_sheet()
             return
         for row in model.get("rows") or []:
             if hit_rect(x, y, row["rect"]):
@@ -2176,20 +2354,32 @@ class PetApp:
     def _sheet_choose(self, rid):
         """处理抽屉里的选项：二级抽屉原地切换，动作类选项先收起抽屉再下发。"""
         rid = str(rid or "")
+        if rid == "t_ai":
+            self._open_ai_sheet()
+            return
+        if rid == "ai_begin":
+            self._ai_begin_setup()
+            return
+        if rid == "ai_clear":
+            self._ai_clear_key()
+            return
         if rid == "t_social":
+            self._leave_ai_sheet()
             self.sheet = {"kind": "social"}
             return
         if rid == "t_delegate":
+            self._leave_ai_sheet()
             self.sheet = {"kind": "delegate"}
             return
         if rid == "t_inbox":
+            self._leave_ai_sheet()
             self.sheet = {"kind": "inbox"}
             return
         if rid == "inbox_read_all":
-            self.sheet = None
+            self._close_sheet()
             self._read_inbox()
             return
-        self.sheet = None
+        self._close_sheet()
         if rid == "feed_nut":
             self._do_care("feed", "nut", "喂食 · 松子")
         elif rid == "feed_cake":
@@ -2240,7 +2430,7 @@ class PetApp:
             if view == "chat":
                 self.chat_scroll = 0
             return
-        self.sheet = None
+        self._close_sheet()
         if self.recording:
             self.finish_recording()
         if self.view == "live":
@@ -2530,7 +2720,7 @@ class PetApp:
 
     def execute_intent(self, intent, from_voice=False):
         kind = intent.get("kind")
-        self.sheet = None   # 任何语音/文本指令都先收起抽屉弹窗，避免遮挡与误触
+        self._close_sheet()   # 任何语音/文本指令都先收起抽屉弹窗，避免遮挡与误触
         if kind == "exit":
             if from_voice:
                 now = time.monotonic()
@@ -2553,7 +2743,10 @@ class PetApp:
             if sheet_kind in SHEET_KINDS:
                 if self.view != "home":
                     self.switch_view("home")
-                self.sheet = {"kind": sheet_kind}
+                if sheet_kind == "ai":
+                    self._open_ai_sheet()
+                else:
+                    self.sheet = {"kind": sheet_kind}
             return
 
         if kind == "bridge":
@@ -3346,6 +3539,8 @@ class PetApp:
             self._render_sheet_dossier(dst, p, model)
         elif kind == "inbox":
             self._render_sheet_inbox(dst, p, model)
+        elif kind == "ai":
+            self._render_sheet_ai(dst, p, model)
         else:
             for row in model.get("rows") or []:
                 self._render_sheet_row(dst, p, row)
@@ -3518,6 +3713,141 @@ class PetApp:
             draw_text(dst, ax + aw + 16, ay + 15, "回放最新一条来信，并清掉红点", p["dim"], "pet12")
         else:
             draw_text(dst, 26, py + 282, "读过的来信不会丢，新的来信会再亮起红点。", p["dim"], "pet12")
+
+    def _render_sheet_ai(self, dst, p, model):
+        """AI 设置抽屉：左侧二维码/状态卡 + 右侧说明/配对码/倒计时 + 底部两行操作。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        ai = self.ai_info or {}
+        configured = bool(ai.get("configured"))
+        model_name = str(ai.get("model") or "MiniCPM5-1B")
+        endpoint = str(ai.get("endpoint") or "https://api.modelbest.cn/v1")
+        setup = self._ai_setup if isinstance(self._ai_setup, dict) else None
+        now = time.monotonic()
+        left = int(max(0, round(float(setup.get("deadline") or 0) - now))) if setup else 0
+        qr_rows = [str(r) for r in (setup.get("qr_rows") or [])] if setup else []
+        qr_size = len(qr_rows)
+        active = bool(setup and setup.get("active") and left > 0 and qr_size > 0)
+        expired = bool(setup and not active)
+
+        qx, qy, qs = px + 16, py + 68, 186
+        rx = qx + qs + 14
+        rw = px + pw - 16 - rx
+
+        if active:
+            white = pal_color((248, 252, 250))
+            draw_card(dst, qx, qy, qs, qs, 16, white, p["mint"], 2)
+            pad = 12
+            avail = qs - pad * 2
+            n = qr_size if all(len(r) == qr_size for r in qr_rows) else 0
+            if n > 0:
+                qr_col = p["deep"]
+                for r_i, row in enumerate(qr_rows):
+                    y0 = qy + pad + int(round(r_i * avail / float(n)))
+                    y1 = qy + pad + int(round((r_i + 1) * avail / float(n)))
+                    if y1 <= y0:
+                        continue
+                    c_i = 0
+                    while c_i < n:
+                        if row[c_i] == "1":
+                            start = c_i
+                            while c_i < n and row[c_i] == "1":
+                                c_i += 1
+                            x0 = qx + pad + int(round(start * avail / float(n)))
+                            x1 = qx + pad + int(round(c_i * avail / float(n)))
+                            if x1 > x0:
+                                dst.draw_rect(int(x0), int(y0), int(x1 - x0), int(y1 - y0), qr_col, -1)
+                        else:
+                            c_i += 1
+        else:
+            card_border = p["mint"] if configured else (p["amber"] if expired else p["border"])
+            draw_card(dst, qx, qy, qs, qs, 16, p["panel2"], card_border, 2)
+            ccx, ccy = qx + qs // 2, qy + 72
+            if configured:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.22))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "check", ccx, ccy, p["mint"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "AI 已连接", p["mint"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "可随时对话与调用工具", p["muted"], "pet12")
+            elif expired:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.18))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "qr", ccx, ccy, p["amber"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "二维码已过期", p["amber"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "点下方按钮重新生成", p["muted"], "pet12")
+            else:
+                chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.12))
+                dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+                draw_icon(dst, "qr", ccx, ccy, p["muted"], chip)
+                draw_center(dst, qx + qs // 2, qy + 122, "等待生成二维码", p["text"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 150, "点下方按钮开始配对", p["muted"], "pet12")
+
+        if active:
+            status_text, status_col, status_rgb = "等待扫码", p["mint"], PALETTE_RGB["mint"]
+        elif configured:
+            status_text, status_col, status_rgb = "已连接", p["mint"], PALETTE_RGB["mint"]
+        elif expired:
+            status_text, status_col, status_rgb = "二维码已过期", p["amber"], PALETTE_RGB["amber"]
+        else:
+            status_text, status_col, status_rgb = "未配置", p["amber"], PALETTE_RGB["amber"]
+        sw = max(72, int(text_width(status_text, "pet12")) + 34)
+        draw_pill(dst, rx, qy + 2, sw, 28, status_text, status_col,
+                  pal_color(mix_rgb(PALETTE_RGB["panel_dark"], status_rgb, 0.14)), status_col,
+                  dot_col=status_col, font="pet12")
+        draw_text(dst, rx, qy + 36, wrap_lines(model_name, rw, font="pet18", max_lines=1)[0], p["text"], "pet18")
+        ep_short = re.sub(r"^https?://", "", endpoint.strip(), flags=re.I).rstrip("/")
+        if active:
+            pair_host = re.sub(r"^https?://", "", str(setup.get("url") or ""), flags=re.I).split("/")[0]
+            if pair_host:
+                ep_short = f"{pair_host} · 手机访问"
+        draw_text(dst, rx, qy + 62, wrap_lines(ep_short, rw, font="pet12", max_lines=1)[0], p["muted"], "pet12")
+        dst.draw_line(int(rx), int(qy + 84), int(rx + rw), int(qy + 84), p["border"], 1)
+
+        if active:
+            lines = [
+                ("1 手机扫码或打开配对页", p["text"], "pet14"),
+                ("2 填服务商 · 模型 · API Key", p["muted"], "pet12"),
+                ("3 点「测试并保存」立即生效", p["muted"], "pet12"),
+            ]
+        elif configured:
+            lines = [
+                ("AI 助手已连接，可直接对话", p["mint"], "pet14"),
+                ("支持自然语言、看图与调用工具", p["muted"], "pet12"),
+                ("换 Key 或模型点下方重新生成", p["muted"], "pet12"),
+            ]
+        elif expired:
+            lines = [
+                ("二维码已过期（5 分钟有效）", p["amber"], "pet14"),
+                ("点下方「重新生成二维码」", p["text"], "pet12"),
+                ("配对页与一次性码会自动作废", p["muted"], "pet12"),
+            ]
+        else:
+            lines = [
+                ("点下方「生成配对二维码」", p["text"], "pet14"),
+                ("手机扫码填写 API Key 与模型", p["muted"], "pet12"),
+                ("保存前会先发一次真实请求验证", p["muted"], "pet12"),
+            ]
+        for idx, (txt, col, font) in enumerate(lines):
+            draw_text(dst, rx, qy + 92 + idx * 22, wrap_lines(txt, rw, font=font, max_lines=1)[0], col, font)
+
+        if active:
+            code_txt = f"配对码 {str(setup.get('code') or '------')}"
+            cw_pill = max(120, int(text_width(code_txt, "pet14")) + 24)
+            draw_pill(dst, rx, qy + 158, cw_pill, 28, code_txt, p["amber"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["amber"], 0.13)), p["amber"], font="pet14")
+            cd_txt = f"剩余 {left // 60}:{left % 60:02d}"
+            cd_w = max(96, int(text_width(cd_txt, "pet14")) + 24)
+            draw_pill(dst, rx + cw_pill + 8, qy + 158, cd_w, 28, cd_txt, p["mint"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["mint"], 0.12)), p["mint"], font="pet14")
+        elif configured:
+            draw_text(dst, rx, qy + 158, "Key 仅保存在本板 · 权限 0600", p["dim"], "pet12")
+        elif expired:
+            draw_text(dst, rx, qy + 158, "关闭抽屉再打开也会作废旧码", p["dim"], "pet12")
+        else:
+            draw_text(dst, rx, qy + 158, "配对成功前，对话仍走本地反射", p["dim"], "pet12")
+
+        for row_item in model.get("rows") or []:
+            self._render_sheet_row(dst, p, row_item)
+        draw_center(dst, px + pw // 2, py + ph - 22, "一次性配对 · 关闭抽屉即取消 · 成功后自动关闭配对页", p["dim"], "pet12")
 
     def _render_stage_live(self, dst, p, t):
         """舞台动态层：精灵插画 + 粒子（不依赖任何可交互按钮）。"""

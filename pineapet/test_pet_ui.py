@@ -17,6 +17,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -1733,8 +1734,10 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in self.ui._sheet_model("play")["rows"]], ["play_pat", "play_local", "play_peer"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("train")["rows"]], ["train_start", "train_delegate"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("sleep")["rows"]], ["sleep_go", "wake_up"])
+        self.assertEqual([r["id"] for r in self.ui._sheet_model("more")["rows"]], ["t_ai"])
         self.assertEqual([t["id"] for t in self.ui._sheet_model("more")["tiles"]],
                          ["t_photo", "t_vision", "t_social", "t_inbox", "t_delegate", "t_speak"])
+        self.assertEqual([r["id"] for r in self.ui._sheet_model("ai")["rows"]], ["ai_begin", "ai_clear"])
         # 训练抽屉附带本领熟练度横条；睡觉抽屉按状态切换 primary 高亮
         tr = self.ui._sheet_model("train")
         self.assertIn("extra", tr)
@@ -1897,6 +1900,9 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertEqual(pet_main.parse_pet_command("灵宠档案"), {"kind": "open_sheet", "sheet": "dossier"})
         self.assertEqual(pet_main.parse_pet_command("更多功能"), {"kind": "open_sheet", "sheet": "more"})
         self.assertEqual(pet_main.parse_pet_command("更多操作"), {"kind": "open_sheet", "sheet": "more"})
+        self.assertEqual(pet_main.parse_pet_command("打开AI设置"), {"kind": "open_sheet", "sheet": "ai"})
+        self.assertEqual(pet_main.parse_pet_command("配置API Key"), {"kind": "open_sheet", "sheet": "ai"})
+        self.assertEqual(pet_main.parse_pet_command("扫码配对"), {"kind": "open_sheet", "sheet": "ai"})
         self.assertEqual(pet_main.parse_pet_command("喂食")["kind"], "care")
         self.assertEqual(pet_main.parse_pet_command("拍照")["kind"], "photo")
         self.assertEqual(pet_main.parse_pet_command("今天天气怎么样")["kind"], "chat")
@@ -1923,11 +1929,12 @@ class HomeDrawerSheetTests(unittest.TestCase):
             "play": ["玩耍", "贴贴 · 摸摸头", "捉光点", "找对端小伙伴玩"],
             "train": ["训练", "开始特训", "本领熟练度", "命令 Lv.3"],
             "sleep": ["睡觉", "盖被子睡觉", "叫醒果仔"],
-            "more": ["更多操作", "拍照", "识图", "串门社交", "好友来信", "委派对端", "朗读"],
+            "more": ["更多操作", "AI 设置", "拍照", "识图", "串门社交", "好友来信", "委派对端", "朗读"],
             "social": ["串门社交", "去串门", "一起玩", "送松果礼", "夸夸对端"],
             "delegate": ["委派对端", "问问对端在干嘛", "让对端讲个笑话", "求一句鼓励"],
             "dossier": ["灵宠档案", "本领熟练度", "距进化", "换个名字", "初次贴贴"],
             "inbox": ["好友来信", "全部已读", "栗栗 · 传话"],
+            "ai": ["AI 设置", "等待生成二维码", "生成配对二维码", "清除 API Key"],
         }
         for kind in pet_main.SHEET_KINDS:
             texts.clear()
@@ -1961,6 +1968,150 @@ class HomeDrawerSheetTests(unittest.TestCase):
             self.ui.render(cache_canvas)
         self.assertIn("更多操作", "\n".join(texts), "缓存底板路径下抽屉也应被绘制")
         self.ui.sheet = None
+
+    def _qr_rows_33(self):
+        return ["".join("1" if (r + c) % 2 == 0 else "0" for c in range(33)) for r in range(33)]
+
+    def _ai_begin_response(self, configured=False):
+        return {
+            "ok": True, "active": True, "code": "123456", "host": "10.0.0.5", "port": 45678,
+            "url": "http://10.0.0.5:45678/ai-setup?code=123456", "expires_in": 300,
+            "qr_size": 33, "qr_rows": self._qr_rows_33(),
+            "ai": {"configured": configured, "enabled": True, "model": "MiniCPM5-1B",
+                   "endpoint": "https://api.modelbest.cn/v1", "note": ""},
+            "reply": "配对页已开启",
+        }
+
+    def _render_texts(self):
+        texts = []
+        orig = pet_main.draw_text
+
+        def spy(dst, x, y, text, color, font="pet16"):
+            texts.append(str(text))
+            return orig(dst, x, y, text, color, font)
+
+        dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
+        with mock.patch.object(pet_main, "draw_text", side_effect=spy):
+            self.ui.render(dst)
+        return "\n".join(texts)
+
+    def _wait_call(self, op, timeout=1.5):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if any(c.get("op") == op for c in self.calls):
+                return True
+            time.sleep(0.01)
+        return any(c.get("op") == op for c in self.calls)
+
+    def test_67_ai_sheet_auto_begin_qr_render_and_close_cancels(self):
+        self.ui.ai_info = {"configured": False, "enabled": True, "model": "MiniCPM5-1B", "endpoint": "https://api.modelbest.cn/v1"}
+        self.stub_response = self._ai_begin_response()
+        # 更多 → AI 设置（顶部整行入口）：未配置时自动请求生成二维码
+        self._tap(center(pet_main.RECTS["more"]))
+        self.assertEqual(self.ui.sheet, {"kind": "more"})
+        self._tap(self._row_center("more", "t_ai"))
+        self.assertEqual(self.ui.sheet, {"kind": "ai"})
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "ai_setup_begin")
+        setup = self.ui._ai_setup
+        self.assertIsInstance(setup, dict)
+        self.assertTrue(setup["active"])
+        self.assertEqual(setup["code"], "123456")
+        self.assertEqual(len(setup["qr_rows"]), 33)
+        self.assertGreater(setup["deadline"], time.monotonic())
+
+        # 二维码视图文案 + 渲染不崩
+        ai_model = self.ui._sheet_model("ai")
+        self.assertEqual(ai_model["rows"][0]["tag"], "待扫码")
+        self.assertEqual(ai_model["rows"][0]["title"], "重新生成二维码")
+        joined = self._render_texts()
+        for want in ("AI 设置", "等待扫码", "配对码 123456", "重新生成二维码", "清除 API Key", "10.0.0.5:45678"):
+            self.assertIn(want, joined)
+        self.assertTrue(any(t.startswith("剩余 ") for t in joined.split("\n")), "应显示配对倒计时")
+
+        # 重新生成二维码：再次下发 ai_setup_begin
+        before = len(self.calls)
+        self._tap(self._row_center("ai", "ai_begin"))
+        self._flush()
+        self.assertEqual(len(self.calls), before + 1)
+        self.assertEqual(self.calls[-1]["op"], "ai_setup_begin")
+
+        # 关闭抽屉（×）应清空会话并通知后台取消，避免临时端口残留
+        cx, cy, cw, ch = self.ui._sheet_model("ai")["close"]
+        self._tap((cx + cw // 2, cy + ch // 2))
+        self.assertIsNone(self.ui.sheet)
+        self.assertIsNone(self.ui._ai_setup)
+        self.assertTrue(self._wait_call("ai_setup_cancel"), "关闭 AI 抽屉应调用 ai_setup_cancel")
+
+    def test_68_ai_sheet_connected_clear_and_event_refresh(self):
+        self.ui.ai_info = {"configured": True, "enabled": True, "model": "gpt-4o-mini",
+                           "endpoint": "https://api.openai.com/v1", "note": ""}
+        # 已配置时打开抽屉不自动生成二维码
+        self.ui.execute_intent({"kind": "open_sheet", "sheet": "ai"})
+        self.assertEqual(self.ui.sheet, {"kind": "ai"})
+        self._flush()
+        self.assertEqual(self.calls, [])
+        joined = self._render_texts()
+        for want in ("AI 设置", "已连接", "AI 助手已连接，可直接对话", "重新生成二维码", "清除 API Key",
+                     "gpt-4o-mini", "api.openai.com/v1", "权限 0600"):
+            self.assertIn(want, joined)
+        self.assertNotIn("配对码", joined)
+
+        # 清除 API Key：结果回填 ai_info，抽屉内状态变为未配置
+        self.stub_response = {
+            "ok": True, "cleared": True, "reply": "已清除本机 AI Key，对话会回到本地模式。",
+            "ai": {"configured": False, "enabled": True, "model": "gpt-4o-mini",
+                   "endpoint": "https://api.openai.com/v1", "note": "尚未配置个人 API Key"},
+        }
+        self._tap(self._row_center("ai", "ai_clear"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "ai_clear_key")
+        self.assertFalse(self.ui.ai_info.get("configured"))
+        self.assertIsNone(self.ui._ai_setup)
+        joined = self._render_texts()
+        for want in ("未配置", "等待生成二维码", "生成配对二维码", "当前未配置 API Key"):
+            self.assertIn(want, joined)
+
+        # 再点生成二维码 → 收到 ai_config_changed 事件后立刻切回已连接态
+        self.stub_response = self._ai_begin_response()
+        self._tap(self._row_center("ai", "ai_begin"))
+        self._flush()
+        self.assertTrue(self.ui._ai_setup["active"])
+        self.ui._handle_event({"type": "ai_config_changed", "configured": True, "model": "deepseek-chat",
+                               "endpoint": "https://api.deepseek.com/v1"})
+        self.assertIsNone(self.ui._ai_setup)
+        self.assertTrue(self.ui.ai_info.get("configured"))
+        self.assertEqual(self.ui.ai_info.get("model"), "deepseek-chat")
+        self.assertTrue(self.ui.chat_messages and "AI 助手已连接" in self.ui.chat_messages[-1]["text"])
+        joined = self._render_texts()
+        self.assertIn("AI 已连接", joined)
+        self.assertIn("deepseek-chat", joined)
+        self.assertIn("api.deepseek.com/v1", joined)
+
+    def test_69_ai_expired_render_and_late_begin_cancel(self):
+        self.ui.ai_info = {"configured": False, "enabled": True, "model": "MiniCPM5-1B", "endpoint": "https://api.modelbest.cn/v1"}
+        # 已过期的二维码：显示过期卡片与「重新生成二维码」
+        self.ui.sheet = {"kind": "ai"}
+        self.ui._ai_setup = {
+            "active": True, "code": "123456", "url": "http://10.0.0.5:45678/ai-setup?code=123456",
+            "port": 45678, "qr_size": 33, "qr_rows": self._qr_rows_33(),
+            "deadline": time.monotonic() - 3, "expires_in": 300,
+        }
+        joined = self._render_texts()
+        for want in ("二维码已过期", "重新生成二维码", "已过期"):
+            self.assertIn(want, joined)
+        row = self.ui._sheet_model("ai")["rows"][0]
+        self.assertEqual(row["tag"], "已过期")
+        # 生成请求晚到但抽屉已关闭：不应保留本地会话，并通知后台取消
+        self.ui.sheet = None
+        self.ui._ai_setup = None
+        self.ui._handle_ai_result("AI配对", self._ai_begin_response(), None)
+        self.assertIsNone(self.ui._ai_setup)
+        self.assertTrue(self._wait_call("ai_setup_cancel"))
+        # 错误结果提示
+        self.ui._handle_ai_result("AI配对", None, RuntimeError("连接后台超时"))
+        self.assertEqual(self.ui.title, "AI 设置没成功")
+        self.assertIn("连接后台超时", self.ui.reply)
 
 
 if __name__ == "__main__":

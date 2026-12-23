@@ -171,7 +171,7 @@ class PetEngine:
         if key:
             self._cached_key_value = key
             return key, ""
-        return "", "尚未配置个人 API Key（与设备桥共用 /root/devicebridge/ai.key）"
+        return "", "尚未配置个人 API Key（可在板端「更多 → AI 设置」扫码配对）"
 
     # --------------------------------------------------------------- snapshots
     def touch_ui(self, pid: int | None = None) -> None:
@@ -198,7 +198,13 @@ class PetEngine:
             "simulated": bool(ui.get("simulated", False)),
         }
         key, ai_note = self._load_key() if self.ai_enabled else ("", "本地模式")
-        ai = {"configured": bool(key), "enabled": self.ai_enabled, "model": self.model, "note": ai_note}
+        ai = {
+            "configured": bool(key),
+            "enabled": self.ai_enabled,
+            "model": self.model,
+            "endpoint": str(self.ai_cfg.get("endpoint") or "https://api.modelbest.cn/v1"),
+            "note": ai_note,
+        }
         pending = self.pending_for_ui()
         return {
             "ok": True,
@@ -314,6 +320,15 @@ class PetEngine:
         op = str(body.get("op") or "").strip().lower()
         self.touch_ui(int(body["ui_pid"]) if body.get("ui_pid") else None)
         self._drain_milestones()
+
+        if op == "ai_setup_begin":
+            return self.agent.ai_setup.begin()
+        if op == "ai_setup_status":
+            return self.agent.ai_setup.status()
+        if op == "ai_setup_cancel":
+            return self.agent.ai_setup.cancel()
+        if op == "ai_clear_key":
+            return self.agent.ai_setup.clear_key()
 
         if op in CARE_OPS:
             food = str(body.get("food") or "nut")
