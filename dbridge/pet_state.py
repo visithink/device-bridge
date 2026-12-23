@@ -524,11 +524,14 @@ class PetState:
             self.save()
             return {"ok": True, "removed": removed, "text": f"删掉了 {removed} 条相关记忆。"}
 
-    def record_turn(self, user_text: str, reply_text: str) -> None:
+    def record_turn(self, user_text: str, reply_text: str, mode: str = "") -> None:
         with self.lock:
             hist = self.data["history"]
             hist.append({"role": "user", "content": _clean_str(user_text, 600), "ts": round(time.time(), 3)})
-            hist.append({"role": "assistant", "content": _clean_str(reply_text, 800), "ts": round(time.time(), 3)})
+            entry = {"role": "assistant", "content": _clean_str(reply_text, 800), "ts": round(time.time(), 3)}
+            if mode:
+                entry["mode"] = str(mode)
+            hist.append(entry)
             self.data["history"] = hist[-16:]
             self.save()
 

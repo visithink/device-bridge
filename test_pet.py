@@ -467,6 +467,32 @@ class BrainAndHitlTests(PetEngineCase):
             self.assertEqual(r.get("mode"), "local_fallback")
             self.assertIn("fallback_shell_ok", r.get("reply", ""))
 
+        # HTTP 400 是云端可达但请求被服务端拒绝：文案不能误报“没连上”
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-222"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=BridgeError(
+                 "ai_error", "AI 服务返回 HTTP 400：这条内容暂时无法继续处理，换个话题试试吧。", details={"http_status": 400})):
+            r400 = self.eng.chat_owner("你好你好你好")
+            self.assertEqual(r400.get("mode"), "local_fallback")
+            self.assertIn("云端 AI 已连接", r400.get("reply", ""))
+            self.assertNotIn("没连上", r400.get("reply", ""))
+
+        # 本地兜底回复不能喂回云端模型，避免它模仿“云端没连上”的旧话术
+        captured = {}
+
+        def fake_completion(cfg, key, messages, tools, **kwargs):
+            captured["messages"] = list(messages)
+            return {"choices": [{"message": {"role": "assistant", "content": "云端回复正常啦"}}]}
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-222"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_completion):
+            r_ok = self.eng.chat_owner("再打个招呼")
+        self.assertEqual(r_ok.get("mode"), "agent")
+        self.assertEqual(r_ok.get("reply"), "云端回复正常啦")
+        prompt_text = json.dumps(captured.get("messages") or [], ensure_ascii=False)
+        self.assertNotIn("没连上", prompt_text)
+        self.assertNotIn("云端 AI 已连接，但这次请求被服务端暂时拒绝", prompt_text)
+        self.assertNotIn("fallback_shell_ok", prompt_text)
+
         # 云端识图只准备确认卡片，不擅自上传；且 pending 绑定具体预览原图路径
         with mock.patch.object(pet_agent, "vision_describe") as vd:
             v = self.eng.handle_action({"op": "vision_start", "question": "桌上有什么"})

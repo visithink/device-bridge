@@ -1207,6 +1207,35 @@ class PetEngine:
         finally:
             self.chat_lock.release()
 
+    @staticmethod
+    def _is_local_history_reply(entry: dict[str, Any]) -> bool:
+        """本地兜底回复不能喂回云端模型：否则模型会模仿“云端没连上”的旧话术。"""
+        if str(entry.get("mode") or "") in ("local_fallback", "local_reflex", "agent_steps_limit"):
+            return True
+        text = str(entry.get("content") or "")
+        return text.startswith("（云端") and "本地本领" in text[:60]
+
+    def _owner_prompt_history(self) -> list[dict[str, str]]:
+        hist = self.state.data.get("history", [])
+        clean_pairs: list[list[dict[str, Any]]] = []
+        i = 0
+        while i < len(hist):
+            cur = hist[i]
+            nxt = hist[i + 1] if i + 1 < len(hist) else None
+            if cur.get("role") == "user" and isinstance(nxt, dict) and nxt.get("role") == "assistant":
+                if not self._is_local_history_reply(nxt):
+                    clean_pairs.append([cur, nxt])
+                i += 2
+                continue
+            if cur.get("role") in ("user", "assistant") and not self._is_local_history_reply(cur):
+                clean_pairs.append([cur])
+            i += 1
+        out: list[dict[str, str]] = []
+        for pair in clean_pairs[-5:]:
+            for h in pair:
+                out.append({"role": h["role"], "content": str(h.get("content") or "")[:800]})
+        return out
+
     def _run_brain(self, user_text: str, origin: str, budget_ms: int, max_steps: int, record_owner_history: bool) -> dict[str, Any]:
         is_owner = origin == "owner"
         max_steps = max(1, min(int(max_steps), 6))
@@ -1217,9 +1246,7 @@ class PetEngine:
         system_prompt = build_system_prompt(self, origin) + hint
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         if is_owner:
-            for h in self.state.data.get("history", [])[-10:]:
-                if h.get("role") in ("user", "assistant") and h.get("content"):
-                    messages.append({"role": h["role"], "content": str(h["content"])[:800]})
+            messages.extend(self._owner_prompt_history())
         messages.append({"role": "user", "content": user_text})
 
         self.emit("thinking", origin=origin, preview=user_text[:60])
@@ -1230,6 +1257,8 @@ class PetEngine:
         photo_taken = False
         mode = "agent"
         ai_error = ""
+        err_code = ""
+        err_http = 0
 
         if not key:
             mode = "local_reflex"
@@ -1297,6 +1326,12 @@ class PetEngine:
                 return self._finish_turn(user_text, reply, origin, record_owner_history, mode, trace, tools_used, work_ok, photo_taken)
             except BridgeError as exc:
                 ai_error = f"{exc.code}: {exc.message}"
+                err_code = str(exc.code or "")
+                details = exc.details if isinstance(getattr(exc, "details", None), dict) else {}
+                try:
+                    err_http = int(details.get("http_status") or 0)
+                except (TypeError, ValueError):
+                    err_http = 0
                 mode = "local_fallback"
                 self.emit("ai_status", ok=False, error=ai_error[:140])
 
@@ -1307,7 +1342,13 @@ class PetEngine:
         work_ok = work_ok or r_work
         photo_taken = photo_taken or r_photo
         if mode == "local_fallback" and ai_error:
-            prefix = "（云端大脑这会儿没连上，我先用本地本领帮你～）"
+            if err_code == "ai_auth":
+                prefix = "（云端 AI 鉴权没通过，请检查 Key；我先用本地本领帮你～）"
+            elif err_code == "ai_error" and err_http in (400, 422):
+                # 服务端连通正常，只是这一次请求被模型端拒绝（如内容策略/格式），不要说成“没连上”
+                prefix = "（云端 AI 已连接，但这次请求被服务端暂时拒绝，我先用本地本领帮你～）"
+            else:
+                prefix = "（云端大脑这会儿没连上，我先用本地本领帮你～）"
         elif mode == "local_reflex" and self.pet_cfg.get("show_local_hint", True):
             prefix = ""
         else:
@@ -1334,7 +1375,7 @@ class PetEngine:
     ) -> dict[str, Any]:
         level_before = int(self.state.data["level"])
         if record_owner_history and origin == "owner":
-            self.state.record_turn(user_text, reply)
+            self.state.record_turn(user_text, reply, mode=mode)
             non_care_used = [t for t in tools_used if t not in ("pet_care", "pet_memory")]
             if non_care_used and work_ok:
                 self.state.earn_task(self._skill_for_tool(non_care_used[-1]), ok=True, note="主人任务", photo=False)

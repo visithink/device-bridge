@@ -496,8 +496,20 @@ def _hub_url(config: HubConfig) -> str:
     return f"http://{host}:{config.port}"
 
 
-def _read_board_remote_fields(host: str, user: str) -> dict[str, str]:
-    """读取板端已有 agent.json 中的远端配置字段（只在内存中解析，不打印 token）。"""
+_AI_CONFIG_PRESERVE_KEYS = (
+    "enabled",
+    "endpoint",
+    "model",
+    "system_prompt",
+    "timeout_ms",
+    "max_tokens",
+    "temperature",
+    "api_key_file",
+)
+
+
+def _read_board_remote_fields(host: str, user: str) -> dict[str, Any]:
+    """读取板端已有 agent.json 中的远端与 AI 配置字段（只在内存中解析，不打印 token/Key）。"""
     try:
         result = _ssh_run(host, user, "cat /root/devicebridge/agent.json 2>/dev/null || true", timeout=15)
     except (OSError, subprocess.TimeoutExpired):
@@ -510,7 +522,7 @@ def _read_board_remote_fields(host: str, user: str) -> dict[str, str]:
         return {}
     if not isinstance(data, dict):
         return {}
-    out: dict[str, str] = {}
+    out: dict[str, Any] = {}
     remote_url = str(data.get("remote_url") or "").strip()
     if remote_url:
         try:
@@ -523,6 +535,14 @@ def _read_board_remote_fields(host: str, user: str) -> dict[str, str]:
             out["device_name"] = validate_device_name(device_name)
         except BridgeError:
             pass
+    existing_ai = data.get("ai")
+    if isinstance(existing_ai, dict):
+        ai_out: dict[str, Any] = {}
+        for key in _AI_CONFIG_PRESERVE_KEYS:
+            if key in existing_ai and existing_ai[key] is not None:
+                ai_out[key] = existing_ai[key]
+        if ai_out:
+            out["ai"] = ai_out
     return out
 
 
@@ -686,6 +706,12 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             agent_config["hub_url"] = existing_remote["remote_url"]
         if existing_remote.get("device_name"):
             agent_config["device_name"] = existing_remote["device_name"]
+        # 部署不能覆盖用户在板端「AI 设置」里保存的模型/端点配置
+        existing_ai = existing_remote.get("ai")
+        if isinstance(existing_ai, dict) and isinstance(agent_config.get("ai"), dict):
+            merged_ai = dict(agent_config.get("ai") or {})
+            merged_ai.update(existing_ai)
+            agent_config["ai"] = merged_ai
         config_bytes = (json.dumps(agent_config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
         prep = _ssh_run(host, user, "mkdir -p /root/devicebridge/logs /root/devicebridge/captures && chmod 700 /root/devicebridge", timeout=20)

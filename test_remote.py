@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -72,6 +73,31 @@ class RemoteValidationTest(unittest.TestCase):
         for bad in ("", "   ", "x" * 33, "a\nb", "a\x00b", None, 12):
             with self.assertRaises(BridgeError, msg=f"should reject name {bad!r}"):
                 validate_device_name(bad)
+
+
+    def test_05_deploy_preserves_board_ai_config(self) -> None:
+        board_cfg = {
+            "device_name": "果仔-a",
+            "remote_url": "http://hub.example.com:17900",
+            "ai": {
+                "enabled": True,
+                "endpoint": "https://api.modelbest.cn/v1",
+                "model": "MiniCPM5-15B-A2.5B",
+                "timeout_ms": 22000,
+                "api_key_file": "/root/devicebridge/ai.key",
+                "api_key": "should-not-copy",
+            },
+        }
+        fake = type("P", (), {"returncode": 0, "stdout": json.dumps(board_cfg).encode(), "stderr": b""})()
+        with mock.patch.object(cli_mod, "_ssh_run", return_value=fake):
+            got = cli_mod._read_board_remote_fields("10.0.0.5", "root")
+        self.assertEqual(got.get("device_name"), "果仔-a")
+        self.assertEqual(got.get("remote_url"), "http://hub.example.com:17900")
+        ai = got.get("ai") or {}
+        self.assertEqual(ai.get("model"), "MiniCPM5-15B-A2.5B")
+        self.assertEqual(ai.get("endpoint"), "https://api.modelbest.cn/v1")
+        self.assertEqual(ai.get("timeout_ms"), 22000)
+        self.assertNotIn("api_key", ai)
 
 
 class RemoteRegistryTest(unittest.TestCase):
