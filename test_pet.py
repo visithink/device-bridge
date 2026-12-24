@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -424,7 +425,8 @@ class BrainAndHitlTests(PetEngineCase):
 
         with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-test-key-000111"), \
              mock.patch.object(pet_agent, "request_completion", side_effect=fake_req):
-            res = self.eng.chat_owner("看看系统状态")
+            # 用不会被确定性快车道接管的说法，专门测「文字里带 <tool_call> 标签」的兜底解析
+            res = self.eng.chat_owner("看看板子情况怎么样")
         self.assertEqual(res["mode"], "agent")
         self.assertIn("board_sys", res.get("tools_used", []))
 
@@ -1321,6 +1323,24 @@ class GrowthDigestAndLifeTests(PetEngineCase):
         self.assertIn("今天", res["entry"]["text"])
         self.assertNotEqual(res["entry"].get("author"), "self")
 
+    def test_58b_manual_diary_works_on_quiet_day(self):
+        """手动「写日记」不因今天没计数而拒绝：写一篇安静的一天，并且同一天重复写会覆盖而不是堆叠。"""
+        st = self.eng.state
+        st.data["day"] = {"key": st.day_key(time.time()), "counts": {}, "level0": int(st.data.get("level") or 1)}
+        with mock.patch.object(self.eng, "_load_key", return_value=("", "")):
+            res = self.eng._self_diary(force=True)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["entry"]["text"], "安静的一天也要有日记文本")
+        self.assertEqual(len(st.data["diary"]), 1)
+        with mock.patch.object(self.eng, "_load_key", return_value=("", "")):
+            res2 = self.eng._self_diary(force=True)
+        self.assertTrue(res2["ok"], res2)
+        self.assertEqual(len(st.data["diary"]), 1, "同一天重复写日记应覆盖而不是堆叠")
+        # 自动跨天结算仍然不写空日记
+        st.data["day"] = {"key": "2026-01-03", "counts": {}, "level0": 1}
+        st.tick(now=time.time())
+        self.assertEqual(len([e for e in st.data["diary"] if e["day"] == "2026-01-03"]), 0)
+
     # ---------------------------------------------------------- 主动生活
     def test_59_local_life_act_priorities(self):
         st = self.eng.state
@@ -1468,6 +1488,261 @@ class GrowthDigestAndLifeTests(PetEngineCase):
         self.eng.handle_action({"op": "care", "ui_pid": 4321}) if False else None
         self.eng.handle_action({"op": "history", "ui_pid": 4321})
         self.assertGreater(float(self.eng.state.data["life"]["last_interact_ts"]), 0)
+
+
+class ScheduleReliabilityTests(PetEngineCase):
+    """回归：定时任务（真机暴露的四个问题）。"""
+
+    def _due(self, title="探针任务"):
+        st = self.eng.state
+        r = st.add_schedule(title, "interval", every_min=1, prompt="用一句话说明现在几点，证明这次定时真的执行了。")
+        self.assertTrue(r["ok"], r)
+        with st.lock:
+            st.data["schedules"][0]["next_ts"] = time.time() - 1
+        return st.public_schedules()[0]["id"]
+
+    def test_71_reminder_records_last_result(self):
+        # 纯提醒类以前 last_ok/last_result 永远为空，任务页看不出到底响没响
+        st = self.eng.state
+        sid = self._due("喝水")
+        with st.lock:
+            st.data["schedules"][0].pop("prompt", None)
+            st.data["schedules"][0]["next_ts"] = time.time() - 1
+        self.eng._check_schedules()
+        pub = st.public_schedules()[0]
+        self.assertEqual(pub["id"], sid)
+        self.assertTrue(pub["last_ok"])
+        self.assertIn("已提醒", pub["last_result"])
+        self.assertGreater(pub["last_ts"], 0)
+
+    def test_72_task_prompt_never_falls_back_to_shell_reflex(self):
+        # 无 Key（云端不可用）时，定时任务提示词绝不能落到 shell 反射去执行
+        sid = self._due()
+        with mock.patch.object(self.eng, "_execute_local_tool_safe") as m_tool, \
+             mock.patch.object(self.eng, "_reflex_owner") as m_reflex:
+            sched = [s for s in self.eng.state.public_schedules() if s["id"] == sid][0]
+            self.eng._run_schedule_task(sched)
+            m_tool.assert_not_called()
+            m_reflex.assert_not_called()
+        pub = [s for s in self.eng.state.public_schedules() if s["id"] == sid][0]
+        self.assertFalse(pub["last_ok"], "云端不可用时这次并没有真正执行，不能记成功")
+        self.assertIn("只送到提醒", pub["last_result"])
+
+    def test_73_task_waits_for_busy_chat_then_runs(self):
+        # 主人正在对话时定时任务排队等一会儿，而不是直接“我还在忙着上一件事”失败
+        sid = self._due()
+        held = self.eng.chat_lock.acquire(blocking=False)
+        self.assertTrue(held)
+        try:
+            sched = [s for s in self.eng.state.public_schedules() if s["id"] == sid][0]
+            threading.Timer(1.0, self.eng.chat_lock.release).start()
+            with mock.patch.object(self.eng, "_run_brain", return_value={"ok": True, "reply": "现在 08:40，定时任务跑完了。"}) as m_brain:
+                self.eng._run_schedule_task(sched)
+                self.assertTrue(m_brain.called, "排队后应真正执行")
+        finally:
+            if self.eng.chat_lock.locked():
+                self.eng.chat_lock.release()
+        pub = [s for s in self.eng.state.public_schedules() if s["id"] == sid][0]
+        self.assertTrue(pub["last_ok"], pub)
+        self.assertIn("08:40", pub["last_result"])
+
+    def test_74_chat_owner_busy_without_wait(self):
+        # 普通对话仍然保持“立刻回 busy”，不受定时任务排队改动影响
+        self.eng.chat_lock.acquire(blocking=False)
+        try:
+            r = self.eng.chat_owner("在吗")
+        finally:
+            self.eng.chat_lock.release()
+        self.assertTrue(r.get("busy"), r)
+
+
+class TurnTraceAndClaimTests(PetEngineCase):
+    """P0-1 每轮轨迹 turns.jsonl + P0-3 「声称已做却没调任何工具」一致性校验。"""
+
+    def setUp(self):
+        super().setUp()
+        self.eng.ai_enabled = True
+
+    def _turns(self, limit=20):
+        return self.eng.handle_action({"op": "turns", "limit": limit})
+
+    @staticmethod
+    def _call(cid, name, args):
+        return {"choices": [{"message": {"tool_calls": [{"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]}}]}
+
+    @staticmethod
+    def _say(text):
+        return {"choices": [{"message": {"content": text}}]}
+
+    def test_75_trace_records_agent_steps_and_tools(self):
+        fc1 = self._call("c1", "board_sys", {"op": "status"})
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=[fc1, self._say("板上温度 42.4℃。")]), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", return_value={"ok": True, "text": "42.4"}):
+            r = self.eng.chat_owner("帮我看下板子状态", allow_reflex=False)
+        self.assertEqual(r.get("mode"), "agent", r)
+        tr = self._turns(5)
+        self.assertTrue(tr["ok"])
+        self.assertEqual(tr["path"], str(self.tmp / "turns.jsonl"))
+        self.assertEqual(tr["count"], 1)
+        rec = tr["turns"][-1]
+        self.assertEqual(rec["mode"], "agent")
+        self.assertEqual(rec["origin"], "owner")
+        self.assertEqual(rec["tools_used"], ["board_sys"])
+        self.assertEqual(rec["turn"], r["message_id"])
+        self.assertEqual(len(rec["steps"]), 1)
+        self.assertEqual(rec["steps"][0]["n"], 1)
+        self.assertEqual(rec["steps"][0]["tools"][0]["name"], "board_sys")
+        self.assertTrue(rec["steps"][0]["tools"][0]["ok"])
+        self.assertGreaterEqual(rec["steps"][0]["ms"], 0)
+        self.assertGreater(rec["budget_ms"], 0)
+        self.assertGreaterEqual(rec["ms"], 0)
+        self.assertFalse(rec["claim_mismatch"])
+        self.assertFalse(rec["degraded"])
+        self.assertIn("板子状态", rec["text"])
+        self.assertIn("42.4", rec["reply"])
+        self.assertEqual(len(rec["tool_trace"]), 1)
+
+    def test_76_trace_rotates_when_too_large(self):
+        p = self.eng.trace_path()
+        p.write_text("x" * (self.eng.TRACE_FILE_MAX_BYTES + 10), encoding="utf-8")
+        self.eng._trace_append({"ts": 1, "mode": "agent", "text": "new"})
+        self.assertTrue((self.tmp / "turns.jsonl.1").is_file(), "超限后旧文件应轮转为 turns.jsonl.1")
+        tr = self.eng.trace_tail(5)
+        self.assertEqual(tr["count"], 1)
+        self.assertEqual(tr["turns"][0]["text"], "new")
+        self.assertEqual(self.eng.trace_tail(999)["count"], 1)
+        self.assertEqual(self.eng.trace_tail(0)["count"], 1)
+
+    def test_77_claim_done_without_tools_is_flagged(self):
+        # 模型两次都只嘴上说「已经帮你打开了」，一个工具都没调：必须改口并记 claim_mismatch
+        lie = self._say("已经帮你把补光灯打开了，搞定啦！")
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=[lie, lie]), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe") as m_tool:
+            r = self.eng.chat_owner("把补光灯打开", allow_reflex=False)
+            m_tool.assert_not_called()
+        self.assertTrue(r.get("claim_mismatch"), r)
+        self.assertIn("还没真的调用工具执行", r["reply"])
+        rec = self._turns(3)["turns"][-1]
+        self.assertTrue(rec["claim_mismatch"])
+        self.assertEqual(rec["tools_used"], [])
+        self.assertEqual(rec["steps"], [])
+
+    def test_78_real_tool_call_or_reflex_is_not_flagged(self):
+        fc1 = self._call("c1", "pet_schedule", {"action": "add", "kind": "daily", "time": "07:30", "text": "喝水"})
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=[fc1, self._say("已经帮你设好每天 07:30 的喝水提醒啦。")]):
+            r = self.eng.chat_owner("以后每天早上七点半提醒我喝水", allow_reflex=False)
+        self.assertEqual(r["tools_used"], ["pet_schedule"], r)
+        self.assertNotIn("claim_mismatch", r)
+        self.assertNotIn("还没真的调用工具执行", r["reply"])
+        # 本地反射（不经过 LLM）同样带着真实工具名，不能误判
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"):
+            r2 = self.eng.chat_owner("设置定时任务,每天早上8点闹钟")
+        self.assertEqual(r2.get("mode"), "reflex", r2)
+        self.assertNotIn("claim_mismatch", r2)
+        self.assertFalse(self._turns(3)["turns"][-1]["claim_mismatch"])
+
+    def test_79_plain_chat_without_claim_is_not_flagged(self):
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", return_value=self._say("今天也辛苦啦，记得早点休息～")):
+            r = self.eng.chat_owner("今天好累", allow_reflex=False)
+        self.assertNotIn("claim_mismatch", r)
+        self.assertNotIn("还没真的调用工具执行", r["reply"])
+        rec = self._turns(3)["turns"][-1]
+        self.assertEqual(rec["mode"], "agent")
+        self.assertEqual(rec["tools_used"], [])
+
+    def test_80_busy_chat_is_logged_too(self):
+        self.assertTrue(self.eng.chat_lock.acquire(blocking=False))
+        try:
+            r = self.eng.chat_owner("在吗")
+        finally:
+            self.eng.chat_lock.release()
+        self.assertTrue(r.get("busy"), r)
+        rec = self._turns(3)["turns"][-1]
+        self.assertEqual(rec["mode"], "busy")
+        self.assertEqual(rec["error"], "busy")
+        self.assertEqual(rec["text"], "在吗")
+
+    def test_81_trace_redacts_secrets(self):
+        rec = {"ts": 1, "mode": "agent", "text": "看下密钥", "reply": "好"}
+        with mock.patch.object(self.eng, "_secret_values", return_value=["sk-super-secret-123"]):
+            self.eng._trace_append(dict(rec, reply="key=sk-super-secret-123 用完了"))
+        got = self.eng.trace_tail(1)["turns"][0]
+        self.assertNotIn("sk-super-secret-123", json.dumps(got, ensure_ascii=False))
+        self.assertIn("***", json.dumps(got, ensure_ascii=False))
+
+    def test_82_memory_op_list_and_forget(self):
+        self.eng.state.remember("eval测试 喜欢喝乌龙茶")
+        r = self.eng.handle_action({"op": "memory", "action": "list"})
+        self.assertTrue(r["ok"], r)
+        self.assertIn("eval测试 喜欢喝乌龙茶", r["items"])
+        f = self.eng.handle_action({"op": "memory", "action": "forget", "text": "eval测试"})
+        self.assertTrue(f["ok"], f)
+        self.assertEqual(f.get("removed"), 1)
+        self.assertNotIn("eval测试 喜欢喝乌龙茶", self.eng.handle_action({"op": "memory"})["items"])
+
+    def test_83_reflex_remember_records_pet_memory_tool(self):
+        # 反射「记住：…」以前直接改 state 不记工具名，轨迹里会看成“没动手”，顺手补齐
+        r = self.eng.handle_action({"op": "chat", "text": "记住：eval 喜欢喝乌龙茶"})
+        self.assertIn(r.get("mode"), ("reflex", "local_reflex"), r)
+        self.assertIn("pet_memory", r.get("tools_used", []))
+        self.assertNotIn("claim_mismatch", r)
+        rec = self._turns(3)["turns"][-1]
+        self.assertEqual(rec["tools_used"], ["pet_memory"])
+        self.assertTrue(rec["work_ok"])
+
+    def test_84_close_led_counts_as_action_request_for_nudge(self):
+        # 真机评测暴露：说「把补光灯关掉」以前不算 action request，模型口头「已关闭」不会被纠偏
+        self.assertTrue(self.eng._looks_like_action_request("把补光灯关掉"))
+        self.assertTrue(self.eng._looks_like_action_request("关闭补光灯"))
+        self.assertTrue(self.eng._looks_like_action_request("打开补光灯"))
+        self.assertFalse(self.eng._looks_like_action_request("板子上能打开哪些应用？"))
+
+    def test_85_quick_device_intents_bypass_llm(self):
+        # 真云评测暴露：小模型被问温度/内存/IP 会拿历史旧值或编数字，说「把补光灯关掉」只回文字；
+        # 规则明确的板子状态/补光灯/进程/记忆请求直接进确定性快车道，条件句才留给云端 Agent
+        llm_calls: list[int] = []
+        tool_calls: list[tuple[str, dict]] = []
+
+        def fake_req(*a, **k):
+            llm_calls.append(1)
+            return self._say("云端回答")
+
+        def fake_tool(name, args=None, origin=None):
+            tool_calls.append((name, dict(args or {})))
+            if name == "board_sys":
+                return {"ok": True, "temp": 42.4, "text": "温度 42.4℃"}
+            if name == "board_led":
+                return {"ok": True, "on": bool((args or {}).get("on")), "text": "补光灯状态已更新"}
+            if name == "board_process":
+                return {"ok": True, "text": "python3 1 root"}
+            if name == "pet_memory":
+                return {"ok": True, "removed": 1, "text": "删掉了 1 条相关记忆。"}
+            return {"ok": True, "text": "ok"}
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", side_effect=fake_tool):
+            r1 = self.eng.chat_owner("现在板子多少度？")
+            r2 = self.eng.chat_owner("把补光灯关掉")
+            r3 = self.eng.chat_owner("现在有哪些进程在跑？")
+            r4 = self.eng.chat_owner("忘掉 eval测试")
+            n_before = len(llm_calls)
+            r5 = self.eng.chat_owner("先查一下板子温度，如果超过 70 度就把补光灯打开")
+        self.assertEqual(n_before, 0, "规则明确的板子状态/补光灯/进程/记忆请求不该请求云端")
+        self.assertGreaterEqual(len(llm_calls), 1)
+        self.assertEqual(r1.get("mode"), "reflex", r1)
+        self.assertEqual(r1.get("tools_used"), ["board_sys"])
+        self.assertEqual(r2.get("mode"), "reflex", r2)
+        self.assertEqual(r2.get("tools_used"), ["board_led"])
+        self.assertIn(("board_led", {"on": False}), tool_calls)
+        self.assertEqual(r3.get("tools_used"), ["board_process"])
+        self.assertEqual(r4.get("tools_used"), ["pet_memory"])
+        self.assertIn(("pet_memory", {"action": "forget", "text": "eval测试"}), tool_calls)
+        self.assertEqual(r5.get("mode"), "agent", r5)
 
 
 if __name__ == "__main__":

@@ -321,7 +321,7 @@ class PetState:
         if xp:
             parts.append(f"攒下 {xp} 点经验")
         if not parts:
-            return "今天安安静静地待在板子里，看着屏幕的光一点点变暗，有点想主人。"
+            return "今天板子里挺安静的，我把松果整理了一遍，等主人回来再一起玩。"
         head = "今天我" if len(parts) == 1 else "今天发生了不少事：我"
         body = "，".join(parts)
         return f"{head}{body}。明天也要一起玩呀～"
@@ -374,8 +374,7 @@ class PetState:
             if force:
                 day = self.data.get("day") if isinstance(self.data.get("day"), dict) else {}
                 counts = day.get("counts") if isinstance(day.get("counts"), dict) else {}
-                if not counts:
-                    return None
+                # 手动写日记：即使今天没攒下计数也要能写（安静的一天同样值得记，文本走「安静」模板并由 Agent 重写）
                 entry = {
                     "day": str(day.get("key") or self.day_key(now)),
                     "ts": round(now, 3),

@@ -238,6 +238,7 @@ def build_system_prompt(engine: Any, origin: str, memory_extra: list[str] | None
 10. 自定义工具：主人想把常用命令变成随身小工具时（如“把查温度做成一个工具”），用 `pet_tool(action=add, name, description, command)` 登记；要立即使用就接着 `pet_tool(action=run, name)`。命令较长或涉及危险操作时，先跟主人确认再登记。当前已有的自定义工具：
 {tool_block}
 11. 打开/切换应用用 `board_apps`：`op=switch, app_id=应用id`。常见 id：应用商店=app_store、设置=settings、相机=camera、相册=photos、语音识别=speech、文件浏览器=http_file_browser、本地聊天=local_chat、文字识别=ocr、扫描二维码=scan_qrcode、图像生成=image_generation；不确定 id 就先用 `op=list` 查看，**拿到列表后必须立刻用最匹配的 app_id 调用 `op=switch`**，不要只说“我帮你切过去”或推说“没法打开”就结束（主人开着宠物界面时就能切）。主人只说“打开其他 app / 帮我打开应用”时，用 list 结果列几个常用应用并问他打开哪一个。
+12. 板子实时状态必须现场查：主人问温度、内存、磁盘、CPU、IP、进程、应用列表、灯、相机等任何“现在/当前/还剩多少”的状态，必须先调用对应工具（board_sys / board_process / board_apps / board_led / board_camera 等）拿到本次结果再回答。对话历史或长期记忆里出现过的旧数字不算数——温度、IP、内存每次都可能在变，绝不能拿旧值应付，也不能猜一个值当答案。
 """
 
     if origin == "owner":

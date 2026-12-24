@@ -131,13 +131,15 @@ class PureLogicTests(unittest.TestCase):
         self.assertFalse(pet_main.hit_rect(10, 5, (0, 0, 10, 10)))
 
     def test_03_rects_disjoint_and_in_screen(self):
-        # 2.0：每个视图的可点热区两两不重叠；容器底板（stage/chat_panel/viewfinder）不参与互斥
-        containers = {"stage", "chat_panel", "viewfinder"}
+        # 2.0：每个视图的可点热区两两不重叠；容器底板（stage/dock/chat_panel/viewfinder）不参与互斥
+        containers = {"stage", "dock", "chat_panel", "viewfinder"}
         for name, (x, y, w, h) in pet_main.RECTS.items():
             self.assertGreaterEqual(x, 0, name)
             self.assertGreaterEqual(y, 0, name)
             self.assertLessEqual(x + w, pet_main.SCREEN_W, name)
             self.assertLessEqual(y + h, pet_main.SCREEN_H, name)
+            # 3.5：所有视图热区都收在 y=420 之上，把底部 424–452 留给滑动指示条
+            self.assertLessEqual(y + h, pet_main.SWIPE_PREV_RECT[1], f"{name} 侵入了底部滑动条区域")
         view_names = set()
         for view, keys in pet_main.VIEW_RECTS.items():
             view_names.update(keys)
@@ -146,45 +148,67 @@ class PureLogicTests(unittest.TestCase):
                     self.assertFalse(rects_overlap(pet_main.RECTS[k1], pet_main.RECTS[k2]), f"[{view}] {k1} 与 {k2} 热区重叠")
         self.assertEqual(view_names | containers, set(pet_main.RECTS), "每个 RECTS 热区都应归属于某个视图或容器")
 
-        # 底部 6 Tab（3.0 合并设备桥）：在屏内、两两不重叠、与所有视图热区不重叠、高度 ≥46
-        tabs = pet_main.TAB_RECTS
-        self.assertEqual(set(tabs), {"home", "chat", "live", "tools", "sched", "bridge"})
-        for name, (x, y, w, h) in tabs.items():
-            self.assertLessEqual(x + w, pet_main.SCREEN_W, name)
-            self.assertLessEqual(y + h, pet_main.SCREEN_H, name)
-            self.assertGreaterEqual(h, 46, f"{name} Tab 触控高度不足 46px")
-            self.assertGreaterEqual(w, 100, f"{name} Tab 触控宽度不足")
+        # 3.5 底部 6 Tab 隐藏：改为左右滑动切页 + 底部指示条（圆点/当前页名/‹ › 箭头）
+        self.assertFalse(hasattr(pet_main, "TAB_RECTS"), "底部 6 个 Tab 按钮已移除")
+        self.assertEqual(pet_main.PAGE_ORDER, ("home", "chat", "live", "tools", "sched", "bridge"))
+        self.assertEqual(pet_main.PAGE_LABELS["bridge"], "设备")
+        strip = pet_main.SWIPE_STRIP_RECT
+        prev_r, next_r = pet_main.SWIPE_PREV_RECT, pet_main.SWIPE_NEXT_RECT
+        self.assertLessEqual(strip[1] + strip[3], pet_main.SCREEN_H)
+        for label, (x, y, w, h) in (("prev", prev_r), ("next", next_r)):
+            self.assertGreaterEqual(x, 0, label)
+            self.assertGreaterEqual(y, strip[1] - 6, label)
+            self.assertLessEqual(y + h, strip[1] + strip[3] + 6, label)
+            self.assertGreaterEqual(w, 84, f"{label} 箭头热区宽度不足")
+            self.assertGreaterEqual(h, 36, f"{label} 箭头热区高度不足")
             for rk, rr in pet_main.RECTS.items():
-                self.assertFalse(rects_overlap(tabs[name], rr), f"{name} Tab 与 {rk} 重叠")
-        tab_items = list(tabs.items())
-        for i, (n1, r1) in enumerate(tab_items):
-            for n2, r2 in tab_items[i + 1:]:
-                self.assertFalse(rects_overlap(r1, r2), f"{n1} 与 {n2} Tab 重叠")
+                self.assertFalse(rects_overlap((x, y, w, h), rr), f"{label} 箭头与 {rk} 重叠")
+        self.assertFalse(rects_overlap(prev_r, next_r), "左右箭头热区不能重叠")
 
-        # 陪伴页：除 收件箱/关闭预览/状态条 外，任何按钮都不压到宠物身体热区
+        # 陪伴页：除 收件箱/关闭预览/右上小胶囊/状态条 外，任何按钮都不压到宠物身体热区
         for k in pet_main.VIEW_RECTS["home"]:
-            if k in ("inbox_btn", "close_preview", "stats_card"):
+            if k in ("inbox_btn", "close_preview", "more_btn", "dossier_btn", "stats_card"):
                 continue
             self.assertFalse(rects_overlap(pet_main.PET_HIT_RECT, pet_main.RECTS[k]), f"宠物热区与 {k} 重叠")
-        # 主要操作按钮高度 ≥ 46px（小屏触控可达性）；3.1 起陪伴页底行是 按住说话(372×54) + 更多(232×54)
-        for k in ("feed", "play", "train", "sleep", "mic", "more", "chat_mic", "chat_speak_bottom", "chat_latest",
+        # 主要操作按钮高度 ≥ 46px（小屏触控可达性）：Dock 圆形照顾键 56×56、按住说话 264×56
+        for k in ("feed", "play", "train", "sleep", "mic", "chat_mic", "chat_speak_bottom", "chat_latest",
                   "chip_status", "chip_photo", "chip_social", "chip_vision", "live_snap", "live_ask", "live_close",
                   "sched_chip1", "sched_chip2", "sched_chip3"):
             self.assertGreaterEqual(pet_main.RECTS[k][3], 42, k)
-        for k in ("feed", "play", "train", "sleep", "mic", "more", "chat_mic", "live_snap", "live_ask", "live_close",
+        for k in ("feed", "play", "train", "sleep", "mic", "chat_mic", "live_snap", "live_ask", "live_close",
                   "sched_chip1", "sched_chip2", "sched_chip3"):
             self.assertGreaterEqual(pet_main.RECTS[k][3], 46, k)
-        # 3.1 隐藏式入口：陪伴页不再直接摆 拍照/识图/串门 三个按钮（收进「更多」抽屉），也没有旧热区残留
+        for k in ("feed", "play", "train", "sleep"):
+            self.assertGreaterEqual(pet_main.RECTS[k][2], 52, f"照顾圆键 {k} 宽度不足")
+            self.assertGreaterEqual(pet_main.RECTS[k][3], 52, f"照顾圆键 {k} 高度不足")
+        # 4 个照顾键 + 按住说话都收进舞台底部悬浮 Dock 内
+        dx, dy, dw, dh = pet_main.RECTS["dock"]
+        sx, sy, sw, sh = pet_main.RECTS["stage"]
+        self.assertTrue(sx < dx and dx + dw < sx + sw and sy < dy and dy + dh < sy + sh, "Dock 应完整落在舞台卡片内")
+        for k in ("feed", "play", "train", "sleep", "mic"):
+            rx, ry, rw, rh = pet_main.RECTS[k]
+            self.assertTrue(dx <= rx and rx + rw <= dx + dw and dy <= ry and ry + rh <= dy + dh, f"{k} 应在 Dock 内")
+        for k in ("feed", "play", "train", "sleep", "mic"):
+            for k2 in ("feed", "play", "train", "sleep", "mic"):
+                if k < k2:
+                    self.assertFalse(rects_overlap(pet_main.RECTS[k], pet_main.RECTS[k2]), f"{k} 与 {k2} 重叠")
+        # 3.5 顶栏瘦身：不再有 设备桥 / 退出 两个大按钮；大「更多」键缩为舞台右上小胶囊 more_btn
+        for gone_key in ("bridge", "exit", "more"):
+            self.assertNotIn(gone_key, pet_main.RECTS, f"旧热区 {gone_key} 应已移除")
+        self.assertIn("more_btn", pet_main.VIEW_RECTS["home"])
+        self.assertIn("dossier_btn", pet_main.VIEW_RECTS["home"])
+        # 3.5 移除大「更多」键：陪伴页不再直接摆 拍照/识图/串门 三个按钮（都在「更多」抽屉里）
         for gone in ("photo", "vision", "social"):
             self.assertNotIn(gone, pet_main.RECTS)
-        self.assertIn("more", pet_main.VIEW_RECTS["home"])
-        self.assertIn("dossier_btn", pet_main.VIEW_RECTS["home"])
-        # 场景视口居中于舞台卡片内
-        sx, sy, sw, sh = pet_main.RECTS["stage"]
+        # 舞台高度 340（原 222），场景视口居中于舞台上半区且在 Dock 之上
+        self.assertEqual(pet_main.RECTS["stage"][3], 340)
         self.assertGreater(pet_main.SCENE_VIEW_X, sx)
         self.assertLess(pet_main.SCENE_VIEW_X + pet_main.SCENE_VIEW_W, sx + sw)
         self.assertGreater(pet_main.SCENE_VIEW_Y, sy)
         self.assertLess(pet_main.SCENE_VIEW_Y + pet_main.SCENE_VIEW_H, sy + sh)
+        self.assertLessEqual(pet_main.SCENE_VIEW_Y + pet_main.SCENE_VIEW_H, dy, "精灵视口不能压到悬浮 Dock")
+        # 状态条从 6 项（含 EXP）减为 4 项
+        self.assertEqual(pet_main.RECTS["stats_card"], (14, 390, 612, 30))
 
 
 class UIBehaviorTests(unittest.TestCase):
@@ -319,23 +343,30 @@ class UIBehaviorTests(unittest.TestCase):
         self.assertEqual(self.ui.pending, [])
 
     def test_13_switch_bridge_and_exit(self):
-        # 3.0 合并：顶栏「设备桥」不再退出本应用跳外部 App，而是切到本应用「设备」Tab
-        self.ui.handle_touch(*center(pet_main.RECTS["bridge"]), True, True, False)
+        # 3.5 顶栏不再有「设备桥 / 退出」大按钮：设备是第 6 个滑动页（仍可语音切页），退出收进「更多」抽屉
+        self.assertNotIn("bridge", pet_main.RECTS)
+        self.assertNotIn("exit", pet_main.RECTS)
+        self.ui.switch_view("bridge")
         self.assertEqual(self.ui.view, "bridge")
         self.assertFalse(self.ui.stop)
         self.assertIsNone(self.ui.next_app)
 
-        # 语音「打开设备桥」同样只切 Tab
+        # 语音「打开设备桥」同样只切页，不退出本应用
         self.ui.switch_view("home")
         self.ui.execute_intent(pet_main.parse_pet_command("打开设备桥"))
         self.assertEqual(self.ui.view, "bridge")
         self.assertFalse(self.ui.stop)
         self.assertIsNone(self.ui.next_app)
 
+        # 退出应用：陪伴页「更多」胶囊 → 更多抽屉 → 退出应用瓦片
         ui2 = pet_main.PetApp()
-        ui2.handle_touch(*center(pet_main.RECTS["exit"]), True, True, False)
+        ui2.handle_touch(*center(pet_main.RECTS["more_btn"]), True, True, False)
+        self.assertEqual(ui2.sheet, {"kind": "more"})
+        tile = next(t for t in ui2._sheet_model("more")["tiles"] if t["id"] == "t_exit")
+        ui2.handle_touch(*center(tile["rect"]), True, True, False)
         self.assertTrue(ui2.stop)
         self.assertIsNone(ui2.next_app)
+        self.assertIsNone(ui2.sheet, "点退出后抽屉应收起")
 
         # 语音退出需要 7 秒内二次确认
         ui3 = pet_main.PetApp()
@@ -933,7 +964,7 @@ class RemoteInstallerSimulationTests(unittest.TestCase):
         self.assertEqual(pet_main.PALETTE_RGB["mint"], (45, 212, 191))
         self.assertEqual(pet_main.PALETTE_RGB["amber"], (251, 191, 36))
         self.assertEqual(pet_main.SCENE_VIEW_X, 142)
-        self.assertEqual(pet_main.SCENE_VIEW_Y, 58)
+        self.assertEqual(pet_main.SCENE_VIEW_Y, 76)
 
         from unittest import mock
         dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
@@ -1074,6 +1105,35 @@ class SmallScreenAgentUITests(unittest.TestCase):
         self.ui.handle_touch(x, y, False, True, False)
         self.ui.handle_touch(x, y, False, False, True)
 
+    # 3.5 左右滑动切页：每页选一个“非控件空白点”作为滑动起点（与真机主循环一致，按住期间 track_touch 持续记录坐标）
+    SWIPE_POINTS = {
+        "home": (580, 240),   # 舞台右侧留白（避开宠物身体与右上胶囊）
+        "chat": (320, 160),   # 对话气泡流区域
+        "live": (320, 200),   # 取景框区域
+        "tools": (320, 250),  # 列表与内建能力标题之间的空白
+        "sched": (320, 305),  # 任务卡与快捷添加之间的空白
+        "bridge": (320, 340), # 刷新按钮与结果卡之间的缝隙
+    }
+
+    def _swipe_step(self, step):
+        view = self.ui.view
+        x, y = self.SWIPE_POINTS[view]
+        x2 = x - 130 * step
+        self.ui.handle_touch(x, y, True, True, False)
+        self.ui.track_touch(x2, y, True)
+        self.ui.handle_touch(x2, y, False, False, True)
+        self.ui.swipe_lock_until = 0.0  # 防误触窗口在 SwipeNavigationTests 里单独验证
+
+    def _swipe_to(self, target):
+        self.assertEqual(target in pet_main.PAGE_ORDER, True)
+        for _ in range(len(pet_main.PAGE_ORDER)):
+            if self.ui.view == target:
+                return
+            cur = pet_main.PAGE_ORDER.index(self.ui.view)
+            tgt = pet_main.PAGE_ORDER.index(target)
+            self._swipe_step(1 if tgt > cur else -1)
+        self.assertEqual(self.ui.view, target)
+
     def _wait_call(self, op, timeout=2.0):
         t0 = time.monotonic()
         while time.monotonic() - t0 < timeout:
@@ -1086,16 +1146,17 @@ class SmallScreenAgentUITests(unittest.TestCase):
         from unittest import mock
 
         # 所有视图（含空数据）都能安全渲染
-        for view in pet_main.TAB_RECTS:
+        for view in pet_main.PAGE_ORDER:
             self.ui.view = view
             canvas = preview_mock.MockImageModule.Image(640, 480)
             self.ui.render(canvas)
             self.assertEqual(canvas._img.size, (640, 480))
 
-        # 点底部 Tab 切页
-        self._tap(_center(pet_main.TAB_RECTS["chat"]))
+        # 左右滑动切页（3.5 底栏改为滑动）
+        self.ui.view = "home"
+        self._swipe_to("chat")
         self.assertEqual(self.ui.view, "chat")
-        self._tap(_center(pet_main.TAB_RECTS["tools"]))
+        self._swipe_to("tools")
         self.assertEqual(self.ui.view, "tools")
         self.assertTrue(self._wait_call("tool_list"), "进入工具页应在后台静默拉取内建能力列表")
         self._flush()
@@ -1108,13 +1169,13 @@ class SmallScreenAgentUITests(unittest.TestCase):
 
         # 无摄像头模块：进入画面页显示友好错误，不崩
         with mock.patch.object(pet_main, "M_CAMERA", None):
-            self._tap(_center(pet_main.TAB_RECTS["live"]))
+            self._swipe_to("live")
             self.assertEqual(self.ui.view, "live")
             self.assertIsNone(self.ui.live_cam)
             self.assertTrue(self.ui.live_err)
             self.ui.render(preview_mock.MockImageModule.Image(640, 480))
 
-        # 有摄像头：进入打 480×320，主循环抓帧；切走 Tab 必须释放相机
+        # 有摄像头：进入打 480×320，主循环抓帧；切走页面必须释放相机
         class FakeCamMod:
             made = []
 
@@ -1124,10 +1185,10 @@ class SmallScreenAgentUITests(unittest.TestCase):
                 FakeCamMod.made.append(cam)
                 return cam
 
-        self._tap(_center(pet_main.TAB_RECTS["home"]))
+        self._swipe_to("home")
         self.assertEqual(self.ui.view, "home")
         with mock.patch.object(pet_main, "M_CAMERA", FakeCamMod):
-            self._tap(_center(pet_main.TAB_RECTS["live"]))
+            self._swipe_to("live")
             self.assertIsNotNone(self.ui.live_cam)
             self.assertEqual((self.ui.live_cam.w, self.ui.live_cam.h), (480, 320))
             self.ui.advance()
@@ -1137,7 +1198,7 @@ class SmallScreenAgentUITests(unittest.TestCase):
             self.ui.advance()
             self.assertGreater(self.ui.live_fps, 0.0)
             cam = self.ui.live_cam
-            self._tap(_center(pet_main.TAB_RECTS["home"]))
+            self._swipe_to("home")
             self.assertEqual(self.ui.view, "home")
             self.assertTrue(cam.closed, "离开画面页必须关闭相机")
             self.assertIsNone(self.ui.live_frame)
@@ -1482,7 +1543,7 @@ class MergedBridgeTabTests(unittest.TestCase):
     def test_60_bridge_tab_ping_info_led_capture_ai_and_refresh(self):
         from unittest import mock
 
-        self._tap(_center(pet_main.TAB_RECTS["bridge"]))
+        self.ui.switch_view("bridge")
         self.assertEqual(self.ui.view, "bridge")
 
         # 测试连通（ping）
@@ -1554,7 +1615,7 @@ class MergedBridgeTabTests(unittest.TestCase):
         self.peer_reply = None
 
         # 回到设备页：问对端 AI
-        self._tap(_center(pet_main.TAB_RECTS["bridge"]))
+        self.ui.switch_view("bridge")
         self.assertEqual(self.ui.view, "bridge")
         self._tap(_center(pet_main.RECTS["b_ai_chat"]))
         self._flush()
@@ -1650,8 +1711,11 @@ class MergedBridgeTabTests(unittest.TestCase):
 
             with mock.patch.object(pet_main, "draw_text", spy_text):
                 self.ui.render(preview_mock.MockImageModule.Image(640, 480))
-            for label in ("陪伴", "对话", "画面", "工具", "定时", "设备"):
+            # 3.5 底部 Tab 按钮已隐藏为滑动指示条：只画当前页名 + 圆点 + 左右箭头
+            for label in ("‹", "›", "设备"):
                 self.assertIn(label, texts)
+            for gone in ("陪伴", "对话", "画面", "工具", "定时"):
+                self.assertNotIn(gone, texts, "底部 6 Tab 按钮已移除，只显示当前页名与圆点")
             self.assertIn(res["title"], texts)
         self.ui.busy_op = None
 
@@ -1738,7 +1802,7 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in self.ui._sheet_model("sleep")["rows"]], ["sleep_go", "wake_up"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("more")["rows"]], ["t_call", "t_ai", "t_remote"])
         self.assertEqual([t["id"] for t in self.ui._sheet_model("more")["tiles"]],
-                         ["t_photo", "t_vision", "t_social", "t_inbox", "t_delegate", "t_speak"])
+                         ["t_photo", "t_vision", "t_social", "t_inbox", "t_delegate", "t_speak", "t_exit"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("ai")["rows"]], ["ai_begin", "ai_clear"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("remote")["rows"]], ["remote_begin", "remote_clear"])
         # 训练抽屉附带本领熟练度横条；睡觉抽屉按状态切换 primary 高亮
@@ -1781,14 +1845,14 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertIsNone(self.ui.sheet)
         self.assertEqual(self.calls, [])
 
-        # 抽屉打开时是模态的：点面板内标题空白处不关闭；点原底部 Tab 所在位置也只会落到抽屉选项，不会切页
+        # 抽屉打开时是模态的：点面板内标题空白处不关闭；点抽屉覆盖的其他位置也只会落到抽屉选项，不会切页
         self._tap(center(pet_main.RECTS["feed"]))
         self._tap((320, py + 26))
         self.assertEqual(self.ui.sheet, {"kind": "feed"})
         self.assertEqual(self.calls, [])
-        self._tap(center(pet_main.TAB_RECTS["tools"]))
+        self._tap((320, 453))  # 原底部 Tab 所在位置，现在被抽屉第二行盖住
         self._flush()
-        self.assertEqual(self.ui.view, "home", "抽屉面板盖住底部 Tab，点该区域不会切页")
+        self.assertEqual(self.ui.view, "home", "抽屉打开时点该区域不会切页")
         self.assertEqual((self.calls[-1]["op"], self.calls[-1].get("food")), ("feed", "cake"))
         self.assertIsNone(self.ui.sheet)
         self.calls.clear()
@@ -1831,36 +1895,36 @@ class HomeDrawerSheetTests(unittest.TestCase):
 
     def test_65_more_sheet_hidden_entries_and_sub_sheets(self):
         # 更多 → 拍照 / 识图 / 朗读
-        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(center(pet_main.RECTS["more_btn"]))
         self.assertEqual(self.ui.sheet, {"kind": "more"})
         self._tap(self._tile_center("more", "t_photo"))
         self._flush()
         self.assertEqual(self.calls[-1]["op"], "capture")
-        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(center(pet_main.RECTS["more_btn"]))
         self._tap(self._tile_center("more", "t_vision"))
         self._flush()
         self.assertEqual(self.calls[-1]["op"], "vision_start")
-        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(center(pet_main.RECTS["more_btn"]))
         self._tap(self._tile_center("more", "t_speak"))
         self._flush()
         self.assertEqual(self.calls[-1]["op"], "tts")
 
         # 更多 → 串门社交（二级抽屉原地切换）→ 送礼 / 串门 / 夸夸 / 一起玩
-        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(center(pet_main.RECTS["more_btn"]))
         self._tap(self._tile_center("more", "t_social"))
         self.assertEqual(self.ui.sheet, {"kind": "social"})
         self._tap(self._row_center("social", "social_gift"))
         self._flush()
         self.assertEqual((self.calls[-1]["op"], self.calls[-1]["kind"], self.calls[-1]["nuts"]), ("social", "gift", 10))
         for rid, sk in (("social_visit", "visit"), ("social_praise", "praise"), ("social_play", "play")):
-            self._tap(center(pet_main.RECTS["more"]))
+            self._tap(center(pet_main.RECTS["more_btn"]))
             self._tap(self._tile_center("more", "t_social"))
             self._tap(self._row_center("social", rid))
             self._flush()
             self.assertEqual((self.calls[-1]["op"], self.calls[-1]["kind"]), ("social", sk), rid)
 
         # 更多 → 委派对端（二级抽屉）→ 讲个笑话
-        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(center(pet_main.RECTS["more_btn"]))
         self._tap(self._tile_center("more", "t_delegate"))
         self.assertEqual(self.ui.sheet, {"kind": "delegate"})
         self._tap(self._row_center("delegate", "del_joke"))
@@ -1869,7 +1933,7 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertIn("笑话", self.calls[-1]["task"])
 
         # 更多 → 好友来信（空信箱渲染不崩、无「全部已读」）→ 有未读时点「全部已读」发 read_inbox 并回填 pet
-        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(center(pet_main.RECTS["more_btn"]))
         self._tap(self._tile_center("more", "t_inbox"))
         self.assertEqual(self.ui.sheet, {"kind": "inbox"})
         self.ui.render(preview_mock.MockImageModule.Image(640, 480))
@@ -1937,7 +2001,7 @@ class HomeDrawerSheetTests(unittest.TestCase):
             "play": ["玩耍", "贴贴 · 摸摸头", "捉光点", "找对端小伙伴玩"],
             "train": ["训练", "开始特训", "本领熟练度", "命令 Lv.3"],
             "sleep": ["睡觉", "盖被子睡觉", "叫醒果仔"],
-            "more": ["更多操作", "AI 设置", "远端配置", "拍照", "识图", "串门社交", "好友来信", "委派对端", "朗读"],
+            "more": ["更多操作", "AI 设置", "远端配置", "拍照", "识图", "串门社交", "好友来信", "委派对端", "朗读", "退出应用"],
             "social": ["串门社交", "去串门", "一起玩", "送松果礼", "夸夸对端"],
             "delegate": ["委派对端", "问问对端在干嘛", "让对端讲个笑话", "求一句鼓励"],
             "dossier": ["灵宠档案", "本领熟练度", "距进化", "换个名字", "初次贴贴"],
@@ -1959,16 +2023,17 @@ class HomeDrawerSheetTests(unittest.TestCase):
                 self.assertIn(want, joined, f"{kind} 抽屉应绘制「{want}」")
         self.ui.sheet = None
 
-        # 陪伴页本体渲染：4 个照顾键带当前数值副标题 + 「更多」+「档案」；旧静态信息/按钮不再直接堆在舞台上
+        # 陪伴页本体渲染（3.5 简化版）：Dock 4 个圆形照顾键 + 按住说话长条 + 右上「更多 / 档案」小胶囊 + 4 项状态条
         texts.clear()
         dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
         with mock.patch.object(pet_main, "draw_text", side_effect=spy_text):
             self.ui.render(dst)
         joined = "\n".join(texts)
-        for want in ("喂食", "饱食 70", "玩耍", "心情 80", "训练", "精力 60", "睡觉", "更多", "按住说话", "档案"):
+        for want in ("喂食", "玩耍", "训练", "睡觉", "更多", "按住说话", "档案",
+                     "饱食", "70", "心情", "80", "精力", "60", "亲密", "50"):
             self.assertIn(want, joined, f"陪伴页应绘制「{want}」")
-        for gone in ("拍照", "识图", "串门"):
-            self.assertNotIn(gone, texts, f"陪伴页不再直接摆「{gone}」按钮")
+        for gone in ("拍照", "识图", "串门", "EXP", "设备桥", "退出"):
+            self.assertNotIn(gone, texts, f"陪伴页不再直接摆「{gone}」")
         self.assertNotIn("全权限 Agent", texts, "舞台不再堆「全权限 Agent」静态胶囊")
         self.assertNotIn("距进化", texts, "舞台不再堆「距进化」静态文案")
         # 缓存路径下抽屉也要画出来（真机走 to_jpeg 画布缓存）
@@ -2029,7 +2094,7 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.ui.ai_info = {"configured": False, "enabled": True, "model": "MiniCPM5-1B", "endpoint": "https://api.modelbest.cn/v1"}
         self.stub_response = self._ai_begin_response()
         # 更多 → AI 设置（顶部整行入口）：未配置时自动请求生成二维码
-        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(center(pet_main.RECTS["more_btn"]))
         self.assertEqual(self.ui.sheet, {"kind": "more"})
         self._tap(self._row_center("more", "t_ai"))
         self.assertEqual(self.ui.sheet, {"kind": "ai"})
@@ -2140,7 +2205,7 @@ class HomeDrawerSheetTests(unittest.TestCase):
                                "registered": False, "online": False}
         self.stub_response = self._remote_begin_response()
         # 更多 → 远端配置：未配置时自动请求生成二维码
-        self._tap(center(pet_main.RECTS["more"]))
+        self._tap(center(pet_main.RECTS["more_btn"]))
         self.assertEqual(self.ui.sheet, {"kind": "more"})
         self._tap(self._row_center("more", "t_remote"))
         self.assertEqual(self.ui.sheet, {"kind": "remote"})
@@ -2383,8 +2448,8 @@ class RealtimeCallUITests(unittest.TestCase):
         self.assertTrue(self._wait(lambda: self.ui.call["state"] == "listening"))
         self.assertEqual(len(self._calls("call_start")), 1, "只发一次 call_start")
 
-        # 模态期间点底层 Tab 不切页，点静音只切开关
-        self._tap(_center(pet_main.TAB_RECTS["chat"]))
+        # 模态期间点底层滑动箭头不切页，点静音只切开关
+        self._tap(_center(pet_main.SWIPE_NEXT_RECT))
         self.assertEqual(self.ui.view, "home")
         self._tap(_center(pet_main.CALL_RECT_MUTE))
         self.assertTrue(self.ui.call["muted"])
@@ -2717,7 +2782,270 @@ class GrowthAndProactiveLifeUITests(unittest.TestCase):
                          "顶栏不再画经验百分比胶囊（收进档案）")
         for keep in ("果仔", "Lv.3", "松果崽"):
             self.assertIn(keep, texts)
+        # 3.5 顶栏瘦身：设备桥/退出大按钮已移出顶栏；EXP 也不再占状态条（经验改为舞台底缘细线）
+        for gone in ("设备桥", "退出", "EXP"):
+            self.assertNotIn(gone, texts, f"顶栏/状态条不应再出现「{gone}」")
+        # 状态条只剩 4 项四维
+        for keep in ("饱食", "心情", "精力", "亲密"):
+            self.assertIn(keep, texts)
+        self.assertLess(len(texts), 40, "陪伴页文字元素应明显少于旧版（旧版因 6 Tab + 大按钮超过 45 项）")
+
+
+class ScheduleUITests(unittest.TestCase):
+    """定时任务页：上次执行要看得见；后台不在时要明确提示（别让人以为任务丢了）。"""
+
+    def setUp(self):
+        self.ui = pet_main.PetApp()
+        self.ui.pet = {
+            "name": "果仔", "level": 3, "xp": 20, "xp_need": 80, "xp_ratio": 0.25,
+            "satiety": 70, "mood": 80, "energy": 60, "affection": 50, "nuts": 12,
+            "mood_face": "happy", "mood_label": "开心", "resting": False, "form": 1,
+            "stage_name": "松果崽", "top_skill": "社交 Lv.2", "skills": {}, "inbox": [],
+            "schedules": [], "custom_tools": [],
+        }
+        self.ui.bridge = {"peers": [], "link_online": False, "mode": "direct"}
+        self.ui.connected = True
+        self.ui.client.pet_action = lambda body, timeout=15.0: {"ok": True}
+        self.ui.client.pet_get = lambda path, timeout=3.0: {"ok": True}
+        self.ui.client.ensure_agent = lambda timeout=10.0: True
+
+    def _render_texts(self):
+        texts = []
+        orig = pet_main.draw_text
+
+        def spy(dst, x, y, text, color, font="pet16"):
+            texts.append(str(text))
+            return orig(dst, x, y, text, color, font)
+
+        dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
+        with mock.patch.object(pet_main, "draw_text", side_effect=spy):
+            self.ui.render(dst)
+        return texts
+
+    def test_88_schedule_line_shows_last_result(self):
+        now = time.time()
+        ok_txt = pet_main.describe_schedule_local(
+            {"kind": "daily", "time": "07:00", "next_ts": now + 3600, "enabled": True,
+             "last_ts": now - 600, "last_ok": True}, now=now)
+        self.assertIn("上次", ok_txt)
+        self.assertIn("成功", ok_txt)
+        bad_txt = pet_main.describe_schedule_local(
+            {"kind": "interval", "every_min": 30, "next_ts": now + 600, "enabled": True,
+             "last_ts": now - 60, "last_ok": False}, now=now)
+        self.assertIn("失败", bad_txt)
+        never_txt = pet_main.describe_schedule_local(
+            {"kind": "daily", "time": "07:00", "next_ts": now + 3600, "enabled": True}, now=now)
+        self.assertNotIn("上次", never_txt, "从没跑过的任务不该显示上次")
+
+    def test_89_schedule_view_renders_last_status_and_offline_warning(self):
+        now = time.time()
+        self.ui.pet["schedules"] = [
+            {"id": "sch_a", "title": "闹钟响啦", "kind": "daily", "time": "07:00", "enabled": True,
+             "next_ts": now + 3600, "last_ts": now - 600, "last_ok": True, "run_count": 1},
+            {"id": "sch_b", "title": "定时巡检", "kind": "interval", "every_min": 30, "enabled": True,
+             "next_ts": now + 60, "last_ts": now - 60, "last_ok": False, "run_count": 2},
+        ]
+        self.ui.view = "sched"
+        joined = "\n".join(self._render_texts())
+        self.assertIn("闹钟响啦", joined)
+        self.assertIn("上次", joined)
+        self.assertNotIn("后台 Agent 未运行", joined, "在线时不该报警")
+
+        self.ui.connected = False
+        joined_off = "\n".join(self._render_texts())
+        self.assertIn("后台 Agent 未运行", joined_off)
+        self.ui.connected = True
+
+
+class BusyClaimTests(unittest.TestCase):
+    """摄像头独占标记：上次被杀留下的残留不能把宠物永久挡在门外。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pineapet-busy-"))
+        self.busy = self.tmp / "busy"
+        self._orig = pet_main.BUSY_PATH
+        pet_main.BUSY_PATH = self.busy
+
+    def tearDown(self):
+        pet_main.BUSY_PATH = self._orig
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_90_stale_busy_is_taken_over(self):
+        self.busy.write_text("999999", encoding="utf-8")  # 早已不存在的进程
+        ui = pet_main.PetApp()
+        ui.claim_busy()
+        self.assertTrue(ui.busy_claimed)
+        self.assertEqual(self.busy.read_text(encoding="utf-8").strip(), str(os.getpid()))
+        ui.release_busy()
+        self.assertFalse(self.busy.exists())
+
+    def test_91_live_busy_still_blocks(self):
+        live = os.getppid() or 1  # 父进程一定还活着
+        self.busy.write_text(str(live), encoding="utf-8")
+        ui = pet_main.PetApp()
+        with self.assertRaises(pet_main.AppError):
+            ui.claim_busy()
+        self.assertFalse(ui.busy_claimed)
+        self.assertEqual(self.busy.read_text(encoding="utf-8").strip(), str(live), "别人的标记不能动")
 
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class SwipeNavigationTests(unittest.TestCase):
+    """3.5 小屏滑动分页：左右滑动切页、边界不循环、防误触、箭头辅助、滑动条渲染。"""
+
+    POINTS = {
+        "home": (580, 240),   # 舞台右侧留白（避开宠物身体与右上胶囊）
+        "chat": (320, 160),   # 对话气泡流
+        "live": (320, 200),   # 取景框
+        "tools": (320, 250),  # 列表与内建能力标题之间的空白
+        "sched": (320, 305),  # 任务卡与快捷添加之间的空白
+        "bridge": (320, 340), # 刷新按钮与结果卡之间的缝隙
+    }
+
+    def setUp(self):
+        self.ui = pet_main.PetApp()
+        self.ui.pet = {
+            "name": "果仔", "level": 3, "xp": 20, "xp_need": 80, "xp_ratio": 0.25,
+            "satiety": 70, "mood": 80, "energy": 60, "affection": 50, "nuts": 12,
+            "mood_face": "happy", "mood_label": "开心", "resting": False, "form": 1,
+            "stage_name": "松果崽", "top_skill": "社交 Lv.2", "skills": {}, "inbox": [],
+            "schedules": [], "custom_tools": [],
+        }
+        self.ui.bridge = {"peers": ["b"], "link_online": True, "mode": "direct"}
+        self.ui.connected = True
+        self.calls = []
+
+        def fake_action(body, timeout=15.0):
+            self.calls.append(dict(body))
+            return {"ok": True, "reply": "好耶", "message_id": "m-swipe"}
+
+        self.ui.client.pet_action = fake_action
+        self.ui.client.pet_get = lambda path, timeout=3.0: {"ok": True}
+        self.ui.client.ensure_agent = lambda timeout=10.0: True
+
+    def _swipe(self, x0, y0, x1, y1, release_xy=None):
+        """模拟真机：按下 → 按住期间多帧 track_touch → 松手。"""
+        self.ui.handle_touch(x0, y0, True, True, False)
+        self.ui.track_touch((x0 + x1) // 2, (y0 + y1) // 2, True)
+        self.ui.track_touch(x1, y1, True)
+        rx, ry = release_xy if release_xy is not None else (x1, y1)
+        self.ui.handle_touch(rx, ry, False, False, True)
+
+    def _swipe_next(self):
+        x, y = self.POINTS[self.ui.view]
+        self._swipe(x, y, x - 130, y)
+
+    def _swipe_prev(self):
+        x, y = self.POINTS[self.ui.view]
+        self._swipe(x, y, x + 130, y)
+
+    def _tap(self, xy):
+        x, y = xy
+        self.ui.handle_touch(x, y, False, True, False)
+        self.ui.handle_touch(x, y, False, False, True)
+
+    def test_92_swipe_order_boundaries_and_reverse(self):
+        from unittest import mock
+
+        self.assertEqual(self.ui.view, "home")
+        with mock.patch.object(pet_main, "M_CAMERA", None):
+            for expect in pet_main.PAGE_ORDER[1:]:
+                self._swipe_next()
+                self.assertEqual(self.ui.view, expect, f"左滑应依次进入 {expect}")
+                self.ui.swipe_lock_until = 0.0
+            # bridge 是最后一页，再左滑不循环
+            self._swipe_next()
+            self.assertEqual(self.ui.view, "bridge")
+            self.ui.swipe_lock_until = 0.0
+            # 右滑依次返回
+            for expect in reversed(pet_main.PAGE_ORDER[:-1]):
+                self._swipe_prev()
+                self.assertEqual(self.ui.view, expect, f"右滑应回到 {expect}")
+                self.ui.swipe_lock_until = 0.0
+        # 首页继续右滑不越界
+        self._swipe_prev()
+        self.assertEqual(self.ui.view, "home")
+        self.ui.swipe_lock_until = 0.0
+        # 长距离一划也只走一页
+        self._swipe(580, 240, 240, 240)
+        self.assertEqual(self.ui.view, "chat")
+
+    def test_93_swipe_thresholds_and_release_coordinate_fallback(self):
+        # 位移不足 56px 不翻页
+        self._swipe(580, 240, 540, 240)
+        self.assertEqual(self.ui.view, "home")
+        self.ui.swipe_lock_until = 0.0
+        # 纵向位移占优（|dx| <= 1.5|dy|）不翻页
+        self._swipe(580, 240, 460, 150)
+        self.assertEqual(self.ui.view, "home")
+        self.ui.swipe_lock_until = 0.0
+        # 按住超过 1.2s 视为长按，不翻页
+        self.ui.handle_touch(580, 240, True, True, False)
+        self.ui._swipe_from = (580, 240, time.monotonic() - 2.0)
+        self.ui.track_touch(440, 240, True)
+        self.ui.handle_touch(440, 240, False, False, True)
+        self.assertEqual(self.ui.view, "home")
+        self.ui.swipe_lock_until = 0.0
+        # 真机松手帧坐标可能归零/抖动：以按住期间 track_touch 记录的最后一帧为准
+        self._swipe(580, 240, 420, 240, release_xy=(0, 0))
+        self.assertEqual(self.ui.view, "chat")
+
+    def test_94_swipe_does_not_steal_button_taps_and_locks_200ms(self):
+        # 按下落在控件上（喂食圆键）：即便横向拖动也只触发控件（弹喂食抽屉），不切页
+        fx, fy = center(pet_main.RECTS["feed"])
+        self._swipe(fx, fy, fx - 130, fy)
+        self.assertEqual(self.ui.view, "home")
+        self.assertEqual(self.ui.sheet, {"kind": "feed"})
+        self.ui.sheet = None
+        # 按下落在宠物身体上 = 抚摸，不触发滑动
+        self.calls.clear()
+        self._swipe(320, 180, 190, 180)
+        self.assertEqual(self.ui.view, "home")
+        self.assertEqual([c["op"] for c in self.calls], ["pat"])
+        # 切页后 200ms 内屏蔽点按，防止抬手误触新页按钮
+        self.ui.chat_messages = [{"role": "user", "text": "保留", "ts": time.time()}]
+        self._swipe(580, 240, 420, 240)
+        self.assertEqual(self.ui.view, "chat")
+        self._tap(center(pet_main.RECTS["chat_clear"]))
+        self.assertEqual(len(self.ui.chat_messages), 1, "切页后 200ms 内点按应被屏蔽")
+        self.ui.swipe_lock_until = 0.0
+        self._tap(center(pet_main.RECTS["chat_clear"]))
+        self.assertEqual(self.ui.chat_messages, [], "防误触窗口过后按钮恢复正常")
+
+    def test_95_arrow_taps_and_swipe_bar_render(self):
+        from unittest import mock
+
+        # 首页点左箭头无效；点右箭头切下一页；点左箭头切回
+        self._tap(center(pet_main.SWIPE_PREV_RECT))
+        self.assertEqual(self.ui.view, "home")
+        self._tap(center(pet_main.SWIPE_NEXT_RECT))
+        self.assertEqual(self.ui.view, "chat")
+        self.ui.swipe_lock_until = 0.0
+        self._tap(center(pet_main.SWIPE_PREV_RECT))
+        self.assertEqual(self.ui.view, "home")
+        self.ui.swipe_lock_until = 0.0
+
+        texts = []
+        orig_draw_text = pet_main.draw_text
+
+        def spy_text(dst, x, y, text, color, font="pet16"):
+            texts.append(str(text))
+            return orig_draw_text(dst, x, y, text, color, font)
+
+        dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
+        with mock.patch.object(pet_main, "draw_text", spy_text):
+            self.ui.render(dst)
+        for want in ("‹", "›", "陪伴"):
+            self.assertIn(want, texts, "滑动指示条应画左右箭头与当前页名")
+        for gone in ("对话", "画面", "工具", "定时", "设备"):
+            self.assertNotIn(gone, texts, "底部只显示当前页名，不再平铺 6 个 Tab")
+        # 切到第 6 页「设备」后指示条当前页名同步更新
+        self.ui.view = "bridge"
+        texts.clear()
+        with mock.patch.object(pet_main, "draw_text", spy_text):
+            self.ui.render(dst)
+        self.assertIn("设备", texts)
+        self.assertNotIn("陪伴", texts)

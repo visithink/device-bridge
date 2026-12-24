@@ -171,8 +171,10 @@ def build_states(out_dir: Path):
     now = time.time()
     ui9 = pet_main.PetApp()
     ui9.pet = dict(base_pet, schedules=[
-        {"id": "s1", "title": "喝水", "kind": "daily", "time": "08:00", "enabled": True, "next_ts": now + 3600 * 8, "run_count": 2},
-        {"id": "s2", "title": "起来活动一下", "kind": "interval", "every_min": 30, "enabled": True, "next_ts": now + 1500, "run_count": 5},
+        {"id": "s1", "title": "喝水", "kind": "daily", "time": "08:00", "enabled": True, "next_ts": now + 3600 * 8,
+         "run_count": 2, "last_ts": now - 600, "last_ok": True, "last_result": "已提醒"},
+        {"id": "s2", "title": "起来活动一下", "kind": "interval", "every_min": 30, "enabled": True, "next_ts": now + 1500,
+         "run_count": 5, "last_ts": now - 120, "last_ok": False, "last_result": "云端暂不可用，只送到提醒"},
         {"id": "s3", "title": "收衣服", "kind": "once", "enabled": False, "next_ts": now + 300, "run_count": 0},
     ])
     ui9.bridge = dict(base_bridge)
@@ -334,6 +336,72 @@ def build_states(out_dir: Path):
     }
     ui24.sheet = {"kind": "remote"}
     cases.append(("24_sheet_remote_connected", ui24))
+
+    # 25. 3.4 主动生活：宠物自己溜达 + 说话（液态浮动 + 粒子）
+    ui25 = pet_main.PetApp()
+    ui25.pet = dict(base_pet, diary_count=4, streak=3, achievement_got=3, achievement_total=10)
+    ui25.bridge = dict(base_bridge)
+    ui25.connected = True
+    ui25._handle_event({"seq": 1, "type": "life", "act": "stroll", "face": "curious",
+                        "text": "我在这儿溜达一下，顺便看看主人在忙什么～", "reason": "idle"})
+    ui25.title = "松果灵宠"
+    cases.append(("25_home_proactive_life", ui25))
+
+    # 26. 3.4 档案 › 日记
+    ui26 = pet_main.PetApp()
+    ui26.pet = dict(base_pet, diary_count=4, streak=3, achievement_got=3, achievement_total=10)
+    ui26.bridge = dict(base_bridge)
+    ui26.connected = True
+    ui26.diary = [
+        {"day": "2026-12-23", "text": "今天主人摸了我三次头，还一起把购物车修好了，我很得意。", "stats": {"xp": 18}},
+        {"day": "2026-12-22", "text": "练了命令，学会看目录了，主人夸我聪明。", "stats": {"xp": 12}},
+        {"day": "2026-12-21", "text": "栗栗来串门，互相送了松果，交到第一个朋友。", "stats": {"xp": 9}},
+    ]
+    ui26.sheet = {"kind": "diary"}
+    cases.append(("26_sheet_diary", ui26))
+
+    # 27. 3.4 档案 › 成就
+    ui27 = pet_main.PetApp()
+    ui27.pet = dict(base_pet, diary_count=4, streak=3, achievement_got=3, achievement_total=10)
+    ui27.bridge = dict(base_bridge)
+    ui27.connected = True
+    ui27.achv = {"got": 3, "total": 6, "achievements": [
+        {"id": "care_50", "name": "被照顾 50 次", "desc": "累计照顾次数", "got": True, "cur": 50, "target": 50, "reward": 20},
+        {"id": "care_200", "name": "被照顾 200 次", "desc": "长期陪伴", "got": False, "cur": 84, "target": 200, "reward": 60},
+        {"id": "tasks_20", "name": "帮主人干 20 件活", "desc": "委派任务完成数", "got": True, "cur": 20, "target": 20, "reward": 30},
+        {"id": "xp_1000", "name": "累计 1000 EXP", "desc": "成长总量", "got": False, "cur": 320, "target": 1000, "reward": 80},
+        {"id": "diary_7", "name": "写满 7 篇日记", "desc": "每天一篇", "got": False, "cur": 4, "target": 7, "reward": 40},
+        {"id": "streak_3", "name": "连续陪伴 3 天", "desc": "不间断", "got": True, "cur": 3, "target": 3, "reward": 25},
+    ]}
+    ui27.sheet = {"kind": "achv"}
+    cases.append(("27_sheet_achv", ui27))
+
+    # 28. 3.4 档案 › 成长周报
+    ui28 = pet_main.PetApp()
+    ui28.pet = dict(base_pet, diary_count=4, streak=3, achievement_got=3, achievement_total=10)
+    ui28.bridge = dict(base_bridge)
+    ui28.connected = True
+    ui28.report = {
+        "ok": True, "days": 7, "xp": 214, "care": 26, "tasks": 7, "social": 4, "chats": 51,
+        "diary_days": 5, "active_days": 5, "streak": 3, "level": 4, "stage_name": "松果崽",
+        "total_xp": 512, "top_skill": "社交 Lv.4", "achievements": ["被照顾 50 次", "连续陪伴 3 天"],
+        "series": [{"day": f"2026-12-{17 + i:02d}", "xp": v} for i, v in enumerate([12, 30, 8, 44, 26, 51, 43])],
+    }
+    ui28.sheet = {"kind": "report"}
+    cases.append(("28_sheet_report", ui28))
+
+    # 29. 3.4 AI 抽屉里的「全链路自检」结果
+    ui29 = pet_main.PetApp()
+    ui29.pet = dict(base_pet)
+    ui29.bridge = dict(base_bridge)
+    ui29.connected = True
+    ui29.ai_info = {"configured": True, "enabled": True, "model": "deepseek-chat",
+                    "endpoint": "https://api.deepseek.com/v1", "note": ""}
+    ui29.sheet = {"kind": "ai"}
+    ui29.set_dialog("AI 全链路自检",
+                    "云端链路可用\n✅ 对话：收到回复（1.2s）\n✅ 朗读：合成成功（0.8s）\n✋ 识图：配置就绪，按需确认",
+                    "云端全通，随时能聊～")
+    cases.append(("29_ai_probe_result", ui29))
 
     imgs = []
     for name, u in cases:

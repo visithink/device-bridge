@@ -139,7 +139,7 @@ class TaskScheduleTests(unittest.TestCase):
             state=state,
             _execute_local_tool_safe=lambda *a, **k: {},
             _summarize_tool_result=lambda *a, **k: "",
-            chat_owner=lambda prompt: {"ok": True, "reply": "收到：" + prompt},
+            chat_owner=lambda prompt, wait_s=0.0, allow_reflex=True: {"ok": True, "reply": "收到：" + prompt},
             _last_reply="",
             _last_message_id="",
             emit=lambda *a, **k: None,
