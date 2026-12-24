@@ -40,7 +40,16 @@ from .pet_llm import (
 )
 from .pet_policy import classify_shell, redact_text, summarize_shell
 from .pet_realtime import RealtimeCall, wav16k_from_pcm
-from .pet_state import BUILTIN_TOOLS, SOCIAL_KINDS, PetState
+from .pet_state import (
+    BUILTIN_TOOLS,
+    SCENE_THEME_LABELS,
+    SCENE_THEMES,
+    SOCIAL_KINDS,
+    PetState,
+    normalize_scene_daypart,
+    normalize_scene_season,
+    normalize_scene_theme,
+)
 from .tools import current_context
 
 CARE_OPS = {"feed", "pat", "play", "train", "sleep", "wake"}
@@ -502,12 +511,137 @@ class PetEngine:
             self.emit("call_voice_skip", error=f"{type(exc).__name__}: {exc}"[:160])
             return ""
 
+    def _apply_play_scene(self, scene_action: str, base_reply: str) -> str:
+        """玩耍动作成功后同步场景互动：冬季堆雪人落盘并通知前台；春夏秋同步季节玩耍事件。"""
+        action = str(scene_action or "").strip().lower()
+        if action in ("snowman", "build_snowman"):
+            snap = self.state.build_snowman()
+            self.emit("scene", action="snowman", ts=snap["snowman"], theme=snap["theme"],
+                      text="滚呀滚，雪人堆好啦！就立在小路牌旁边～")
+            return base_reply + " 顺手在路牌旁堆了个雪人！"
+        if action in ("petals", "fireflies", "leaves", "butterflies"):
+            self.state.touch_scene_event(action)
+            self.emit("scene", action=action, theme=self.state.scene_snapshot()["theme"])
+        return base_reply
+
+    def _handle_scene_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        """3.6 场景控制：换主题/季节/时段、回自动、堆雪人/清雪人、打雪仗、季节玩耍。
+
+        可被 UI、实时通话与 Agent 本地工具调用；结果通过 scene 事件广播给前台。
+        """
+        action = str(body.get("action") or body.get("scene_action") or "").strip().lower()
+        if not action:
+            if body.get("theme") is not None:
+                action = "set_theme"
+            elif body.get("season") is not None or body.get("daypart") is not None:
+                action = "season"
+            else:
+                action = "status"
+
+        def _fail(reply: str) -> dict[str, Any]:
+            snap = self.state.scene_snapshot()
+            self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
+            return {"ok": False, "action": action, "reply": reply, "message_id": self._last_message_id,
+                    "scene": snap, "pending": self.pending_for_ui()}
+
+        def _ok(reply: str, snap: dict[str, Any], **extra: Any) -> dict[str, Any]:
+            self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
+            res = {"ok": True, "action": action, "reply": reply, "message_id": self._last_message_id,
+                   "scene": snap, "pending": self.pending_for_ui()}
+            res.update(extra)
+            return res
+
+        if action in ("status", "get"):
+            snap = self.state.scene_snapshot()
+            extra = "，还有一个雪人" if snap.get("snowman_visible") else ""
+            reply = f"现在是「{snap['label']}」场景{extra}。"
+            return _ok(reply, snap)
+
+        if action in ("set_theme", "theme", "auto", "reset"):
+            raw = "auto" if action in ("auto", "reset") else (body.get("theme") if body.get("theme") is not None else body.get("value"))
+            mapped = normalize_scene_theme(raw)
+            if mapped is None:
+                return _fail(f"没认出场景「{raw}」，可以说春天、夏天、秋天、冬天、白天、夜晚，或回自动。")
+            snap = self.state.set_scene_theme(mapped)
+            if snap is None:
+                return _fail("这个场景设置没生效，再说一次试试～")
+            if mapped == "auto":
+                text = f"场景回到自动啦，现在是「{snap['label']}」。"
+            else:
+                text = f"场景换成「{snap['label']}」啦～"
+            self.emit("scene", action="theme", theme=snap["theme"], override=snap["theme_override"], text=text)
+            return _ok(text, snap)
+
+        if action in ("season", "set_season", "daypart", "set_daypart"):
+            season_raw = body.get("season")
+            day_raw = body.get("daypart")
+            if season_raw is None and day_raw is None:
+                # 兼容 {"action":"season","value":"冬季"} 这种单值传法
+                val = str(body.get("value") or body.get("theme") or "").strip().lower()
+                if normalize_scene_season(val):
+                    season_raw = val
+                elif normalize_scene_daypart(val):
+                    day_raw = val
+            snap = self.state.set_scene_season(season_raw, day_raw)
+            if snap is None:
+                return _fail("季节或时段没认出来，支持春/夏/秋/冬与晨光/白天/黄昏/夜晚。")
+            text = f"场景换成「{snap['label']}」啦～"
+            self.emit("scene", action="theme", theme=snap["theme"], override=snap["theme_override"], text=text)
+            return _ok(text, snap)
+
+        if action in ("snowman", "build_snowman"):
+            before = self.state.scene_snapshot()["theme"]
+            snap = self.state.build_snowman()
+            switched = not before.startswith("winter_")
+            text = ("我把场景切到冬天，滚了两个雪球堆了个雪人！" if switched else "滚呀滚，雪人堆好啦！")
+            text += "它就在小路牌旁边，冬天期间会一直陪着我～"
+            if switched:
+                # 从春夏秋切到冬天时补发主题事件，前台才能把场景底板切到雪景并显示雪人
+                self.emit("scene", action="theme", theme=snap["theme"], override=snap["theme_override"],
+                          text=f"场景先切到「{snap['label']}」再堆雪人～")
+            self.emit("scene", action="snowman", ts=snap["snowman"], theme=snap["theme"], text=text)
+            return _ok(text, snap, theme_switched=switched)
+
+        if action in ("clear_snowman", "remove_snowman"):
+            snap = self.state.clear_snowman()
+            text = "雪人收起来啦，等下次下雪再堆一个～"
+            self.emit("scene", action="snowman_clear", theme=snap["theme"], text=text)
+            return _ok(text, snap)
+
+        if action in ("snowball", "play_snowball", "snowball_throw"):
+            peer = str(body.get("peer") or "").strip() or None
+            try:
+                res = self.social_out(peer=peer, kind="play", text="来打雪仗！", origin="owner")
+            except Exception as exc:  # noqa: BLE001 - 无对端/网络失败时降级本地投雪球
+                res = {"ok": False, "reply": f"{type(exc).__name__}: {exc}"[:120]}
+            sent = bool(res.get("ok"))
+            if sent:
+                who = str(res.get("peer_name") or res.get("peer") or peer or "对端小伙伴")[:12]
+                text = f"朝 {who} 扔出一个雪球：来打雪仗！"
+            else:
+                text = "对端小伙伴暂时没上线，我先对着雪人练练投雪球～"
+            snap = self.state.scene_snapshot()
+            self.state.touch_scene_event("snowball")
+            self.emit("scene", action="snowball", text=text, peer=peer or "", sent=sent)
+            return _ok(text, snap, sent=sent, social=res)
+
+        if action in ("petals", "fireflies", "leaves", "butterflies", "play"):
+            labels = {"petals": "追花瓣", "fireflies": "扑萤火虫", "leaves": "扫落叶", "butterflies": "追蝴蝶", "play": "玩耍"}
+            self.state.touch_scene_event(action)
+            snap = self.state.scene_snapshot()
+            text = f"看我来{labels.get(action, '玩耍')}！"
+            self.emit("scene", action=action, theme=snap["theme"], text=text)
+            return _ok(text, snap)
+
+        return _fail(f"不认识的场景动作：{action}")
+
     def _call_system_prompt(self) -> str:
         name = str(self.state.data.get("name") or "墩墩")
         return (
             f"你是部署在 MaixCAM2 开发板上的桌面电子宠物「{name}」，正在和主人实时语音通话。"
             "说话要短、口语化、自然，一次别超过两句；主人打断你时立刻停下听。"
             "你还能操作这块板子：看屏幕、拍照片、查系统、设定时提醒，需要时先用一句话说明再做。"
+            "你还能改变身边的季节场景（春天/夏天/秋天/冬天、白天/夜晚、回自动）、堆雪人、和对端小伙伴打雪仗，主人说这些时直接行动。"
         )
 
     def handle_action(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -558,13 +692,20 @@ class PetEngine:
         if op in CALL_OPS:
             return self._handle_call(op, body)
 
+        if op == "scene":
+            return self._handle_scene_action(body)
+
         if op in CARE_OPS:
             food = str(body.get("food") or "nut")
             res = self.state.care(op, food=food)
             self.emit("care", action=op, reply=res["text"], effect=res.get("effect") or {}, ok=res.get("ok"))
             reply = res["text"]
+            scene_action = str(body.get("scene_action") or "").strip().lower()
+            if res.get("ok") and op == "play" and scene_action:
+                reply = self._apply_play_scene(scene_action, reply)
             self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
-            return {"ok": bool(res.get("ok")), "reply": reply, "message_id": self._last_message_id, "care": res, "pending": self.pending_for_ui()}
+            return {"ok": bool(res.get("ok")), "reply": reply, "message_id": self._last_message_id,
+                    "care": res, "scene": self.state.scene_snapshot(), "pending": self.pending_for_ui()}
 
         if op == "chat":
             text = str(body.get("text") or "").strip()
@@ -1180,6 +1321,15 @@ class PetEngine:
                 return {"ok": True, "peer": target, "sys": result}
             return {"ok": True, "peer": target, "result": result}
 
+        if name == "pet_scene":
+            if not is_owner:
+                return {"ok": False, "code": "forbidden", "error": "只有本机主人可以改变宠物的场景和发起打雪仗。"}
+            act = str(params.get("action") or "status").strip().lower()
+            payload = dict(params)
+            payload["action"] = act
+            res = self._handle_scene_action(payload)
+            return dict(res, ok=bool(res.get("ok")), text=str(res.get("reply") or ""))
+
         if name == "pet_social":
             return self.social_out(
                 peer=str(params.get("peer") or "") or None,
@@ -1628,7 +1778,7 @@ class PetEngine:
                         f_trace, f_tools, f_work, f_photo,
                     )
             try:
-                nudged = False
+                nudge_count = 0
                 switched = False
                 stall = 0
                 recoveries = 0
@@ -1656,16 +1806,20 @@ class PetEngine:
                     if not calls:
                         reply = self._clean_reply(text)
                         if reply:
-                            # 校验：主人明确让做事，但模型只回了文字、没调用任何工具（口头答应/推脱），
-                            # 或只调过 board_apps(list) 却没接着 switch —— 给模型一次纠偏机会，仍不动手就如实采用其文字。
+                            # P2-1 系统级纠偏重试：主人明确让做事却只回文字、只调过 board_apps(list) 没 switch、
+                            # 空头承诺「我查一下」、条件句/查询句需要板子实时数据却 0 步、没调工具却声称「已经/检查了」。
+                            # 每种情况一轮只纠偏一次；仍不动手就如实采用其文字（声称已做的交给 _finish_turn 标 claim_mismatch）。
                             app_list_only = "board_apps" in tools_used and not switched
-                            can_nudge = is_owner and not nudged and (not tools_used or app_list_only)
-                            if can_nudge and self._looks_like_action_request(user_text):
-                                nudged = True
-                                hint = "若要切换应用，请调用 board_apps 并传 op=switch 和对应的 app_id。" if "board_apps" in tools_used else ""
-                                messages.append({"role": "assistant", "content": text[:800]})
-                                messages.append({"role": "user", "content": "【系统校验】你刚才只回复了文字，没有调用任何工具。" + hint + "如果主人的请求需要动手（定时提醒/打开应用/执行命令/查状态/拍照等），请立刻调用对应工具去执行，再按工具的真实结果回复；确实不需要工具就简短说明原因，绝不能声称已经完成。"})
-                                continue
+                            gap_tool = self._claim_tool_gap(reply, tools_used) if is_owner else ""
+                            can_nudge = is_owner and nudge_count < self.P2_MAX_NUDGES and (not tools_used or app_list_only or bool(gap_tool))
+                            if can_nudge:
+                                nudge_reason, nudge_hint = self._nudge_reason(user_text, reply, tools_used, switched, gap_tool)
+                                if nudge_reason:
+                                    nudge_count += 1
+                                    head = "【系统校验】" if nudge_count == 1 else "【系统校验·最后一次】这是第二次提醒：不要再只回复文字解释或承诺，下一条回复必须直接发出对应的工具调用（tool_call）。"
+                                    messages.append({"role": "assistant", "content": text[:800]})
+                                    messages.append({"role": "user", "content": f"{head}{nudge_reason}{nudge_hint}"})
+                                    continue
                             stop_reason = "reply"
                             self._turn_stats["stop_reason"] = stop_reason
                             return self._finish_turn(user_text, reply, origin, record_owner_history, mode, trace, tools_used, work_ok, photo_taken)
@@ -1930,6 +2084,91 @@ class PetEngine:
             return False
         return bool(self.ACTION_REQUEST_RE.search(t))
 
+    # P2-1 纠偏重试：模型没调工具时补抓三类「光说不练」
+    # ① 空头承诺：整句只是「我查一下 / 马上执行 / 抱歉…现在立刻去查」这类短句，没有任何数字/结果
+    PROMISE_ONLY_RE = re.compile(
+        r"^(?:(?:抱歉|对不起|不好意思)[^。！!\n]{0,20}[。！!，,]?\s*)?"
+        r"(?:好[的哒呀吧]?[，,！!。]?\s*)?"
+        r"(?:我)?(?:现在)?(?:这就|马上|立刻|现在马上|现在立刻|先)?(?:就)?(?:去|来)?(?:帮你)?"
+        r"(?:查|看看?|读|执行|运行|检查|试|调|处理|确认|动手|办)(?:一下|看|查|下)?"
+    )
+    # ② 需要板子实时数据 / 文件的请求（即使带「吗/多少/如果/否则」等疑问或条件词，0 步也不能凭印象答）
+    LIVE_DATA_RE = re.compile(
+        r"(磁盘|剩余空间|内存|温度|多少度|几度|CPU|IP\s*(?:地址|是|多少)|进程|系统状态|补光灯|摄像头|文件|目录|路径"
+        r"|哪些应用|应用列表|/(?:[\w.-]+/)*[\w.-]+)",
+        re.I,
+    )
+    # ③ 回复里宣称操作了某外设/定时，但那一轮根本没调对应工具（真云 #30：只查了温度却说「补光灯闪三下」）
+    # 只抓「已经做了」的完成式；提议/反问（要不要我帮你拍张照？）和状态播报（补光灯已关闭）不算
+    CLAIM_TOOL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+        ("board_led", re.compile(
+            r"(?:补光灯|灯)[^，。！？\n]{0,4}(?:闪了|闪[0-9一二三四五六七八九十]+|打开了|关掉了|关闭了|点亮了|熄灭了)"
+            r"|(?:已经|已|帮你|给你)(?:把|让)?(?:补光灯|灯)[^，。！？\n]{0,4}(?:打开|关掉|关闭|闪|点亮|熄灭)"
+        )),
+        ("board_camera", re.compile(
+            r"(?:已经|已|帮你|给你)?拍(?:好|完|了)(?:一)?(?:张)?(?:照|照片)|(?:照片|照)(?:已经|已)?拍(?:好|完|了)"
+        )),
+        ("pet_schedule", re.compile(r"(?:设好|设了|定好|定了|设置好|设置|添加)[^，。！？\n]{0,8}(?:提醒|闹钟|定时)")),
+        ("pet_scene", re.compile(
+            r"(?:堆好|堆了|堆出|建好|做好)[^，。！？\n]{0,6}雪人|雪人[^，。！？\n]{0,4}(?:堆好|立起来)"
+            r"|(?:场景|季节|背景)[^，。！？\n]{0,6}(?:换成|变成|切到|切换到)"
+            r"|(?:换|切换)(?:成|到)[^，。！？\n]{0,4}(?:春|夏|秋|冬|白天|夜晚|早上|晚上)"
+        )),
+    )
+    CLAIM_QUESTION_GUARD = re.compile(r"[?？]|要不要|需要我|要我|想不想|是否|可以帮|我可以|要帮你|要我帮")
+    # P2-1 纠偏重试：同一轮最多提醒 2 次（第二次语气更硬，要求直接发 tool_call）
+    P2_MAX_NUDGES = 2
+
+    def _claim_tool_gap(self, reply: str, tools_used: list[str]) -> str:
+        r = str(reply or "")
+        if not r or self.CLAIM_QUESTION_GUARD.search(r):
+            return ""
+        for tool, pat in self.CLAIM_TOOL_RULES:
+            if tool not in tools_used and pat.search(r):
+                return tool
+        return ""
+
+    def _looks_like_promise_only(self, reply: str) -> bool:
+        r = re.sub(r"\s+", "", str(reply or ""))
+        if not r or len(r) > 64:
+            return False
+        if re.search(r"\d", r):
+            return False
+        return bool(self.PROMISE_ONLY_RE.match(r))
+
+    def _needs_live_tool(self, text: str) -> bool:
+        t = str(text or "").strip()
+        return bool(t) and len(t) <= 240 and bool(self.LIVE_DATA_RE.search(t))
+
+    def _nudge_reason(self, user_text: str, reply: str, tools_used: list[str], switched: bool, gap_tool: str = "") -> tuple[str, str]:
+        """返回 (纠偏原因, 追加提示)；空串表示不该纠偏（普通闲聊）。"""
+        if "board_apps" in tools_used and not switched:
+            return ("你已经查到了应用列表，但还没帮主人切换。",
+                    "若要切换应用，请调用 board_apps 并传 op=switch 和对应的 app_id。")
+        if gap_tool:
+            label = {"board_led": "补光灯", "board_camera": "拍照", "pet_schedule": "定时提醒", "pet_scene": "场景互动"}.get(gap_tool, gap_tool)
+            example = {"board_led": "（例如 on=true/on=false，或 blink=3）", "board_camera": "（例如 width=320, quality=75）",
+                       "pet_schedule": "（例如 action=add, kind=daily, time=07:00, text=提醒内容）",
+                       "pet_scene": "（例如 action=snowman 堆雪人，或 action=season, season=spring 换春天，或 action=snowball 打雪仗）"}.get(gap_tool, "")
+            return (f"你的回复里说已经操作了{label}，但这一轮没有调用 {gap_tool}，不能声称已经做了。",
+                    f"请立刻调用 {gap_tool} {example} 真正执行，再按工具返回的真实结果回复；如果做不到，就如实说不做。")
+        if tools_used:
+            return ("", "")
+        common = ("如果主人的请求需要动手（定时提醒/打开应用/执行命令/查状态/读文件/拍照等），请立刻调用对应工具去执行，"
+                  "再按工具的真实结果回复；确实不需要工具就简短说明原因，绝不能声称已经完成。")
+        if self.CLAIM_DONE_RE.search(reply or ""):
+            return ("你刚才在回复里说已经做了/检查过了，但这一轮一个工具都没调用。", common)
+        if self._looks_like_promise_only(reply):
+            return ("你刚才只说了“马上去查/去做”，但这一轮没有调用任何工具，光用文字承诺没有用。", common)
+        if self._needs_live_tool(user_text):
+            return ("主人的请求需要板子上的实时数据或文件（温度、内存、磁盘、IP、进程、文件等），"
+                    "但你还没调用任何工具，不能凭印象给数字或结论。",
+                    "请先调用对应工具（board_sys / board_shell / board_process / board_fs / board_led / board_camera 等）"
+                    "拿到本次真实结果，再根据结果回答；如果做不了，就如实说没做到。")
+        if self._looks_like_action_request(user_text):
+            return ("你刚才只回复了文字，没有调用任何工具。", common)
+        return ("", "")
+
     @classmethod
     def _apps_overview_text(cls, apps: list[dict[str, Any]], limit: int = 8) -> str:
         labels: list[str] = []
@@ -2036,6 +2275,108 @@ class PetEngine:
             reply = f"好，正在打开「{hit_label}」～" if res.get("ok") else str(res.get("error") or "切换失败")
             return reply, trace, tools, bool(res.get("ok")), False, "reflex"
 
+        def _scene_call(action: str, **payload: Any) -> dict[str, Any]:
+            tools.append("scene")
+            self.emit("tool_start", tool="scene", args_summary=str(action), origin=origin)
+            res = self._handle_scene_action(dict(payload, action=action))
+            trace.append({"tool": "scene", "ok": bool(res.get("ok")), "summary": str(action)})
+            self.emit("tool_done", tool="scene", ok=bool(res.get("ok")), summary=str(action))
+            return res
+
+        def _scene_intent():
+            """3.6 动态场景确定性快车道：堆雪人/打雪仗/下雪/换季节·时段/回自动/查当前场景。
+
+            仅主人语音（及文本输入）生效；规则明确、离线也能执行，避免模型口头答应却不动手。
+            """
+            if origin != "owner" or not t:
+                return None
+            low = t.strip().lower()
+            # 查当前场景
+            if re.search(r"(现在|当前|目前|这会儿).{0,5}(什么|啥|哪个).{0,4}(场景|季节|主题|画面)|(场景|季节|主题).{0,4}(是什么|是啥|是哪个|现在是什么)", low):
+                res = _scene_call("status")
+                return res.get("reply") or "", trace, tools, False, False, "reflex"
+            # 询问/教学类句子交给大模型解释，不直接执行
+            if re.search(r"(怎么|如何|为什么|为啥|教程|步骤|教我|什么意思|啥意思|吗[？?]?$)", low):
+                return None
+            # 收起雪人（先于堆雪人判断，避免「拆雪人」被当成堆雪人）
+            if re.search(r"(收|清|拆|移除|弄走|毁掉|搬走).{0,4}雪人", low):
+                res = _scene_call("clear_snowman")
+                return res.get("reply") or "", trace, tools, False, False, "reflex"
+            # 堆雪人
+            if re.search(r"(堆|建|造|做|弄|捏|滚|搭).{0,6}雪人|雪人.{0,3}(堆|建|造|做|弄|捏)|^雪人$", low):
+                res = _scene_call("snowman")
+                return res.get("reply") or "", trace, tools, False, False, "reflex"
+            # 打雪仗（联机 play 通道；无对端时本地降级）
+            if re.search(r"(打|扔|丢|开|玩).{0,4}雪仗|雪仗", low):
+                res = _scene_call("snowball")
+                return res.get("reply") or "", trace, tools, False, False, "reflex"
+            # 季节玩耍
+            play_scene = ""
+            if re.search(r"(追|玩).{0,3}花瓣|樱花雨|花瓣雨", low):
+                play_scene = "petals"
+            elif re.search(r"(扑|捉|追|看).{0,3}萤火虫", low):
+                play_scene = "fireflies"
+            elif re.search(r"(扫|踩|玩).{0,3}落叶|落叶堆", low):
+                play_scene = "leaves"
+            elif re.search(r"追.{0,2}蝴蝶", low):
+                play_scene = "butterflies"
+            if play_scene:
+                res = _scene_call(play_scene)
+                return res.get("reply") or "", trace, tools, False, False, "reflex"
+            # 回自动（跟随真实时间）
+            if re.search(r"(场景|背景|季节|主题|画面|天气).{0,5}(自动|跟着时间|随时间|恢复|重置)|回(到)?自动|自动(场景|背景|季节|主题|模式)", low):
+                res = _scene_call("set_theme", theme="auto")
+                return res.get("reply") or "", trace, tools, False, False, "reflex"
+            season_words = (
+                ("春天", "spring"), ("春季", "spring"), ("春意", "spring"),
+                ("夏天", "summer"), ("夏季", "summer"), ("夏日", "summer"),
+                ("秋天", "autumn"), ("秋季", "autumn"), ("金秋", "autumn"),
+                ("冬天", "winter"), ("冬季", "winter"), ("寒冬", "winter"),
+            )
+            day_words = (
+                ("清晨", "morning"), ("早晨", "morning"), ("早上", "morning"), ("晨光", "morning"), ("黎明", "morning"),
+                ("上午", "day"), ("中午", "day"), ("下午", "day"), ("白天", "day"), ("大白天", "day"),
+                ("黄昏", "dusk"), ("傍晚", "dusk"), ("夕阳", "dusk"), ("晚霞", "dusk"),
+                ("深夜", "night"), ("晚上", "night"), ("夜晚", "night"), ("夜里", "night"), ("夜景", "night"), ("星空", "night"),
+            )
+            season = ""
+            for w, key in season_words:
+                if w in low:
+                    season = key
+                    break
+            if not season and re.search(r"[春夏秋冬]", low) and re.search(r"(换|切换|变成|变回|改成|改到|回到|调到|调成|场景|背景|季节|主题|世界)", low):
+                for ch, key in (("春", "spring"), ("夏", "summer"), ("秋", "autumn"), ("冬", "winter")):
+                    if ch in low:
+                        season = key
+                        break
+            daypart = ""
+            for w, key in day_words:
+                if w in low:
+                    daypart = key
+                    break
+            # 下雪 / 飘雪：切到当前季节时段对应的冬天；已在冬天则只提示
+            if re.search(r"(下雪|飘雪|下大雪|雪花飘飘)", low):
+                snap = self.state.scene_snapshot()
+                if not str(snap.get("theme") or "").startswith("winter_"):
+                    res = _scene_call("season", season="winter")
+                    return res.get("reply") or "", trace, tools, False, False, "reflex"
+                self.emit("scene", action="theme", theme=snap["theme"], override=snap.get("theme_override") or "",
+                          text="外面正下着雪呢，看雪花一片片飘～")
+                return ("外面正下着雪呢，看雪花一片片飘～", trace, tools, False, False, "reflex")
+            scene_ctx = bool(re.search(r"(换|切换|变成|变回|变个|改成|改到|回到|调到|调成|设成|弄成|来个|来点|场景|背景|季节|主题|世界|外面)", low))
+            exact_season = bool(re.fullmatch(r"[春夏秋冬](天|季)?[吧呀啊嘛]?[!！~～]?", t.strip()))
+            if (season or daypart) and (scene_ctx or exact_season):
+                if not season and not scene_ctx:
+                    return None
+                payload: dict[str, Any] = {"action": "season"}
+                if season:
+                    payload["season"] = season
+                if daypart:
+                    payload["daypart"] = daypart
+                res = _scene_call(**payload)
+                return res.get("reply") or "", trace, tools, False, False, "reflex"
+            return None
+
         def _quick_device_intent():
             """确定性快车道②：板子实时状态 / 进程 / 补光灯 / 拍照 / 记忆。
 
@@ -2045,6 +2386,9 @@ class PetEngine:
             """
             if re.search(r"(如果|要是|超过|高于|低于|否则|先.*再)", t):
                 return None
+            scene_res = _scene_intent()
+            if scene_res is not None:
+                return scene_res
             if re.search(r"(系统状态|CPU|cpu|内存|温度|多少度|几度|热不热|多热|磁盘|剩余空间|IP|网络地址|占用情况)", t, re.I):
                 res = run("board_sys", {"op": "info"})
                 return self._summarize_tool_result("board_sys", res), trace, tools, True, False, "reflex"
@@ -2177,6 +2521,10 @@ class PetEngine:
 
         # 3.5 确定性快车道（LLM 在线时由 _run_brain 优先调用）：只处理规则最明确、最怕模型「口头答应却不动手」的高频诉求。
         if quick_only:
+            # 3.6 场景指令必须先于应用切换：「切换到春天」不能被当成打开名叫「春天」的应用
+            scene_res = _scene_intent()
+            if scene_res is not None:
+                return scene_res
             res = _apps_intent()
             if res is not None:
                 return res
@@ -2249,6 +2597,10 @@ class PetEngine:
         if re.search(r"(系统状态|CPU|cpu|内存|温度|多少度|几度|热不热|多热|磁盘|剩余空间|IP|网络地址|占用情况)", t, re.I):
             res = run("board_sys", {"op": "info"})
             return self._summarize_tool_result("board_sys", res), trace, tools, True, False, "reflex"
+        # 3.6 场景快车道：堆雪人 / 打雪仗 / 下雪 / 换季节·时段 / 回自动（先于应用切换，避免「切换到春天」被当成打开应用）
+        scene_res = _scene_intent()
+        if scene_res is not None:
+            return scene_res
         apps_res = _apps_intent()
         if apps_res is not None:
             return apps_res

@@ -1,7 +1,7 @@
 id: pineapet
 name: PineaPet
 name[zh]: 松果灵宠
-version: 3.5.1
+version: 3.6.0
 icon: icon.png
 author: PineaCAM Pet
 desc: Growing desktop pet agent with built-in DeviceBridge (swipe-to-page 6 views with no bottom tab bar, full-stage night forest glade scene, large 340px stage with floating care dock, proactive life loop, diary, achievements, weekly report, AI call, scheduled tasks)

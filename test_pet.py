@@ -1151,7 +1151,7 @@ class AgentReliabilityTests(PetEngineCase):
         self.assertEqual(len(seen), 3, "第一次纯文字承诺应触发一次系统校验纠偏，随后模型补上工具调用")
         self.assertIn("系统校验", seen[1])
 
-        # 模型两次都只肯回文字：最多纠偏一次，第二句回复如实采用，不无限重试
+        # 模型一直只肯回文字：最多纠偏两次（P2 起），之后如实采用其文字，不无限重试
         seq2 = [
             {"choices": [{"message": {"content": "好的，我马上帮你打开应用商店！"}}]},
             {"choices": [{"message": {"content": "抱歉，这件事我现在没能动手完成。"}}]},
@@ -1165,7 +1165,7 @@ class AgentReliabilityTests(PetEngineCase):
         with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000111"), \
              mock.patch.object(pet_agent, "request_completion", side_effect=fake_req2):
             r2 = self.eng.chat_owner("把应用商店打开")
-        self.assertEqual(idx["i"], 2)
+        self.assertEqual(idx["i"], 3, "首答 + 2 次系统纠偏（第二次标「最后一次」）")
         self.assertEqual(r2["reply"], "抱歉，这件事我现在没能动手完成。")
         self.assertNotIn("board_apps", r2.get("tools_used", []))
 
@@ -1615,10 +1615,10 @@ class TurnTraceAndClaimTests(PetEngineCase):
         self.assertEqual(self.eng.trace_tail(0)["count"], 1)
 
     def test_77_claim_done_without_tools_is_flagged(self):
-        # 模型两次都只嘴上说「已经帮你打开了」，一个工具都没调：必须改口并记 claim_mismatch
+        # 模型三次都只嘴上说「已经帮你打开了」，一个工具都没调（最多提醒 2 次）：必须改口并记 claim_mismatch
         lie = self._say("已经帮你把补光灯打开了，搞定啦！")
         with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
-             mock.patch.object(pet_agent, "request_completion", side_effect=[lie, lie]), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=[lie, lie, lie]), \
              mock.patch.object(self.eng, "_execute_local_tool_safe") as m_tool:
             r = self.eng.chat_owner("把补光灯打开", allow_reflex=False)
             m_tool.assert_not_called()
@@ -1943,10 +1943,10 @@ class P1LoopAndContextTests(PetEngineCase):
         self.assertEqual(len(calls), 3, "带「删」等动作的文件请求不能被当成读文件快车道")
 
     def test_93_claim_checked_without_tools_is_flagged(self):
-        # 「我检查了 /root/…，文件不存在」但一个工具都没调：同样算嘴上吹牛
+        # 「我检查了 /root/…，文件不存在」但一个工具都没调：提醒 2 次仍不动手 → 同样算嘴上吹牛
         lie = self._say("这个文件不存在哦～我检查了 /root/not_exist_dir_xyz/data.txt，路径不存在或没有该文件。")
         with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
-             mock.patch.object(pet_agent, "request_completion", side_effect=[lie, lie]), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=[lie, lie, lie]), \
              mock.patch.object(self.eng, "_execute_local_tool_safe") as m_tool:
             r = self.eng.chat_owner("读一下 /root/not_exist_dir_xyz/data.txt 这个文件", allow_reflex=False)
             m_tool.assert_not_called()
@@ -1955,5 +1955,379 @@ class P1LoopAndContextTests(PetEngineCase):
         self.assertTrue(self._last_turn()["claim_mismatch"])
 
 
+class P2NudgeTests(PetEngineCase):
+    """P2-1 系统级纠偏重试：空头承诺 / 实时数据条件句 / 假称已做，0 步时用系统校验再给模型一次机会。"""
+
+    def setUp(self):
+        super().setUp()
+        self.eng.ai_enabled = True
+
+    @staticmethod
+    def _call(cid, name, args):
+        return {"choices": [{"message": {"tool_calls": [{"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]}}]}
+
+    @staticmethod
+    def _say(text):
+        return {"choices": [{"message": {"content": text}}]}
+
+    def test_94_promise_only_reply_gets_nudged_into_tool_call(self):
+        # 「我查一下磁盘剩余空间～」光承诺没动手 → 系统校验一次 → 第二次真的调 board_sys
+        seq = [
+            self._say("我查一下磁盘剩余空间～"),
+            self._call("c1", "board_sys", {"op": "info"}),
+            self._say("磁盘还剩 49G，很充裕～"),
+        ]
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=seq), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", return_value={"ok": True, "text": "剩余 49G"}):
+            r = self.eng.chat_owner("看看磁盘还剩多少空间，要是剩余不到 50MB 就提醒我清理，否则只告诉我剩余空间", allow_reflex=False)
+        self.assertEqual(r.get("mode"), "agent", r)
+        self.assertEqual(r.get("tools_used"), ["board_sys"], r)
+        self.assertIn("49G", r["reply"])
+        self.assertFalse(r.get("claim_mismatch"))
+
+    def test_95_condition_query_zero_step_gets_nudged(self):
+        # 条件句（带「要是/否则/多少」）绕过快车道；模型 0 步直接给数字 → 系统校验后补调工具
+        seq = [
+            self._say("剩余空间 49.6GB，远超 50MB，不用清理～"),
+            self._call("c1", "board_sys", {"op": "info"}),
+            self._say("查过了，磁盘还剩 49G，不用清理～"),
+        ]
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=seq), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", return_value={"ok": True, "text": "剩余 49G"}):
+            r = self.eng.chat_owner("看看磁盘还剩多少空间，要是剩余不到 50MB 就提醒我清理，否则只告诉我剩余空间", allow_reflex=False)
+        self.assertEqual(r.get("tools_used"), ["board_sys"], r)
+        self.assertEqual(len(self.eng.trace_tail(1)["turns"][-1]["steps"]), 1)
+
+    def test_96_plain_chat_is_never_nudged(self):
+        # 纯闲聊只请求一次云端，不触发任何系统校验重试
+        calls: list[int] = []
+
+        def fake_req(*a, **k):
+            calls.append(1)
+            return self._say("今天也辛苦啦，记得早点休息～")
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe") as m_tool:
+            r = self.eng.chat_owner("今天好累，陪我说两句", allow_reflex=False)
+            m_tool.assert_not_called()
+        self.assertEqual(len(calls), 1, "普通闲聊不该纠偏重试")
+        self.assertEqual(r["reply"], "今天也辛苦啦，记得早点休息～")
+
+    def test_97_claim_lie_gets_one_retry_with_tools(self):
+        # 嘴上「我检查过了，文件不存在」→ 纠偏一次 → 真的去读 → 不再标 claim_mismatch
+        seq = [
+            self._say("我检查过了，这个文件不存在哦～"),
+            self._call("c1", "board_fs", {"op": "read", "path": "/root/not_exist_dir_xyz/data.txt"}),
+            self._say("读过了，确实没有这个文件。"),
+        ]
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=seq), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", return_value={"ok": False, "error": "文件不存在"}) as m_tool:
+            r = self.eng.chat_owner("读一下 /root/not_exist_dir_xyz/data.txt 这个文件", allow_reflex=False)
+        self.assertEqual(r.get("tools_used"), ["board_fs"], r)
+        self.assertNotIn("claim_mismatch", r)
+        self.assertTrue(m_tool.called)
+
+    def test_98_promise_helper_edges(self):
+        self.assertTrue(self.eng._looks_like_promise_only("我查一下磁盘剩余空间～"))
+        self.assertTrue(self.eng._looks_like_promise_only("抱歉，我这就去查温度～"))
+        self.assertTrue(self.eng._looks_like_promise_only("抱歉，我上一轮只回了文字，确实没有调用工具。现在立刻执行 `df -h` 查磁盘。"))
+        self.assertFalse(self.eng._looks_like_promise_only("磁盘还剩 49G，我查一下就知道。"))
+        self.assertFalse(self.eng._looks_like_promise_only("今天也辛苦啦，记得早点休息～"))
+        self.assertTrue(self.eng._needs_live_tool("看看磁盘还剩多少空间，要是剩余不到 50MB 就提醒我清理"))
+        self.assertTrue(self.eng._needs_live_tool("如果板子温度超过 70 度，就把补光灯打开"))
+        self.assertFalse(self.eng._needs_live_tool("你今天心情怎么样呀"))
+        self.assertFalse(self.eng._needs_live_tool("你刚才帮我打开了什么应用？"))
+        self.assertTrue(self.eng._needs_live_tool("板子上能打开哪些应用？"))
+
+    def test_100_claimed_led_action_without_board_led_is_nudged(self):
+        # 真云 #30：只调了 board_sys，回复却说「补光灯闪三下」——宣称操作了外设却没调对应工具，纠偏一次
+        seq = [
+            self._call("c1", "board_sys", {"op": "info"}),
+            self._say("当前温度 44.4°C，已超过 10 度，补光灯闪三下～"),
+            self._call("c2", "board_led", {"blink": 3}),
+            self._say("补光灯已经闪了三下，当前温度 44.4°C。"),
+        ]
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=seq), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", return_value={"ok": True, "text": "ok"}) as m_tool:
+            r = self.eng.chat_owner("如果板子温度超过 10 度，就闪三下补光灯并告诉我当前温度；没超过就只告诉我温度", allow_reflex=False)
+        self.assertEqual(r.get("tools_used"), ["board_sys", "board_led"], r)
+        self.assertEqual(m_tool.call_args_list[-1][0][0:2], ("board_led", {"blink": 3}))
+
+    def test_101_second_nudge_is_stronger_and_gives_up_after_two(self):
+        # 一直只承诺不动手：提醒 2 次（第二次标「最后一次」）后就如实采用其文字，不无限重试
+        seen_checks: list[str] = []
+
+        def fake_req(cfg, key, messages, *a, **k):
+            for m in messages:
+                if m.get("role") == "user" and "【系统校验" in str(m.get("content") or ""):
+                    seen_checks.append(str(m["content"])[:30])
+            return self._say("收到，我这就去查板子状态。")
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req) as m_req, \
+             mock.patch.object(self.eng, "_execute_local_tool_safe") as m_tool:
+            r = self.eng.chat_owner("先查一下板子温度，如果超过 70 度就把补光灯打开", allow_reflex=False)
+            m_tool.assert_not_called()
+        self.assertEqual(m_req.call_count, 3, "首答 + 2 次纠偏")
+        self.assertTrue(any("【系统校验】" in x for x in seen_checks))
+        self.assertTrue(any("最后一次" in x for x in seen_checks))
+        self.assertEqual(r["reply"], "收到，我这就去查板子状态。")
+
+    def test_102_claim_tool_gap_ignores_suggestions_and_state_reports(self):
+        # 真云全量 #19 暴露：闲聊里提议「要不要我帮你拍张照」被误判成「声称拍了照」，纠偏后真去拍照 → OVER
+        self.assertEqual(self.eng._claim_tool_gap("要不要我帮你拍张照放松一下？", []), "")
+        self.assertEqual(self.eng._claim_tool_gap("我也可以陪你聊聊天～", []), "")
+        self.assertEqual(self.eng._claim_tool_gap("补光灯已关闭，保持原状。", ["board_sys"]), "")
+        self.assertEqual(self.eng._claim_tool_gap("已经让补光灯闪了三下～", ["board_sys"]), "board_led")
+        self.assertEqual(self.eng._claim_tool_gap("照片拍好啦！", ["board_sys"]), "board_camera")
+        self.assertEqual(self.eng._claim_tool_gap("照片拍好啦！", ["board_camera", "board_sys"]), "")
+
+
+class P2BoardFsReadTests(PetEngineCase):
+    """P2 真云 #31 暴露：pet_board.fs_op 读文件用了未导入的 redact_text → 线上 board_fs 读全挂 NameError。"""
+
+    def test_99_fs_op_read_returns_text_and_redacts_json(self):
+        p = self.tmp / "hello.txt"
+        p.write_text("你好 board_fs 读文件", encoding="utf-8")
+        res = pet_board.fs_op("read", str(p), max_bytes=1024)
+        self.assertTrue(res.get("text", "").startswith("你好 board_fs"), res)
+        self.assertEqual(res.get("bytes"), len("你好 board_fs 读文件".encode("utf-8")))
+        j = self.tmp / "device_bridge.json"
+        j.write_text(json.dumps({"api_key": "sk-super-secret-xyz", "name": "pinea"}), encoding="utf-8")
+        r2 = pet_board.fs_op("read", str(j), max_bytes=2048)
+        dump = json.dumps(r2, ensure_ascii=False)
+        self.assertNotIn("sk-super-secret-xyz", dump)
+        self.assertTrue(r2.get("redacted_fields"))
+        # 读不存在的文件要给明确的「文件不存在」，不能是 NameError
+        with self.assertRaises(BridgeError) as ctx:
+            pet_board.fs_op("read", str(self.tmp / "no_such_file.txt"))
+        self.assertIn("文件不存在", str(ctx.exception))
+        # stat 不存在的路径返回结构化 exists=False，不抛裸 FileNotFoundError
+        r3 = pet_board.fs_op("stat", str(self.tmp / "no_such_dir" / "nope"))
+        self.assertFalse(r3.get("exists"))
+        self.assertEqual(r3.get("size"), 0)
+        self.assertTrue(r3.get("ok", True))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ---------------------------------------------------------------------------
+# 3.6 动态场景：状态持久化 / 场景动作 / 语音快车道与 AI 工具
+# ---------------------------------------------------------------------------
+class SceneV36Tests(PetEngineCase):
+    def test_201_scene_state_defaults_persist_and_time_mapping(self):
+        self.assertEqual(self.eng.state.scene_snapshot()["theme_override"], "")
+        snap = self.eng.state.ui_snapshot()["scene"]
+        self.assertIn(snap["theme"], pet_state.SCENE_THEMES)
+        self.assertEqual(snap["label"], pet_state.SCENE_THEME_LABELS[snap["theme"]])
+        self.assertGreaterEqual(snap["snowman"], 0.0)
+        # 时间映射：用户举例 冬天早上 9 点 → winter_morning；夏夜 21 点 → summer_night
+        ts_winter_9 = time.mktime((2026, 12, 24, 9, 0, 0, 0, 0, -1))
+        self.assertEqual(pet_state.auto_scene_theme(ts_winter_9), "winter_morning")
+        ts_summer_21 = time.mktime((2026, 7, 10, 21, 0, 0, 0, 0, -1))
+        self.assertEqual(pet_state.auto_scene_theme(ts_summer_21), "summer_night")
+        self.assertTrue(pet_state.normalize_scene_theme("春天").startswith("spring_"))
+        self.assertEqual(pet_state.normalize_scene_theme("winter_night"), "winter_night")
+        self.assertEqual(pet_state.normalize_scene_theme("冬季/晚上"), "winter_night")
+        self.assertEqual(pet_state.normalize_scene_theme("auto"), "auto")
+        self.assertEqual(pet_state.normalize_scene_theme(""), "auto")
+        self.assertIsNone(pet_state.normalize_scene_theme("火星"))
+        # 手动主题 / 只换季节 / 只换时段 / 回自动
+        self.assertEqual(self.eng.state.set_scene_theme("春天")["theme_override"][:6], "spring")
+        self.assertEqual(self.eng.state.set_scene_theme("bogus"), None)
+        sn = self.eng.state.set_scene_season("winter", "night")
+        self.assertEqual(sn["theme"], "winter_night")
+        self.assertEqual(sn["label"], "冬·夜晚")
+        sn2 = self.eng.state.set_scene_season(None, "morning")
+        self.assertEqual(sn2["theme"], "winter_morning")
+        sn3 = self.eng.state.set_scene_season("autumn", None)
+        self.assertEqual(sn3["theme"], "autumn_morning")
+        auto = self.eng.state.set_scene_theme("auto")
+        self.assertEqual(auto["theme_override"], "")
+        self.assertEqual(auto["theme"], pet_state.auto_scene_theme())
+        # 持久化：重新加载后仍是手动的 winter_night 与雪人
+        self.eng.state.set_scene_theme("winter_night")
+        built = self.eng.state.build_snowman(now=1700000000.0)
+        self.assertTrue(built["snowman_visible"])
+        self.assertEqual(built["snowman"], 1700000000.0)
+        loaded = pet_state.PetState(self.tmp / "state_a.json", name="果仔")
+        self.assertEqual(loaded.scene_snapshot()["theme_override"], "winter_night")
+        self.assertEqual(loaded.scene_snapshot()["snowman"], 1700000000.0)
+        # 旧存档没有 scene key：自动补齐默认结构
+        raw = json.loads((self.tmp / "state_a.json").read_text(encoding="utf-8"))
+        raw.pop("scene", None)
+        old_path = self.tmp / "state_old.json"
+        old_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        old = pet_state.PetState(old_path, name="果仔")
+        old_scene = old.scene_snapshot()
+        self.assertEqual(old_scene["theme_override"], "")
+        self.assertEqual(old_scene["snowman"], 0.0)
+        self.assertIn(old_scene["theme"], pet_state.SCENE_THEMES)
+        # 清理雪人
+        cleared = self.eng.state.clear_snowman()
+        self.assertEqual(cleared["snowman"], 0.0)
+        self.assertFalse(cleared["snowman_visible"])
+
+    def test_202_handle_action_scene_theme_snowman_and_snowball(self):
+        # set_theme 支持中文别名；非法主题失败但不改状态
+        r = self.eng.handle_action({"op": "scene", "action": "set_theme", "theme": "春天"})
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["scene"]["theme"].startswith("spring_"))
+        self.assertEqual(r["scene"]["theme_override"], r["scene"]["theme"])
+        self.assertIn("春", r["reply"])
+        bad = self.eng.handle_action({"op": "scene", "action": "set_theme", "theme": "火星"})
+        self.assertFalse(bad["ok"])
+        self.assertTrue(bad["scene"]["theme"].startswith("spring_"))
+        # season + daypart
+        r2 = self.eng.handle_action({"op": "scene", "action": "season", "season": "winter", "daypart": "night"})
+        self.assertEqual(r2["scene"]["theme"], "winter_night")
+        self.assertEqual(r2["scene"]["label"], "冬·夜晚")
+        evs = [e for e in self.eng.events_after(0)["events"] if e["type"] == "scene"]
+        self.assertTrue(any(e.get("action") == "theme" and e.get("theme") == "winter_night" for e in evs))
+        # 非冬季说堆雪人 → 自动切到 winter_当前时段 + 雪人落盘 + scene 事件
+        self.eng.handle_action({"op": "scene", "action": "season", "season": "spring"})
+        r3 = self.eng.handle_action({"op": "scene", "action": "snowman"})
+        self.assertTrue(r3["ok"])
+        self.assertTrue(r3["theme_switched"])
+        self.assertTrue(r3["scene"]["theme"].startswith("winter_"))
+        self.assertGreater(r3["scene"]["snowman"], 0)
+        self.assertTrue(r3["scene"]["snowman_visible"])
+        self.assertIn("雪人", r3["reply"])
+        evs = [e for e in self.eng.events_after(0)["events"] if e["type"] == "scene"]
+        self.assertTrue(any(e.get("action") == "theme" and str(e.get("theme", "")).startswith("winter_") for e in evs),
+                        "从非冬季堆雪人时应补发 theme 事件，否则前台仍停在旧主题")
+        self.assertTrue(any(e.get("action") == "snowman" and float(e.get("ts") or 0) > 0 for e in evs))
+        # 打雪仗：走既有跨板 pet.social(kind=play) 通道，文本「来打雪仗！」
+        self.fake_agent.called.clear()
+        r4 = self.eng.handle_action({"op": "scene", "action": "snowball"})
+        self.assertTrue(r4["ok"])
+        self.assertTrue(r4["sent"])
+        self.assertTrue(self.fake_agent.called)
+        peer, tool, payload = self.fake_agent.called[-1][0], self.fake_agent.called[-1][1], self.fake_agent.called[-1][2]
+        self.assertEqual((peer, tool), ("b", "pet.social"))
+        self.assertEqual(payload["kind"], "play")
+        self.assertEqual(payload["text"], "来打雪仗！")
+        self.assertIn("雪仗", r4["reply"])
+        evs = [e for e in self.eng.events_after(0)["events"] if e["type"] == "scene"]
+        self.assertTrue(any(e.get("action") == "snowball" and e.get("sent") for e in evs))
+        # 没有对端时降级本地投雪球，不报错
+        self.fake_agent._peers = []
+        self.fake_agent.called.clear()
+        r5 = self.eng.handle_action({"op": "scene", "action": "snowball"})
+        self.assertTrue(r5["ok"])
+        self.assertFalse(r5["sent"])
+        self.assertFalse(self.fake_agent.called)
+        self.assertIn("练练", r5["reply"])
+        self.fake_agent._peers = ["b"]
+        # 清雪人
+        r6 = self.eng.handle_action({"op": "scene", "action": "clear_snowman"})
+        self.assertEqual(r6["scene"]["snowman"], 0.0)
+        # status / auto
+        st = self.eng.handle_action({"op": "scene", "action": "status"})
+        self.assertTrue(st["ok"])
+        self.assertIn("场景", st["reply"])
+        au = self.eng.handle_action({"op": "scene", "action": "auto"})
+        self.assertTrue(au["ok"])
+        self.assertEqual(au["scene"]["theme_override"], "")
+        self.assertEqual(au["scene"]["theme"], pet_state.auto_scene_theme())
+
+    def test_203_care_play_scene_action_builds_snowman_and_keeps_play_op(self):
+        self.eng.state.set_scene_theme("spring_day")
+        res = self.eng.handle_action({"op": "play", "scene_action": "snowman"})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["care"]["ok"])
+        self.assertTrue(res["scene"]["theme"].startswith("winter_"))
+        self.assertGreater(res["scene"]["snowman"], 0)
+        self.assertIn("雪人", res["reply"])
+        evs = [e for e in self.eng.events_after(0)["events"] if e["type"] == "scene"]
+        self.assertTrue(any(e.get("action") == "snowman" for e in evs))
+        # 季节玩耍 scene_action: petals
+        res2 = self.eng.handle_action({"op": "play", "scene_action": "petals"})
+        self.assertTrue(res2["ok"])
+        self.assertEqual(self.eng.state.data["scene"]["last_event"], "petals")
+        evs = [e for e in self.eng.events_after(0)["events"] if e["type"] == "scene"]
+        self.assertTrue(any(e.get("action") == "petals" for e in evs))
+
+    def test_204_voice_scene_fast_lane_offline_and_with_llm_key(self):
+        # 无 Key：本地反射直接执行
+        with mock.patch.object(pet_agent, "read_api_key", return_value=""):
+            r1 = self.eng.chat_owner("堆雪人")
+            self.assertEqual(r1.get("mode"), "local_reflex")
+            self.assertIn("雪人", r1.get("reply", ""))
+            self.assertGreater(self.eng.state.scene_snapshot()["snowman"], 0)
+            self.assertTrue(self.eng.state.scene_snapshot()["theme"].startswith("winter_"))
+            r2 = self.eng.chat_owner("回自动场景")
+            self.assertIn("自动", r2.get("reply", ""))
+            self.assertEqual(self.eng.state.scene_snapshot()["theme_override"], "")
+            r3 = self.eng.chat_owner("切换到春天")
+            self.assertIn("春", r3.get("reply", ""))
+            self.assertTrue(self.eng.state.scene_snapshot()["theme"].startswith("spring_"))
+            self.assertEqual(self.eng.state.scene_snapshot()["theme_override"][:6], "spring")
+            self.fake_agent.called.clear()
+            r4 = self.eng.chat_owner("打雪仗")
+            self.assertIn("雪仗", r4.get("reply", ""))
+            self.assertTrue(self.fake_agent.called)
+            self.assertEqual(self.fake_agent.called[-1][1], "pet.social")
+            self.assertEqual(self.fake_agent.called[-1][2]["text"], "来打雪仗！")
+            r5 = self.eng.chat_owner("现在是什么场景")
+            self.assertIn("场景", r5.get("reply", ""))
+            r6 = self.eng.chat_owner("下雪")
+            self.assertTrue(self.eng.state.scene_snapshot()["theme"].startswith("winter_"))
+            r7 = self.eng.chat_owner("拆掉雪人")
+            self.assertEqual(self.eng.state.scene_snapshot()["snowman"], 0.0)
+            # 问句/教程类不误触发动作
+            before = self.eng.state.scene_snapshot()["snowman"]
+            r8 = self.eng.chat_owner("怎么堆雪人呀")
+            self.assertEqual(self.eng.state.scene_snapshot()["snowman"], before)
+
+        # 有 Key：确定性快车道仍先执行，不调用模型（避免模型口头答应不动手）
+        self.eng.state.set_scene_theme("spring_day")
+        called = {"n": 0}
+
+        def fake_req(*a, **k):
+            called["n"] += 1
+            return {"choices": [{"message": {"content": "好的"}}]}
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-test-key-000111"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req):
+            r9 = self.eng.chat_owner("堆雪人")
+            self.assertEqual(r9.get("mode"), "local_reflex")
+            self.assertEqual(called["n"], 0, "堆雪人走确定性快车道，不该依赖模型规划")
+            self.assertGreater(self.eng.state.scene_snapshot()["snowman"], 0)
+            r10 = self.eng.chat_owner("把场景变成夜晚")
+            self.assertIn("夜", r10.get("reply", ""))
+            self.assertEqual(self.eng.state.scene_snapshot()["theme"][-5:], "night")
+            self.assertEqual(called["n"], 0)
+
+    def test_205_pet_scene_tool_schema_and_execution(self):
+        schemas = schema_map_for_origin("owner")
+        self.assertIn("pet_scene", schemas)
+        self.assertEqual(schemas["pet_scene"]["required"], ["action"])
+        self.assertIn("action", schemas["pet_scene"]["properties"])
+        # 远端身份不可用（避免对端改主人场景）
+        self.assertNotIn("pet_scene", schema_map_for_origin("peer:b"))
+        # owner 可直接调用 pet_scene：season / snowman / status
+        r = self.eng._execute_local_tool_safe("pet_scene", {"action": "season", "season": "autumn", "daypart": "dusk"}, "owner")
+        self.assertTrue(r.get("ok"), r)
+        self.assertEqual(self.eng.state.scene_snapshot()["theme"], "autumn_dusk")
+        r2 = self.eng._execute_local_tool_safe("pet_scene", {"action": "snowman"}, "owner")
+        self.assertTrue(r2.get("ok"), r2)
+        self.assertGreater(self.eng.state.scene_snapshot()["snowman"], 0)
+        r3 = self.eng._execute_local_tool_safe("pet_scene", {"action": "status"}, "owner")
+        self.assertIn("场景", r3.get("reply", ""))
+        self.assertIn("场景", r3.get("text", ""))
+        # 远程身份即使绕过 schema 直接执行也被拒绝
+        r4 = self.eng._execute_local_tool("pet_scene", {"action": "snowman"}, "peer:b")
+        self.assertFalse(r4.get("ok"))
+        # 系统提示词包含当前动态场景与 pet_scene 规则
+        prompt = pet_agent.build_system_prompt(self.eng, "owner")
+        self.assertIn("动态场景", prompt)
+        self.assertIn("pet_scene", prompt)
+        self.assertIn("雪人", prompt)

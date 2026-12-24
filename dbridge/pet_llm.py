@@ -132,6 +132,16 @@ LOCAL_TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
         ["task"],
     )),
+    _fn("pet_scene", "改变宠物身边的动态场景并互动：按季节/时段切换场景（春/夏/秋/冬 × 晨光/白天/黄昏/夜晚）、回自动、堆雪人、清雪人、和对端打雪仗、追花瓣/扑萤火虫/扫落叶。主人说“下雪 / 换成春天 / 现在是晚上 / 堆雪人 / 打雪仗 / 回自动场景”等时调用。", _obj(
+        {
+            "action": {"type": "string", "enum": ["set_theme", "season", "auto", "snowman", "clear_snowman", "snowball", "petals", "fireflies", "leaves", "butterflies", "status"]},
+            "theme": {"type": "string", "maxLength": 24, "description": "set_theme 用：完整主题如 winter_night，别名如 冬天/春天/夜晚/白天，或 auto"},
+            "season": {"type": "string", "enum": ["spring", "summer", "autumn", "winter", "春", "夏", "秋", "冬"]},
+            "daypart": {"type": "string", "enum": ["morning", "day", "dusk", "night", "晨", "昼", "暮", "夜", "白天", "黄昏", "夜晚"]},
+            "peer": {"type": "string", "maxLength": 40, "description": "打雪仗的对端设备 id；不填默认对端第一块板"},
+        },
+        ["action"],
+    )),
     _fn("pet_schedule", "管理定时提醒：每天固定时间(daily)、每隔 N 分钟(interval)、N 分钟后一次(once)。主人说“每天8点提醒我喝水 / 每30分钟提醒我活动 / 10分钟后提醒我收衣服 / 我有哪些提醒 / 取消提醒”时使用。", _obj(
         {
             "action": {"type": "string", "enum": ["add", "list", "remove", "toggle"]},
@@ -158,7 +168,7 @@ LOCAL_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 # 仅在“接收对端委派任务”时隐藏的工具：防止 A->B->A 循环委派、云端照片外传与远程外放抢喇叭
-REMOTE_EXTRA_EXCLUDED = {"pet_delegate_peer", "board_vision", "board_tts", "pet_memory", "pet_schedule", "pet_tool"}
+REMOTE_EXTRA_EXCLUDED = {"pet_delegate_peer", "board_vision", "board_tts", "pet_memory", "pet_schedule", "pet_tool", "pet_scene"}
 
 
 def schemas_for_origin(origin: str) -> list[dict[str, Any]]:
@@ -219,6 +229,11 @@ def build_system_prompt(engine: Any, origin: str, memory_extra: list[str] | None
         schedule_block = "- （对端会话不可用）"
         tool_block = "- （对端会话不可用）"
 
+    scene_snap = snap.get("scene") if isinstance(snap.get("scene"), dict) else {}
+    scene_label = str(scene_snap.get("label") or "")
+    scene_theme = str(scene_snap.get("theme") or "")
+    scene_snowman = "，场景里还堆着一个雪人" if scene_snap.get("snowman_visible") else ""
+
     common_rules = f"""
 你是住在松果派 PineaCAM2（硬件 MaixCAM2，Linux root 系统）里的桌面电子宠物 Agent，名叫「{snap['name']}」。
 你的本体就是这块开发板：屏幕是你的脸，摄像头是你的眼睛，麦克风是你的耳朵，补光灯/GPIO/文件系统/shell 都是你能调动的身体与本领。你不只是聊天挂件——你真的能动手完成任务。
@@ -228,6 +243,7 @@ def build_system_prompt(engine: Any, origin: str, memory_extra: list[str] | None
 饱食 {snap['satiety']}、心情 {snap['mood']}、精力 {snap['energy']}、亲密 {snap['affection']}；当前状态：{snap['mood_label']}
 技能熟练度：{skills_txt}
 性格：{snap['persona']}
+动态场景：{scene_label}（{scene_theme}{scene_snowman}）——场景会按板载真实时间自动在四季×晨/昼/暮/夜之间切换
 
 【长期记忆】
 {mem_block}
@@ -250,6 +266,7 @@ def build_system_prompt(engine: Any, origin: str, memory_extra: list[str] | None
 {tool_block}
 11. 打开/切换应用用 `board_apps`：`op=switch, app_id=应用id`。常见 id：应用商店=app_store、设置=settings、相机=camera、相册=photos、语音识别=speech、文件浏览器=http_file_browser、本地聊天=local_chat、文字识别=ocr、扫描二维码=scan_qrcode、图像生成=image_generation；不确定 id 就先用 `op=list` 查看，**拿到列表后必须立刻用最匹配的 app_id 调用 `op=switch`**，不要只说“我帮你切过去”或推说“没法打开”就结束（主人开着宠物界面时就能切）。主人只说“打开其他 app / 帮我打开应用”时，用 list 结果列几个常用应用并问他打开哪一个。
 12. 板子上的实时状态与文件必须现场查：主人问温度、内存、磁盘、CPU、IP、进程、应用列表、灯、相机等任何“现在/当前/还剩多少”的状态，或让你读文件、看目录、查配置、查进程，必须先调用对应工具（board_sys / board_process / board_apps / board_led / board_camera / board_fs / board_shell 等）拿到本次结果再回答；带条件的请求（先…如果…就… / 要是…否则…）也一样，先取到真实数值再判断。对话历史或长期记忆里出现过的旧数字不算数——温度、IP、内存、磁盘每次都可能在变，绝不能拿旧值应付，也不能猜一个值；没调工具就绝不能说「我检查了 / 我看了 / 文件不存在 / 一切正常」。
+13. 动态场景与互动用 `pet_scene`：主人说“换成春天/冬天、变成晚上/白天、回自动场景、下雪、堆雪人、拆雪人、打雪仗、追花瓣、扑萤火虫、扫落叶”等时真的调用工具（action=set_theme/season/auto/snowman/clear_snowman/snowball/petals/fireflies/leaves/butterflies），不能只回文字。打雪仗走 `pet_scene(action=snowball)`（会通过既有跨板 play 通道邀请对端）；场景是本地主题+粒子实时渲染的，不要编造“已生成图片/已调用画图模型”。语音快车道会先拦截最明确的场景指令，未命中时才轮到你规划。
 """
 
     if origin == "owner":

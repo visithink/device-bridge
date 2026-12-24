@@ -68,6 +68,105 @@ DIARY_MAX = 60
 
 SOCIAL_KINDS = ("visit", "play", "gift", "message", "praise")
 
+# 3.6 动态场景：四季 × 四时段，按板载真实时间自动切换；theme_override 可手动锁定或清空回自动
+SCENE_SEASONS = ("spring", "summer", "autumn", "winter")
+SCENE_DAYPARTS = ("morning", "day", "dusk", "night")
+SCENE_THEMES = tuple(f"{s}_{d}" for s in SCENE_SEASONS for d in SCENE_DAYPARTS)
+SCENE_SEASON_LABELS = {"spring": "春", "summer": "夏", "autumn": "秋", "winter": "冬"}
+SCENE_DAYPART_LABELS = {"morning": "晨光", "day": "白天", "dusk": "黄昏", "night": "夜晚"}
+SCENE_THEME_LABELS = {f"{s}_{d}": f"{SCENE_SEASON_LABELS[s]}·{SCENE_DAYPART_LABELS[d]}"
+                      for s in SCENE_SEASONS for d in SCENE_DAYPARTS}
+
+
+def scene_season_for_month(month: int) -> str:
+    m = int(month or 1)
+    if 3 <= m <= 5:
+        return "spring"
+    if 6 <= m <= 8:
+        return "summer"
+    if 9 <= m <= 11:
+        return "autumn"
+    return "winter"
+
+
+def scene_daypart_for_hour(hour: int) -> str:
+    h = int(hour or 0) % 24
+    if 5 <= h < 10:
+        return "morning"
+    if 10 <= h < 16:
+        return "day"
+    if 16 <= h < 19:
+        return "dusk"
+    return "night"
+
+
+def auto_scene_theme(ts: float | None = None) -> str:
+    lt = time.localtime(time.time() if ts is None else float(ts))
+    return f"{scene_season_for_month(lt.tm_mon)}_{scene_daypart_for_hour(lt.tm_hour)}"
+
+
+SCENE_SEASON_ALIASES = {
+    "春": "spring", "春天": "spring", "春季": "spring", "spring": "spring",
+    "夏": "summer", "夏天": "summer", "夏季": "summer", "summer": "summer",
+    "秋": "autumn", "秋天": "autumn", "秋季": "autumn", "fall": "autumn", "autumn": "autumn",
+    "冬": "winter", "冬天": "winter", "冬季": "winter", "winter": "winter",
+}
+SCENE_DAYPART_ALIASES = {
+    "晨": "morning", "早晨": "morning", "早上": "morning", "清晨": "morning", "morning": "morning",
+    "昼": "day", "白天": "day", "上午": "day", "中午": "day", "下午": "day", "day": "day",
+    "暮": "dusk", "黄昏": "dusk", "傍晚": "dusk", "dusk": "dusk",
+    "夜": "night", "夜晚": "night", "晚上": "night", "夜里": "night", "night": "night",
+}
+
+
+def normalize_scene_season(value: Any) -> str | None:
+    return SCENE_SEASON_ALIASES.get(str(value or "").strip().lower())
+
+
+def normalize_scene_daypart(value: Any) -> str | None:
+    return SCENE_DAYPART_ALIASES.get(str(value or "").strip().lower())
+
+
+def normalize_scene_theme(value: Any) -> str | None:
+    """校验主题/季节/时段别名，返回标准主题 key；"auto"/空返回 "auto"；非法返回 None。
+
+    支持：完整主题 spring_day；只给季节 winter（时段取当前真实时段）；只给时段 晚上（季节取当前真实季节）；
+    或季节+时段组合（冬季/晚上）。"
+    """
+    raw = str(value or "").strip().lower().replace(" ", "").replace("·", "_").replace("-", "_")
+    for sep in ("/", "\\", "、", ",", "，", "+", "&", "的"):
+        raw = raw.replace(sep, "_")
+    if raw in ("", "auto", "自动"):
+        return "auto"
+    if raw in SCENE_THEMES:
+        return raw
+    parts = [p for p in raw.split("_") if p]
+    season = None
+    daypart = None
+    for part in parts:
+        if season is None and normalize_scene_season(part):
+            season = normalize_scene_season(part)
+        elif daypart is None and normalize_scene_daypart(part):
+            daypart = normalize_scene_daypart(part)
+    if not (season and daypart):
+        # 无分隔符的口语组合：例如「冬天晚上」「夏夜」
+        for alias in sorted(SCENE_SEASON_ALIASES, key=len, reverse=True):
+            if season is None and alias in raw:
+                season = SCENE_SEASON_ALIASES[alias]
+                break
+        for alias in sorted(SCENE_DAYPART_ALIASES, key=len, reverse=True):
+            if daypart is None and alias in raw:
+                daypart = SCENE_DAYPART_ALIASES[alias]
+                break
+    now_season, now_day = auto_scene_theme().split("_", 1)
+    if season and daypart:
+        return f"{season}_{daypart}"
+    if season:
+        return f"{season}_{now_day}"
+    if daypart:
+        return f"{now_season}_{daypart}"
+    return None
+
 SCHEDULE_KINDS = ("once", "daily", "interval")
 # 定时任务允许自动调用的只读/低风险工具（高危操作仍需屏幕确认，不能挂到定时器上）
 TASK_TOOLS = ("board_sys", "board_camera", "board_led", "bridge_peers")
@@ -212,6 +311,7 @@ class PetState:
             "gift_day": {"day": 0, "received": 0},
             "care_xp_win": {"start": now, "xp": 0},
             "cooldowns": {},
+            "scene": {"theme_override": "", "snowman": 0.0, "last_event": "", "updated_ts": now},
         }
 
     def load(self, now: float | None = None) -> None:
@@ -230,6 +330,18 @@ class PetState:
                         if isinstance(raw.get(key), dict):
                             merged.update(raw[key])
                         base[key] = merged
+                    # 旧存档没有 scene 字段：与默认结构合并，自动补齐 theme_override/snowman 等键
+                    scene_default = self._default_data("x", now)["scene"]
+                    if isinstance(raw.get("scene"), dict):
+                        scene_default.update(raw["scene"])
+                    scene_default["theme_override"] = str(scene_default.get("theme_override") or "").strip().lower()
+                    if scene_default["theme_override"] not in SCENE_THEMES:
+                        scene_default["theme_override"] = ""
+                    try:
+                        scene_default["snowman"] = float(scene_default.get("snowman") or 0.0)
+                    except (TypeError, ValueError):
+                        scene_default["snowman"] = 0.0
+                    base["scene"] = scene_default
                     self.data = base
             # 首次加载不扣“创建前”的时间
             self.data["last_ts"] = min(float(self.data.get("last_ts") or now), now)
@@ -1421,6 +1533,111 @@ class PetState:
             card["ts"] = round(time.time(), 3)
             return card
 
+    def scene_snapshot(self, now: float | None = None) -> dict[str, Any]:
+        """3.6 动态场景快照：自动主题（真实时间）+ 手动覆盖 + 雪人状态。"""
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            sc = self.data.get("scene")
+            if not isinstance(sc, dict):
+                sc = {"theme_override": "", "snowman": 0.0, "last_event": "", "updated_ts": now}
+                self.data["scene"] = sc
+            override = str(sc.get("theme_override") or "").strip().lower()
+            if override not in SCENE_THEMES:
+                override = ""
+            auto = auto_scene_theme(now)
+            theme = override or auto
+            try:
+                snowman = float(sc.get("snowman") or 0.0)
+            except (TypeError, ValueError):
+                snowman = 0.0
+            return {
+                "theme_override": override,
+                "auto_theme": auto,
+                "theme": theme,
+                "label": SCENE_THEME_LABELS.get(theme, theme),
+                "snowman": round(snowman, 3),
+                "snowman_visible": bool(snowman > 0 and theme.startswith("winter_")),
+                "last_event": str(sc.get("last_event") or ""),
+                "updated_ts": float(sc.get("updated_ts") or 0),
+            }
+
+    def set_scene_theme(self, theme: str, now: float | None = None) -> dict[str, Any] | None:
+        """设置手动主题（auto/空 表示跟随真实时间）；非法值返回 None 且不改状态。"""
+        normalized = normalize_scene_theme(theme)
+        if normalized is None:
+            return None
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            sc = self.data.get("scene")
+            if not isinstance(sc, dict):
+                sc = {"theme_override": "", "snowman": 0.0, "last_event": "", "updated_ts": now}
+                self.data["scene"] = sc
+            sc["theme_override"] = "" if normalized == "auto" else normalized
+            sc["last_event"] = "theme"
+            sc["updated_ts"] = now
+            self.save()
+            return self.scene_snapshot(now)
+
+    def set_scene_season(self, season: str, daypart: str | None = None, now: float | None = None) -> dict[str, Any] | None:
+        """只换季节（保持当前时段）或只换时段（保持当前季节），返回快照；非法返回 None。"""
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            cur = self.scene_snapshot(now)["theme"]
+            cur_season, cur_day = cur.split("_", 1)
+            target_season = cur_season
+            target_day = cur_day
+            if season:
+                mapped = normalize_scene_season(season)
+                if mapped is None:
+                    return None
+                target_season = mapped
+            if daypart:
+                mapped = normalize_scene_daypart(daypart)
+                if mapped is None:
+                    return None
+                target_day = mapped
+            return self.set_scene_theme(f"{target_season}_{target_day}", now)
+
+    def build_snowman(self, now: float | None = None) -> dict[str, Any]:
+        """记录一个堆好的雪人（时间戳 >0 即在冬季主题显示）；若当前不是冬季，自动切到 winter_当前时段。"""
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            cur = self.scene_snapshot(now)["theme"]
+            sc = self.data.get("scene")
+            if not isinstance(sc, dict):
+                sc = {"theme_override": "", "snowman": 0.0, "last_event": "", "updated_ts": now}
+                self.data["scene"] = sc
+            if not cur.startswith("winter_"):
+                daypart = cur.split("_", 1)[-1] if "_" in cur else auto_scene_theme(now).split("_", 1)[-1]
+                sc["theme_override"] = f"winter_{daypart}"
+            sc["snowman"] = round(now, 3)
+            sc["last_event"] = "snowman"
+            sc["updated_ts"] = now
+            self.save()
+            return self.scene_snapshot(now)
+
+    def clear_snowman(self, now: float | None = None) -> dict[str, Any]:
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            sc = self.data.get("scene")
+            if not isinstance(sc, dict):
+                sc = {"theme_override": "", "snowman": 0.0, "last_event": "", "updated_ts": now}
+                self.data["scene"] = sc
+            sc["snowman"] = 0.0
+            sc["last_event"] = "clear_snowman"
+            sc["updated_ts"] = now
+            self.save()
+            return self.scene_snapshot(now)
+
+    def touch_scene_event(self, event: str, now: float | None = None) -> None:
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            sc = self.data.get("scene")
+            if isinstance(sc, dict):
+                sc["last_event"] = str(event or "")
+                sc["updated_ts"] = now
+                self.save()
+
     def ui_snapshot(self, board_device_id: str = "") -> dict[str, Any]:
         with self.lock:
             self.tick(time.time(), persist=False)
@@ -1480,5 +1697,6 @@ class PetState:
                 "schedule_count": sum(1 for s in d.get("schedules", []) if s.get("enabled", True)),
                 "custom_tools": [self.public_tool(t) for t in d.get("custom_tools", [])],
                 "tool_count": len(d.get("custom_tools", [])),
+                "scene": self.scene_snapshot(),
                 "board_device_id": str(board_device_id or ""),
             }

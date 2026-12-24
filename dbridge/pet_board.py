@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from .common import BridgeError
-from .pet_policy import classify_read_path, should_confirm_fs_delete
+from .pet_policy import classify_read_path, redact_text, should_confirm_fs_delete
 from .tools import (
     _busy_claim,
     _maix_available,
@@ -199,7 +199,11 @@ def fs_op(op: str, path: str, content: str = "", max_bytes: int = 8192, recursiv
         return {"path": str(p), "created": True}
 
     if op == "stat":
-        st = p.lstat()
+        try:
+            st = p.lstat()
+        except FileNotFoundError:
+            # 查不存在的路径要返回结构化「不存在」，不能抛裸 FileNotFoundError（真云 #31 暴露）
+            return {"path": str(p), "exists": False, "size": 0, "is_dir": False, "is_symlink": False}
         return {
             "path": str(p),
             "exists": True,

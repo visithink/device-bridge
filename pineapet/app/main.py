@@ -213,7 +213,7 @@ MAX_SCHEDULES = 20
 MAX_CUSTOM_TOOLS = 16
 CAPTURE_DIR = "/root/devicebridge/pet/captures"
 BRIDGE_PREVIEW_PATH = "/tmp/pineapet_peer_preview.jpg"
-APP_VERSION = "3.5.1"
+APP_VERSION = "3.6.0"
 TOOL_FALLBACK_CHIPS = ("终端命令", "文件读写", "进程管理", "系统信息", "本机拍照", "云端识图", "语音朗读", "补光灯")
 
 PET_HIT_RECT = (142, 76, 356, 204)
@@ -1311,49 +1311,112 @@ def _asset_single(name):
     return None
 
 
-def _asset_stage_bg(form):
-    """3.5.1 全舞台背景（612×340）：夜晚松果森林空地，按形态主题选光晕；圆角与描边已烘焙进图。"""
+# ---------------------------------------------------------------------------
+# 3.6 动态场景主题：四季（春/夏/秋/冬）× 四时段（晨/昼/暮/夜），按真实时间自动切换
+# ---------------------------------------------------------------------------
+SCENE_SEASONS = ("spring", "summer", "autumn", "winter")
+SCENE_DAYPARTS = ("morning", "day", "dusk", "night")
+SCENE_THEME_KEYS = tuple(f"{s}_{d}" for s in SCENE_SEASONS for d in SCENE_DAYPARTS)
+SCENE_SEASON_LABELS = {"spring": "春", "summer": "夏", "autumn": "秋", "winter": "冬"}
+SCENE_DAYPART_LABELS = {"morning": "晨光", "day": "白天", "dusk": "黄昏", "night": "夜晚"}
+SCENE_THEME_LABELS = {f"{s}_{d}": f"{SCENE_SEASON_LABELS[s]}·{SCENE_DAYPART_LABELS[d]}"
+                      for s in SCENE_SEASONS for d in SCENE_DAYPARTS}
+SCENE_FALLBACK_THEME = "winter_day"
+
+
+def scene_season_for_month(month):
+    m = int(month or 1)
+    if 3 <= m <= 5:
+        return "spring"
+    if 6 <= m <= 8:
+        return "summer"
+    if 9 <= m <= 11:
+        return "autumn"
+    return "winter"
+
+
+def scene_daypart_for_hour(hour):
+    h = int(hour or 0) % 24
+    if 5 <= h < 10:
+        return "morning"
+    if 10 <= h < 16:
+        return "day"
+    if 16 <= h < 19:
+        return "dusk"
+    return "night"
+
+
+def auto_scene_theme(ts=None):
+    """根据本机真实时间算当前默认主题（季节按北半球温带：3-5春 / 6-8夏 / 9-11秋 / 12-2冬）。"""
+    lt = time.localtime(time.time() if ts is None else float(ts))
+    return f"{scene_season_for_month(lt.tm_mon)}_{scene_daypart_for_hour(lt.tm_hour)}"
+
+
+def resolve_scene_theme(override="", ts=None):
+    """手动覆盖优先（必须是合法主题 key），否则按真实时间自动选择。"""
+    ov = str(override or "").strip().lower()
+    if ov in SCENE_THEME_KEYS:
+        return ov
+    return auto_scene_theme(ts)
+
+
+def _scene_hash(i, salt=0.0):
+    """确定性伪随机（0..1），用于场景粒子/特效：同帧稳定、不依赖 random，板上与预览表现一致。"""
+    v = math.sin(i * 12.9898 + salt * 78.233) * 43758.5453
+    return v - math.floor(v)
+
+
+def _asset_stage_bg(form, theme=None):
+    """3.6 全舞台背景（612×340）：按主题选择四季/时段场景；素材缺失自动回退默认主题。"""
     form = max(1, min(4, int(form or 1)))
-    if form in _ASSET_STAGE:
-        return _ASSET_STAGE[form]
+    theme_key = str(theme or "").strip().lower()
+    if theme_key not in SCENE_THEME_KEYS:
+        theme_key = auto_scene_theme()
+    cache_key = (theme_key, form)
+    if cache_key in _ASSET_STAGE:
+        return _ASSET_STAGE[cache_key]
     if M_IMG is None:
         return None
-    try:
-        path = ASSET_DIR / f"stage_{form}.jpg"
-        if path.is_file():
-            img = M_IMG.load(str(path))
-            if img is not None:
-                _ASSET_STAGE[form] = img
-                return img
-    except Exception:
-        pass
+    for candidate in (theme_key, SCENE_FALLBACK_THEME):
+        try:
+            path = ASSET_DIR / f"stage_{candidate}_{form}.jpg"
+            if path.is_file():
+                img = M_IMG.load(str(path))
+                if img is not None:
+                    _ASSET_STAGE[cache_key] = img
+                    return img
+        except Exception:
+            continue
     return None
 
 
-def _asset_scene(form, face, pose):
+def _asset_scene(form, face, pose, theme=None):
     form = max(1, min(4, int(form or 1)))
     face = str(face or "happy")
     if face not in _SCENE_FACES:
         face = _SCENE_ALIASES.get(face, "happy")
     pose = 1 if pose else 0
-    key = (form, face, pose)
+    theme_key = str(theme or "").strip().lower()
+    if theme_key not in SCENE_THEME_KEYS:
+        theme_key = auto_scene_theme()
+    key = (theme_key, form, face, pose)
     if key in _ASSET_SCENE:
         return _ASSET_SCENE[key]
     if M_IMG is None:
         return None
-    try:
-        path = ASSET_DIR / f"s_{form}_{face}_{pose}.jpg"
-        if not path.is_file():
-            return None
-        img = M_IMG.load(str(path))
-        if img is not None:
-            # 限制同时驻留内存的场景图数量（每张 RGB888 约 218KB，24 张上限约 5.2MB）
-            if len(_ASSET_SCENE) >= 24:
-                _ASSET_SCENE.clear()
-            _ASSET_SCENE[key] = img
-            return img
-    except Exception:
-        pass
+    for candidate in (theme_key, SCENE_FALLBACK_THEME):
+        try:
+            path = ASSET_DIR / f"s_{candidate}_{form}_{face}_{pose}.jpg"
+            if path.is_file():
+                img = M_IMG.load(str(path))
+                if img is not None:
+                    # 限制同时驻留内存的场景图数量（每张 RGB888 约 218KB，28 张上限约 6MB）
+                    if len(_ASSET_SCENE) >= 28:
+                        _ASSET_SCENE.clear()
+                    _ASSET_SCENE[key] = img
+                    return img
+        except Exception:
+            continue
     return None
 
 
@@ -1504,6 +1567,9 @@ class PetApp:
         self.cheer_until = 0.0
         self.chewing_until = 0.0
         self.flash_until = 0.0
+        # 3.6 动态场景互动特效（雪人堆建/打雪仗/追花瓣/扑萤火虫/扫落叶），与 care 粒子分开管理
+        self.scene_fx = None
+        self._pending_play_scene = ""
 
         # ---- 3.4 主动生活：宠物自己决定动作/说话，前台只负责演出来
         self.life = {"act": "", "face": "", "until": 0.0, "reason": ""}
@@ -1700,6 +1766,88 @@ class PetApp:
                 "life": 1.4 + (i % 3) * 0.25,
             })
         self.particles = self.particles[-70:]
+
+    # ------------------------------------------------------- 3.6 动态场景互动特效
+    def _trigger_scene_fx(self, kind, dur=None):
+        secs = {"snowman_build": 3.2, "snowball_throw": 1.1, "snowball_hit": 0.9,
+                "petals": 2.6, "fireflies": 2.8, "leaves": 2.4, "butterflies": 2.4}
+        kind = str(kind or "")
+        if kind not in secs:
+            return
+        self.scene_fx = {"kind": kind, "start": time.monotonic(),
+                         "dur": float(dur if dur is not None else secs[kind])}
+
+    def _on_play_scene_success(self, scene_action):
+        """本地季节玩法（由 play 动作成功触发）：冬季堆雪人落盘到本地快照并播放三阶段堆建动画。"""
+        if scene_action == "snowman":
+            if isinstance(self.pet, dict):
+                sc = self.pet.get("scene")
+                if not isinstance(sc, dict):
+                    sc = {}
+                    self.pet["scene"] = sc
+                sc["snowman"] = time.time()
+            self._trigger_scene_fx("snowman_build")
+            self._spawn_anim("star", 8)
+        elif scene_action in ("petals", "fireflies", "leaves", "butterflies"):
+            self._trigger_scene_fx(scene_action)
+            self._spawn_anim("star", 6)
+
+    def _handle_scene_event(self, evt):
+        """后台场景事件：换主题 / 堆雪人 / 打雪仗（发出或收到）/ 季节玩耍。"""
+        if not isinstance(evt, dict):
+            return
+        action = str(evt.get("action") or "")
+        now = time.monotonic()
+        if action == "theme":
+            theme = str(evt.get("theme") or "").strip().lower()
+            override = str(evt.get("override") if evt.get("override") is not None else theme)
+            if isinstance(self.pet, dict):
+                sc = self.pet.get("scene")
+                if not isinstance(sc, dict):
+                    sc = {}
+                    self.pet["scene"] = sc
+                if override in ("", "auto") or theme == "auto":
+                    sc["theme_override"] = ""
+                elif theme in SCENE_THEME_KEYS:
+                    sc["theme_override"] = theme
+            theme_now = self._scene_theme()
+            label = SCENE_THEME_LABELS.get(theme_now, theme_now)
+            text = str(evt.get("text") or f"场景变成「{label}」啦～")
+            self.set_dialog("场景切换", text, f"现在是 {label}")
+        elif action == "snowman":
+            if isinstance(self.pet, dict):
+                sc = self.pet.get("scene")
+                if not isinstance(sc, dict):
+                    sc = {}
+                    self.pet["scene"] = sc
+                sc["snowman"] = float(evt.get("ts") or time.time())
+            self._trigger_scene_fx("snowman_build")
+            self._spawn_anim("star", 8)
+            text = str(evt.get("text") or "")
+            if text:
+                self.set_dialog("堆雪人", text, text[:40])
+        elif action == "snowman_clear":
+            if isinstance(self.pet, dict):
+                sc = self.pet.get("scene")
+                if not isinstance(sc, dict):
+                    sc = {}
+                    self.pet["scene"] = sc
+                sc["snowman"] = 0.0
+        elif action in ("snowball", "snowball_throw"):
+            self._trigger_scene_fx("snowball_throw")
+            self.cheer_until = now + 1.8
+            text = str(evt.get("text") or "")
+            if text:
+                self.set_dialog("打雪仗", text, text[:40])
+        elif action in ("snowball_recv", "snowball_hit"):
+            self._trigger_scene_fx("snowball_hit")
+            self._spawn_anim("star", 6)
+        elif action in ("petals", "fireflies", "leaves", "butterflies", "play"):
+            self._trigger_scene_fx("butterflies" if action == "play" else action)
+            self._spawn_anim("star", 6)
+            text = str(evt.get("text") or "")
+            if text:
+                self.set_dialog("场景互动", text, text[:40])
 
     def _apply_effect(self, effect, reply_text=""):
         if not isinstance(effect, dict):
@@ -1938,6 +2086,18 @@ class PetApp:
             self.title = f"{title_map.get(evt.get('kind'), '好友互动')} · {str(evt.get('from_pet') or '')[:10]}"
             self.bubble = str(evt.get("reply") or "")[:48]
             self.bubble_until = time.monotonic() + 5.5
+            # 3.6 联机打雪仗：对端发来 play 且文本含「雪仗」→ 本机宠物被雪球击中特效；对端发 text 含「堆雪人」→ 同步雪人
+            recv_text = str(evt.get("text") or evt.get("reply") or "")
+            if evt.get("kind") == "play" and "雪仗" in recv_text:
+                self._trigger_scene_fx("snowball_hit")
+                self._spawn_anim("star", 6)
+            elif "雪人" in recv_text and "拆" not in recv_text:
+                sc = self.pet.setdefault("scene", {}) if isinstance(self.pet, dict) else None
+                if isinstance(sc, dict):
+                    sc["snowman"] = time.time()
+                self._trigger_scene_fx("snowman_build")
+        elif et == "scene":
+            self._handle_scene_event(evt)
         elif et == "bubble":
             if time.monotonic() > self.bubble_until:
                 self.bubble = str(evt.get("text") or "")[:48]
@@ -2043,12 +2203,15 @@ class PetApp:
                 self._apply_refresh(result)
             return
         if err is not None:
+            self._pending_play_scene = ""
             msg = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
             self.set_dialog("没办成", msg[:140] if msg else f"执行失败：{type(err).__name__}")
             return
         if not isinstance(result, dict):
             return
         self._apply_refresh(result)
+        if isinstance(result.get("scene"), dict) and isinstance(self.pet, dict):
+            self.pet["scene"] = dict(result["scene"])
 
         if label == "语音朗读":
             audio = result.get("audio") or {}
@@ -2072,6 +2235,13 @@ class PetApp:
             self._apply_effect(care.get("effect"), reply or care.get("text") or "好耶～")
             if care.get("leveled_up"):
                 self._spawn_anim("star", 12)
+            if care.get("ok") and care.get("action") == "play":
+                scene_action = str(getattr(self, "_pending_play_scene", "") or "")
+                self._pending_play_scene = ""
+                if scene_action:
+                    self._on_play_scene_success(scene_action)
+            else:
+                self._pending_play_scene = ""
             return
         if label == "拍照" and result.get("photo"):
             photo = result["photo"] or {}
@@ -2305,14 +2475,21 @@ class PetApp:
             return self._sheet_rows_model(kind, "喂食", sub, specs)
 
         if kind == "play":
+            theme = self._scene_theme()
+            season = theme.split("_", 1)[0]
+            sinfo = self._season_play_info()
+            winter = season == "winter"
+            peer_title = "打雪仗 · 联机" if winter else "找对端小伙伴玩"
+            peer_desc = f"和对端 {peer} 隔空打雪仗，双方都开心" if winter else f"跨板玩耍 · 对端 {peer}"
+            peer_tag = ("冬季限定" if winter else "跨板") if link_ok else "对端离线"
             specs = [
                 row("play_pat", "贴贴 · 摸摸头", "心情 +5 · 亲密 +3 · 不耗精力", "heart", "pink", "免费", "ok"),
-                row("play_local", "捉光点", "心情 +14 · 精力 -8 · 松果币 +1", "play", "green", "本机", "ok",
+                row("play_local", sinfo["title"], sinfo["desc"], sinfo["icon"], "green", sinfo["tag"], "ok",
                     primary=energy >= 12 and satiety >= 10),
-                row("play_peer", "找对端小伙伴玩", f"跨板玩耍 · 对端 {peer}", "social", "orange",
-                    "跨板" if link_ok else "对端离线", "ok" if link_ok else "warn"),
+                row("play_peer", peer_title, peer_desc, "social", "orange",
+                    peer_tag, "ok" if link_ok else "warn"),
             ]
-            sub = f"心情 {mood} · 精力 {energy} · 松果币 {nuts} 枚"
+            sub = f"心情 {mood} · 精力 {energy} · 场景 {SCENE_THEME_LABELS.get(theme, theme)}"
             return self._sheet_rows_model(kind, "玩耍", sub, specs)
 
         if kind == "train":
@@ -2903,7 +3080,9 @@ class PetApp:
             self._spawn_anim("heart", 5)
             self._do_care("pat", "nut", "抚摸 · 贴贴")
         elif rid == "play_local":
-            self._do_care("play", "nut", "玩耍 · 捉光点")
+            sinfo = self._season_play_info()
+            self._pending_play_scene = sinfo.get("scene") or ""
+            self._do_care("play", "nut", f"玩耍 · {sinfo['title']}")
         elif rid == "train_start":
             self._do_care("train", "nut", "训练 · 特训")
         elif rid == "sleep_go":
@@ -2911,7 +3090,11 @@ class PetApp:
         elif rid == "wake_up":
             self._do_care("wake", "nut", "起床")
         elif rid == "play_peer":
-            self.execute_intent({"kind": "social", "social_kind": "play"})
+            winter = self._scene_theme().startswith("winter_")
+            if winter and self.bridge.get("link_online"):
+                self._trigger_scene_fx("snowball_throw")
+            self.execute_intent({"kind": "social", "social_kind": "play",
+                                 "text": "来打雪仗！" if winter else ""})
         elif rid == "train_delegate":
             self.execute_intent({"kind": "delegate", "task": "请给我出一道适合训练的小题目，并用一句话鼓励我。"})
         elif rid == "t_photo":
@@ -2923,7 +3106,11 @@ class PetApp:
         elif rid == "social_visit":
             self.execute_intent({"kind": "social", "social_kind": "visit"})
         elif rid == "social_play":
-            self.execute_intent({"kind": "social", "social_kind": "play"})
+            winter = self._scene_theme().startswith("winter_")
+            if winter and self.bridge.get("link_online"):
+                self._trigger_scene_fx("snowball_throw")
+            self.execute_intent({"kind": "social", "social_kind": "play",
+                                 "text": "来打雪仗！" if winter else ""})
         elif rid == "social_gift":
             self.execute_intent({"kind": "social", "social_kind": "gift", "nuts": 10})
         elif rid == "social_praise":
@@ -4089,9 +4276,51 @@ class PetApp:
 
     # ------------------------------------------------------------- render
     # ------------------------------------------------------------ render
+    def _scene_state(self):
+        sc = self.pet.get("scene") if isinstance(self.pet, dict) else None
+        return sc if isinstance(sc, dict) else {}
+
+    def _scene_theme(self, ts=None):
+        return resolve_scene_theme(self._scene_state().get("theme_override"), ts)
+
+    def _snowman_built(self, theme=None):
+        ts = float(self._scene_state().get("snowman") or 0)
+        if ts <= 0:
+            return False
+        # 雪人只在冬季主题显示，换到春夏秋自动隐藏（不破坏已存记录，切回冬天还能看到）
+        return str(theme or self._scene_theme()).startswith("winter_")
+
+    def _season_play_info(self):
+        """按当前场景主题给出「玩耍」抽屉里的季节限定玩法（仍复用 play 动作，不新增照顾 op）。"""
+        theme = self._scene_theme()
+        parts = theme.split("_", 1)
+        season = parts[0]
+        daypart = parts[1] if len(parts) > 1 else "day"
+        if season == "winter":
+            return {"title": "堆雪人", "desc": "滚雪球堆个雪人 · 心情 +14 · 精力 -8 · 松果币 +1",
+                    "tag": "冬季限定", "scene": "snowman", "icon": "play"}
+        if season == "spring":
+            return {"title": "追花瓣", "desc": "在花瓣雨里转圈圈 · 心情 +14 · 精力 -8 · 松果币 +1",
+                    "tag": "春季限定", "scene": "petals", "icon": "play"}
+        if season == "summer":
+            night = daypart in ("night", "dusk")
+            return {"title": "扑萤火虫" if night else "追蝴蝶",
+                    "desc": ("和萤火虫捉迷藏 · 心情 +14 · 精力 -8 · 松果币 +1" if night
+                             else "在花丛边追蝴蝶 · 心情 +14 · 精力 -8 · 松果币 +1"),
+                    "tag": "夏夜限定" if night else "夏季限定",
+                    "scene": "fireflies" if night else "butterflies", "icon": "play"}
+        return {"title": "扫落叶", "desc": "踩着落叶堆打滚 · 心情 +14 · 精力 -8 · 松果币 +1",
+                "tag": "秋季限定", "scene": "leaves", "icon": "play"}
+
     def _scene_face(self, t):
         if self.recording:
             return "listening"
+        fx = self.scene_fx if isinstance(self.scene_fx, dict) else None
+        if fx and t < float(fx.get("start") or 0) + float(fx.get("dur") or 0):
+            if fx.get("kind") == "snowball_hit":
+                return "tired"
+            if fx.get("kind") == "snowball_throw":
+                return "excited"
         cheering = (self.cheer_until - t) > 0
         chewing = (self.chewing_until - t) > 0
         if chewing:
@@ -4118,6 +4347,7 @@ class PetApp:
             int(self.pet.get("xp") or 0), int(self.pet.get("xp_need") or 0),
             round(float(self.pet.get("xp_ratio") or 0), 4),
             bool(self.pet.get("resting")), int(self.pet.get("form") or 1),
+            self._scene_theme(),
             int(self.pet.get("friend_count") or 0), str(self.pet.get("top_skill")),
             str(self.pet.get("next_stage")), str(self.pet.get("mood_label")),
             bool(self.connected), bool(self.bridge.get("link_online")),
@@ -4318,9 +4548,10 @@ class PetApp:
     def _render_home_stage_base(self, dst, p):
         sx, sy, sw, sh = RECTS["stage"]
         draw_shadow_card(dst, sx, sy, sw, sh, 14, p["panel"], p["border"], shadow=True, shadow_dy=3)
-        # 3.5.1 全舞台场景底图（612×340，夜晚松果森林空地）：铺满整块舞台替代原先大片空置的纯色面板；
-        # 图内已烘焙圆角与 1px 描边；素材缺失时自动退回上面的纯色卡片。精灵图与底图同源裁切、像素对齐。
-        stage_bg = _asset_stage_bg(int(self.pet.get("form") or 1))
+        # 3.6 全舞台场景底图（612×340，四季×时段 16 主题）：铺满整块舞台替代空置面板；
+        # 图内已烘焙圆角与 1px 描边；素材缺失时自动退回上面的纯色卡片。精灵图与底图同主题同源裁切、像素对齐。
+        theme = self._scene_theme()
+        stage_bg = _asset_stage_bg(int(self.pet.get("form") or 1), theme)
         if stage_bg is not None:
             try:
                 dst.draw_image(sx, sy, stage_bg)
@@ -4993,13 +5224,224 @@ class PetApp:
             self._render_sheet_row(dst, p, row_item)
         draw_center(dst, px + pw // 2, py + ph - 22, "一次性配置页 · 关闭抽屉即取消 · 服务器端强制 ID 与名称唯一", p["dim"], "pet12")
 
+    def _render_snowman(self, dst, t):
+        """3.6 冬季互动雪人：底/中/头三球 + 纽扣、围巾、胡萝卜鼻、树枝手、小帽子；堆建时按进度逐级长出。"""
+        cx = 452
+        fx = self.scene_fx if isinstance(self.scene_fx, dict) else None
+        building = bool(fx and fx.get("kind") == "snowman_build" and t < float(fx.get("start") or 0) + float(fx.get("dur") or 0))
+        prog = 1.0
+        if building:
+            prog = max(0.0, min(1.0, (t - float(fx.get("start") or 0)) / max(0.1, float(fx.get("dur") or 1.0))))
+        theme = self._scene_theme()
+        daypart = theme.split("_")[-1]
+        snow = pal_color((248, 251, 255))
+        shadow = pal_color((198, 218, 238))
+        edge = pal_color((132, 166, 198))
+        dark = pal_color((48, 60, 74))
+        # 雪地投影（底部大球后露出一圈，让白球在亮雪地上也有轮廓）
+        if prog > 0.03:
+            dst.draw_circle(cx, 297, 24, pal_color((168, 194, 220)) if daypart in ("morning", "day") else pal_color((34, 54, 78)), -1)
+
+        def grow(a, b):
+            return max(0.0, min(1.0, (prog - a) / (b - a)))
+
+        for cy, r0, seg in ((276, 22, (0.0, 0.35)), (248, 16, (0.32, 0.68)), (226, 12, (0.65, 0.90))):
+            f = grow(seg[0], seg[1])
+            if f <= 0.0:
+                continue
+            rr = max(2, int(round(r0 * (0.3 + 0.7 * f))))
+            dst.draw_circle(cx, cy, rr, edge, -1)
+            dst.draw_circle(cx, cy, max(1, rr - 1), snow, -1)
+            dst.draw_circle(cx - max(2, rr // 3), cy - max(1, rr // 4), max(2, rr // 2), shadow, -1)
+            dst.draw_circle(cx - max(2, rr // 3), cy - max(1, rr // 4), max(1, rr // 3), pal_color((255, 255, 255)), -1)
+        deco = grow(0.86, 1.0)
+        if deco > 0.0:
+            # 围巾（红围巾 + 金色条纹 + 垂下的一端）
+            if deco > 0.15:
+                dst.draw_line(cx - 10, 238, cx + 10, 238, pal_color((206, 72, 66)), 4)
+                dst.draw_line(cx + 8, 239, cx + 12, 248, pal_color((206, 72, 66)), 3)
+                dst.draw_line(cx - 4, 238, cx + 2, 238, pal_color((246, 196, 84)), 1)
+            # 纽扣
+            if deco > 0.3:
+                for by in (243, 251, 259):
+                    dst.draw_circle(cx, by, 2, dark, -1)
+            # 五官：眼睛 + 胡萝卜鼻 + 微笑
+            if deco > 0.45:
+                dst.draw_circle(cx - 4, 222, 2, dark, -1)
+                dst.draw_circle(cx + 4, 222, 2, dark, -1)
+                dst.draw_line(cx, 225, cx + 10, 227, pal_color((240, 132, 44)), 3)
+                dst.draw_line(cx - 3, 230, cx + 3, 230, pal_color((150, 84, 60)), 1)
+            # 树枝手臂
+            if deco > 0.6:
+                branch = pal_color((112, 76, 48))
+                dst.draw_line(cx - 14, 250, cx - 30, 240, branch, 2)
+                dst.draw_line(cx - 26, 242, cx - 30, 234, branch, 2)
+                dst.draw_line(cx + 14, 250, cx + 30, 242, branch, 2)
+                dst.draw_line(cx + 27, 244, cx + 32, 236, branch, 2)
+            # 小帽子（深蓝桶帽 + 金帽带）
+            if deco > 0.8:
+                hat = pal_color((44, 66, 96))
+                dst.draw_rect(cx - 12, 213, 24, 4, hat, -1)
+                dst.draw_rect(cx - 8, 203, 16, 11, hat, -1)
+                dst.draw_rect(cx - 8, 211, 16, 2, pal_color((246, 196, 84)), -1)
+        if building and prog < 0.95:
+            # 堆建时飘起的小雪团
+            for i in range(6):
+                ph = (prog * 2.2 + i / 6.0) % 1.0
+                ang = i * 1.047 + prog * 4.0
+                pxx = int(cx + 28 * math.cos(ang) * (1.05 - ph * 0.5))
+                pyy = int(288 - 42 * ph - 8 * math.sin(ang))
+                dst.draw_circle(pxx, pyy, 2, pal_color((240, 248, 255)), -1)
+
+    def _render_burst(self, dst, cx, cy, p, colors, n, radius, drift=0.0, gravity=0.0, size=3):
+        for i in range(n):
+            ang = i * 2.399963 + 0.7
+            sp = radius * (0.45 + 0.55 * ((i * 37) % 100) / 100.0)
+            dist = sp * p
+            px = int(cx + math.cos(ang) * dist + drift * p * math.sin(i * 1.3))
+            py = int(cy + math.sin(ang) * dist * 0.78 - 20 * math.sin(math.pi * p) + gravity * p * p)
+            r = max(1, int(size * (1.0 - p * 0.45)))
+            col = pal_color(colors[i % len(colors)])
+            dst.draw_circle(px, py, r, col, -1)
+            if r > 1:
+                dst.draw_circle(px - max(1, r // 2), py - max(1, r // 2), max(1, r - 2), pal_color((255, 250, 236)), -1)
+
+    def _render_snowball_throw(self, dst, p):
+        x0, y0, x1, y1 = 368, 230, 452, 250
+        for i in range(4):
+            bp = p * 1.15 - i * 0.14
+            if bp < 0.0 or bp > 1.0:
+                continue
+            px = int(x0 + (x1 - x0) * bp)
+            py = int(y0 + (y1 - y0) * bp - 46 * math.sin(math.pi * bp))
+            dst.draw_circle(px, py, 5, pal_color((170, 198, 226)), -1)
+            dst.draw_circle(px, py, 4, pal_color((248, 252, 255)), -1)
+            dst.draw_circle(px - 1, py - 1, 1, pal_color((255, 255, 255)), -1)
+        if p > 0.80:
+            ip = min(1.0, (p - 0.80) / 0.20)
+            rr = int(6 + 16 * ip)
+            for k in range(5):
+                ang = k * 1.2566 + 0.3
+                px = int(x1 + math.cos(ang) * rr)
+                py = int(y1 + math.sin(ang) * rr * 0.72)
+                dst.draw_circle(px, py, max(1, int(4 * (1.0 - ip * 0.6))), pal_color((240, 248, 255)), -1)
+
+    def _render_scene_fx(self, dst, t):
+        """3.6 互动特效：打雪仗抛物线雪球 / 被雪球击中 / 追花瓣 / 扑萤火虫 / 扫落叶 / 追蝴蝶。"""
+        fx = self.scene_fx if isinstance(self.scene_fx, dict) else None
+        if not fx:
+            return
+        kind = str(fx.get("kind") or "")
+        start = float(fx.get("start") or 0)
+        dur = max(0.1, float(fx.get("dur") or 1.0))
+        age = t - start
+        if age < 0.0 or age >= dur:
+            return
+        p = age / dur
+        if kind == "snowball_throw":
+            self._render_snowball_throw(dst, p)
+        elif kind == "snowball_hit":
+            self._render_burst(dst, 344, 208, p, [(240, 248, 255), (196, 222, 246), (255, 255, 255)], 10, 50, size=4)
+        elif kind == "petals":
+            self._render_burst(dst, 330, 200, p, [(246, 168, 196), (255, 206, 224), (236, 116, 152)], 14, 92, drift=32, size=3)
+        elif kind == "leaves":
+            self._render_burst(dst, 330, 204, p, [(232, 150, 52), (246, 196, 84), (204, 104, 44)], 14, 88, drift=20, gravity=70, size=4)
+        elif kind == "butterflies":
+            for i in range(8):
+                ang = i * 1.9 + p * 3.2
+                dist = (18 + 58 * p) * (0.6 + 0.4 * ((i * 29) % 100) / 100.0)
+                px = int(330 + math.cos(ang) * dist)
+                py = int(200 + math.sin(ang) * dist * 0.72 - 26 * p)
+                flap = int(2 + 2 * abs(math.sin(p * 15 + i * 1.7)))
+                col = (pal_color((250, 206, 112)), pal_color((176, 214, 248)), pal_color((246, 170, 200)))[i % 3]
+                dst.draw_circle(px - flap, py, 3, col, -1)
+                dst.draw_circle(px + flap, py, 3, col, -1)
+                dst.draw_circle(px, py, 1, pal_color((96, 78, 62)), -1)
+        elif kind == "fireflies":
+            for i in range(14):
+                ang = i * 1.7 + p * 2.4
+                rad = 24 + 72 * p * (0.5 + 0.5 * ((i * 29) % 100) / 100.0)
+                px = int(330 + math.cos(ang) * rad)
+                py = int(205 + math.sin(ang) * rad * 0.7 - 36 * p)
+                glow = 0.5 + 0.5 * math.sin(p * 14 + i * 1.3)
+                dst.draw_circle(px, py, 4, pal_color((150 + int(40 * glow), 190, 72)), -1)
+                dst.draw_circle(px, py, 2, pal_color((255, 244, 152)), -1)
+
+    def _render_scene_weather(self, dst, p, t, theme):
+        """3.6 季节环境粒子：冬雪 / 春樱花瓣 / 夏夜萤火虫·昼蝴蝶 / 秋落叶；确定性计算位置，不逐帧 random。"""
+        bits = str(theme or "winter_day").split("_")
+        season = bits[0] if bits else "winter"
+        daypart = bits[1] if len(bits) > 1 else "day"
+        sx, sy, sw, sh = [int(v) for v in RECTS["stage"]]
+        x0 = sx + 8
+        w = max(20, sw - 16)
+        y0 = sy + 4
+        h = 250
+        if season == "winter":
+            # 白天晨光雪景用蓝灰雪点保证在亮天空上可见；夜晚用亮白雪点
+            col = pal_color((118, 154, 190)) if daypart in ("morning", "day") else pal_color((228, 242, 254))
+            for i in range(20):
+                sp = 16 + 26 * _scene_hash(i, 1)
+                drift = 8 + 16 * _scene_hash(i, 2)
+                px = x0 + (_scene_hash(i, 3) * w + t * drift + 9 * math.sin(t * 0.8 + i)) % w
+                py = y0 + (_scene_hash(i, 4) * h + t * sp) % h
+                rr = 2 if _scene_hash(i, 5) > 0.62 else 1
+                dst.draw_circle(int(px), int(py), rr, col, -1)
+        elif season == "spring":
+            cols = [pal_color((246, 168, 196)), pal_color((255, 214, 228)), pal_color((236, 140, 172))]
+            for i in range(12):
+                sp = 14 + 18 * _scene_hash(i, 11)
+                px = x0 + (_scene_hash(i, 12) * w + t * (14 + 16 * _scene_hash(i, 13)) + 18 * math.sin(t * 1.1 + i * 0.9)) % w
+                py = y0 + (_scene_hash(i, 14) * h + t * sp) % h
+                col = cols[i % 3]
+                wob = int(2 * math.sin(t * 3.0 + i))
+                xi, yi = int(px), int(py)
+                dst.draw_circle(xi, yi, 2, col, -1)
+                dst.draw_circle(xi + 2 + wob, yi - 1, 2, col, -1)
+                dst.draw_circle(xi + 1, yi, 1, pal_color((255, 238, 244)), -1)
+        elif season == "summer":
+            if daypart in ("night", "dusk"):
+                for i in range(10):
+                    base_x = x0 + _scene_hash(i, 21) * w
+                    base_y = y0 + 30 + _scene_hash(i, 22) * (h - 60)
+                    px = int(base_x + 14 * math.sin(t * 0.6 + i * 1.7))
+                    py = int(base_y + 10 * math.cos(t * 0.45 + i * 2.1))
+                    glow = 0.5 + 0.5 * math.sin(t * 2.6 + i * 1.9)
+                    dst.draw_circle(px, py, 3, pal_color((150 + int(50 * glow), 190 + int(24 * glow), 72)), -1)
+                    dst.draw_circle(px, py, 1 + (1 if glow > 0.72 else 0), pal_color((255, 246, 170)), -1)
+            else:
+                for i in range(7):
+                    px = x0 + (_scene_hash(i, 31) * w + 16 * math.sin(t * 0.7 + i * 2.0)) % w
+                    py = y0 + 26 + _scene_hash(i, 32) * (h - 70) + 10 * math.sin(t * 1.3 + i)
+                    dst.draw_circle(int(px), int(py), 1, pal_color((255, 240, 170)), -1)
+                bcols = [pal_color((250, 206, 112)), pal_color((176, 214, 248))]
+                for i in range(2):
+                    bx = int(sx + 150 + i * 190 + 34 * math.sin(t * 0.55 + i * 2.2))
+                    by = int(sy + 122 + 24 * math.sin(t * 0.9 + i * 2.4))
+                    flap = int(3 + 3 * abs(math.sin(t * 6.0 + i)))
+                    dst.draw_circle(bx - flap, by, 3, bcols[i], -1)
+                    dst.draw_circle(bx + flap, by, 3, bcols[i], -1)
+                    dst.draw_circle(bx, by, 1, pal_color((90, 74, 60)), -1)
+        else:
+            cols = [pal_color((232, 150, 52)), pal_color((246, 196, 84)), pal_color((204, 104, 44)), pal_color((224, 116, 58))]
+            for i in range(12):
+                sp = 16 + 20 * _scene_hash(i, 41)
+                px = x0 + (_scene_hash(i, 42) * w + t * (24 + 16 * _scene_hash(i, 43)) + 20 * math.sin(t * 1.2 + i * 1.1)) % w
+                py = y0 + (_scene_hash(i, 44) * h + t * sp) % h
+                col = cols[i % 4]
+                xi, yi = int(px), int(py)
+                dst.draw_circle(xi, yi, 3, col, -1)
+                dst.draw_circle(xi + 2, yi - 1, 2, cols[(i + 1) % 4], -1)
+                dst.draw_line(xi - 2, yi + 1, xi + 3, yi + 1, pal_color((150, 92, 40)), 1)
+
     def _render_stage_live(self, dst, p, t):
-        """舞台动态层：精灵插画 + 主动生活动作（轻微浮动）+ 粒子。"""
+        """舞台动态层：按当前季节×时段主题取精灵插画 + 动态雪人 + 互动特效 + 季节粒子 + 生活动作。"""
         now = time.monotonic()
         form = max(1, min(4, int(self.pet.get("form") or 1)))
+        theme = self._scene_theme()
         face = self._scene_face(t)
         pose = int(t * 1.7) % 2
-        sprite = _asset_scene(form, face, pose)
+        sprite = _asset_scene(form, face, pose, theme)
         life_act = ""
         if t < float((self.life or {}).get("until") or 0):
             life_act = str(self.life.get("act") or "")
@@ -5018,11 +5460,18 @@ class PetApp:
             except Exception:
                 drawn = False
         if not drawn:
-            # 3.5.1 精灵素材缺失时的兜底：直接矢量画在舞台场景底图上，不再铺一块遮住背景的纯色矩形
+            # 3.6 精灵素材缺失时的兜底：直接矢量画在对应主题舞台底图上，不再铺一块遮住背景的纯色矩形
             draw_pet_character(
                 dst, p, 320, 160, form=form, face=face, t=t, scale=1.0,
                 blink=(face == "blink"), cheering=max(0.0, self.cheer_until - t),
             )
+        # 冬季已堆好的雪人（或正在堆建中）常驻场景，位于宠物右侧、木路牌左侧
+        fx = self.scene_fx if isinstance(self.scene_fx, dict) else None
+        building_snowman = bool(fx and fx.get("kind") == "snowman_build" and t < float(fx.get("start") or 0) + float(fx.get("dur") or 0))
+        if self._snowman_built(theme) or building_snowman:
+            self._render_snowman(dst, t)
+        self._render_scene_fx(dst, t)
+        self._render_scene_weather(dst, p, t, theme)
         for pt in self.particles:
             age = (now - pt["born"]) / float(pt["life"])
             if age < 0 or age > 1:

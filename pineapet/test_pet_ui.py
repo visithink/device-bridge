@@ -933,8 +933,15 @@ class RemoteInstallerSimulationTests(unittest.TestCase):
         self.assertIn("assets/bg.jpg", asset_keys)
         self.assertIn("assets/badge.png", asset_keys)
         for form in (1, 2, 3, 4):
-            self.assertIn(f"assets/s_{form}_happy_0.jpg", asset_keys)
-            self.assertIn(f"assets/stage_{form}.jpg", asset_keys)
+            self.assertIn(f"assets/s_winter_day_{form}_happy_0.jpg", asset_keys)
+            self.assertIn(f"assets/stage_winter_day_{form}.jpg", asset_keys)
+        # 3.6 动态主题：16 套主题的舞台与精灵素材都随安装包下发
+        for theme in pet_main.SCENE_THEME_KEYS:
+            for form in (1, 2, 3, 4):
+                self.assertIn(f"assets/stage_{theme}_{form}.jpg", asset_keys)
+        self.assertIn("assets/s_spring_night_3_listening_1.jpg", asset_keys)
+        self.assertEqual(len([k for k in asset_keys if k.startswith("assets/stage_")]), 64)
+        self.assertEqual(len([k for k in asset_keys if k.startswith("assets/s_")]), 1152)
         # 拒绝路径穿越与任意可执行文件进入安装包
         bad = dict(data)
         import base64
@@ -951,7 +958,8 @@ class RemoteInstallerSimulationTests(unittest.TestCase):
         target = self.apps / "pineapet"
         rc, out, err = self._run_remote("install", payload)
         self.assertEqual(rc, 0, f"{out}\n{err}")
-        self.assertTrue((target / "assets" / "s_2_happy_0.jpg").is_file())
+        self.assertTrue((target / "assets" / "s_winter_day_2_happy_0.jpg").is_file())
+        self.assertTrue((target / "assets" / "stage_spring_night_2.jpg").is_file())
 
         cmd = self.installer.remote_command("status")
         self.assertIn("PET_INSTALL_ACTION=status", cmd)
@@ -979,16 +987,27 @@ class RemoteInstallerSimulationTests(unittest.TestCase):
         for form in (1, 2, 3, 4):
             self.ui.pending = []
             self.ui.preview_img = None
+            self.ui.pet["scene"] = {"theme_override": "winter_day", "snowman": 0}
             self.ui.pet.update({"form": form, "mood_face": "happy", "level": form * 6})
             images.clear()
             with mock.patch.object(preview_mock.MockImageObj, "draw_image", spy_image):
                 self.ui.render(dst)
             self.assertIn((pet_main.SCENE_VIEW_X, pet_main.SCENE_VIEW_Y, 356, 204), images, f"form={form} 应使用预渲染场景精灵图")
-            # 3.5.1：整块舞台先铺 612×340 全舞台背景（夜晚松果森林空地），不再是空置纯色面板
-            self.assertIn((14, 46, 612, 340), images, f"form={form} 应绘制全舞台背景 stage_{form}.jpg")
-            stage_img = pet_main._asset_stage_bg(form)
-            self.assertIsNotNone(stage_img, f"stage_{form}.jpg 应存在并可加载")
+            # 3.6：整块舞台铺 612×340 主题背景（当前按真实时间自动选主题，这里固定 winter_day 验证）
+            self.assertIn((14, 46, 612, 340), images, f"form={form} 应绘制全舞台背景 stage_winter_day_{form}.jpg")
+            stage_img = pet_main._asset_stage_bg(form, "winter_day")
+            self.assertIsNotNone(stage_img, f"stage_winter_day_{form}.jpg 应存在并可加载")
             self.assertEqual((int(stage_img.width()), int(stage_img.height())), (612, 340))
+        # 16 套主题 × 4 形态素材齐全，且不同主题取到不同底图
+        for theme in pet_main.SCENE_THEME_KEYS:
+            for form in (1, 2, 3, 4):
+                img = pet_main._asset_stage_bg(form, theme)
+                self.assertIsNotNone(img, f"{theme} form={form} 舞台素材缺失")
+                sp = pet_main._asset_scene(form, "happy", 0, theme)
+                self.assertIsNotNone(sp, f"{theme} form={form} 精灵素材缺失")
+        self.ui.pet["scene"] = {"theme_override": "spring_day", "snowman": 0}
+        self.assertIsNotNone(pet_main._asset_stage_bg(1, self.ui._scene_theme()))
+        self.ui.pet["scene"] = {"theme_override": "winter_day", "snowman": 0}
         # 录音时切换到 listening 表情素材
         self.ui.pet["mood_face"] = "happy"
         self.ui.recording = True
@@ -2001,10 +2020,11 @@ class HomeDrawerSheetTests(unittest.TestCase):
             texts.append(str(text))
             return orig_draw_text(dst, x, y, text, color, font)
 
-        self.ui.pet.update({"nuts": 12, "unread": 1, "inbox": [{"from_pet": "栗栗", "kind": "message", "text": "来串门呀", "read": False}]})
+        self.ui.pet.update({"nuts": 12, "unread": 1, "inbox": [{"from_pet": "栗栗", "kind": "message", "text": "来串门呀", "read": False}],
+                            "scene": {"theme_override": "winter_day", "snowman": 0}})
         expected = {
             "feed": ["喂食", "松子", "蜂蜜蛋糕"],
-            "play": ["玩耍", "贴贴 · 摸摸头", "捉光点", "找对端小伙伴玩"],
+            "play": ["玩耍", "贴贴 · 摸摸头", "堆雪人", "打雪仗 · 联机", "冬季限定"],
             "train": ["训练", "开始特训", "本领熟练度", "命令 Lv.3"],
             "sleep": ["睡觉", "盖被子睡觉", "叫醒果仔"],
             "more": ["更多操作", "AI 设置", "远端配置", "拍照", "识图", "串门社交", "好友来信", "委派对端", "朗读", "退出应用"],
@@ -3055,3 +3075,263 @@ class SwipeNavigationTests(unittest.TestCase):
             self.ui.render(dst)
         self.assertIn("设备", texts)
         self.assertNotIn("陪伴", texts)
+class SceneThemeV36Tests(unittest.TestCase):
+    """3.6 动态场景：时间/季节主题引擎、季节玩耍抽屉、雪人/打雪仗特效与 scene 事件。"""
+
+    def setUp(self):
+        self.ui = pet_main.PetApp()
+        self.ui.pet = {
+            "name": "果仔", "level": 3, "xp": 20, "xp_need": 80, "xp_ratio": 0.25,
+            "satiety": 70, "mood": 80, "energy": 60, "affection": 50, "nuts": 12,
+            "mood_face": "happy", "mood_label": "开心", "resting": False, "form": 2,
+            "stage_name": "松果精灵", "top_skill": "社交 Lv.2", "next_stage": {"level": 5, "name": "松果精灵"},
+            "unread": 0, "friend_count": 1, "memory_count": 4, "badges": ["初次贴贴"],
+            "skills": {"shell": {"label": "命令", "lv": 3}, "social": {"label": "社交", "lv": 2}},
+            "inbox": [],
+            "scene": {"theme_override": "winter_day", "snowman": 0, "last_event": "", "updated_ts": 0},
+        }
+        self.ui.bridge = {"peers": ["b"], "link_online": True, "mode": "direct"}
+        self.ui.target_peer = "b"
+        self.ui.connected = True
+        self.ui.reply = "最近的一句话"
+        self.calls = []
+        self.stub_response = {
+            "ok": True, "reply": "好耶", "message_id": "m-scene",
+            "care": {"ok": True, "action": "play", "mood": 92, "energy": 55, "affection": 53, "nuts": 13},
+            "scene": {"theme_override": "winter_day", "snowman": 0, "auto_theme": "winter_day",
+                      "theme": "winter_day", "label": "冬·白天", "snowman_visible": False},
+        }
+
+        def fake_action(body, timeout=15.0):
+            self.calls.append(dict(body))
+            return self.stub_response
+
+        self.ui.client.pet_action = fake_action
+        self.ui.client.pet_get = lambda path, timeout=3.0: {"ok": True}
+        self.ui.client.ensure_agent = lambda timeout=10.0: True
+
+    def _flush(self, timeout=2.5):
+        t0 = time.monotonic()
+        while self.ui.busy_op is not None and time.monotonic() - t0 < timeout:
+            self.ui.advance()
+            time.sleep(0.01)
+        self.ui.advance()
+
+    def _tap(self, xy):
+        x, y = xy
+        self.ui.handle_touch(x, y, False, True, False)
+        self.ui.handle_touch(x, y, False, False, True)
+
+    def _row_center(self, kind, rid):
+        model = self.ui._sheet_model(kind)
+        row = next(r for r in (model.get("rows") or []) if r["id"] == rid)
+        return center(row["rect"])
+
+    def _render(self):
+        dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
+        self.ui.render(dst)
+        return dst
+
+    def test_101_scene_time_mapping_and_resolve(self):
+        self.assertEqual(pet_main.scene_season_for_month(3), "spring")
+        self.assertEqual(pet_main.scene_season_for_month(5), "spring")
+        self.assertEqual(pet_main.scene_season_for_month(6), "summer")
+        self.assertEqual(pet_main.scene_season_for_month(8), "summer")
+        self.assertEqual(pet_main.scene_season_for_month(9), "autumn")
+        self.assertEqual(pet_main.scene_season_for_month(11), "autumn")
+        for m in (12, 1, 2):
+            self.assertEqual(pet_main.scene_season_for_month(m), "winter")
+        self.assertEqual(pet_main.scene_daypart_for_hour(4), "night")
+        self.assertEqual(pet_main.scene_daypart_for_hour(5), "morning")
+        self.assertEqual(pet_main.scene_daypart_for_hour(9), "morning")
+        self.assertEqual(pet_main.scene_daypart_for_hour(10), "day")
+        self.assertEqual(pet_main.scene_daypart_for_hour(15), "day")
+        self.assertEqual(pet_main.scene_daypart_for_hour(16), "dusk")
+        self.assertEqual(pet_main.scene_daypart_for_hour(18), "dusk")
+        self.assertEqual(pet_main.scene_daypart_for_hour(19), "night")
+        self.assertEqual(pet_main.scene_daypart_for_hour(0), "night")
+        # 用户举例：冬天早上 9 点 → winter_morning（素材为近白冷晨光）
+        ts_winter_9 = time.mktime((2026, 12, 24, 9, 0, 0, 0, 0, -1))
+        self.assertEqual(pet_main.auto_scene_theme(ts_winter_9), "winter_morning")
+        ts_summer_21 = time.mktime((2026, 7, 10, 21, 0, 0, 0, 0, -1))
+        self.assertEqual(pet_main.auto_scene_theme(ts_summer_21), "summer_night")
+        self.assertEqual(len(pet_main.SCENE_THEME_KEYS), 16)
+        self.assertEqual(pet_main.SCENE_THEME_LABELS["winter_night"], "冬·夜晚")
+        # 手动覆盖优先；非法/空回退自动
+        self.assertEqual(pet_main.resolve_scene_theme("spring_dusk", ts_winter_9), "spring_dusk")
+        self.assertEqual(pet_main.resolve_scene_theme("", ts_winter_9), "winter_morning")
+        self.assertEqual(pet_main.resolve_scene_theme("bogus", ts_winter_9), "winter_morning")
+        self.assertEqual(pet_main.resolve_scene_theme(None, ts_summer_21), "summer_night")
+
+    def test_102_play_sheet_seasonal_labels_keep_row_ids(self):
+        self.ui.pet["energy"] = 60
+        cases = {
+            "winter_day": ("堆雪人", "打雪仗 · 联机", "冬季限定"),
+            "spring_day": ("追花瓣", "找对端小伙伴玩", "春季限定"),
+            "summer_day": ("追蝴蝶", "找对端小伙伴玩", "夏季限定"),
+            "summer_night": ("扑萤火虫", "找对端小伙伴玩", "夏夜限定"),
+            "autumn_dusk": ("扫落叶", "找对端小伙伴玩", "秋季限定"),
+        }
+        for theme, (local_title, peer_title, tag) in cases.items():
+            with self.subTest(theme=theme):
+                self.ui.pet["scene"] = {"theme_override": theme, "snowman": 0}
+                model = self.ui._sheet_model("play")
+                rows = model["rows"]
+                self.assertEqual([r["id"] for r in rows], ["play_pat", "play_local", "play_peer"])
+                self.assertEqual(rows[1]["title"], local_title)
+                self.assertEqual(rows[1]["tag"], tag)
+                self.assertEqual(rows[2]["title"], peer_title)
+                self.assertIn(pet_main.SCENE_THEME_LABELS[theme], model.get("subtitle", ""))
+                # 文案与布局都能安全渲染
+                dst = preview_mock.MockImageModule.Image(640, 480)
+                self.ui.render(dst)
+
+    def test_103_winter_play_local_builds_snowman_after_care_success(self):
+        self.ui.pet["scene"] = {"theme_override": "winter_day", "snowman": 0}
+        self._tap(center(pet_main.RECTS["play"]))
+        self._tap(self._row_center("play", "play_local"))
+        self._flush()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]["op"], "play")
+        self.assertNotIn("scene_action", self.calls[0], "后台兼容：play 仍走原 op，不带额外字段")
+        self.assertIsNotNone(self.ui.scene_fx)
+        self.assertEqual(self.ui.scene_fx["kind"], "snowman_build")
+        self.assertGreater(float(self.ui.pet["scene"].get("snowman") or 0), 0)
+        self.assertTrue(self.ui._snowman_built("winter_day"))
+        self.assertFalse(self.ui._snowman_built("spring_day"))
+        # 堆建中不同阶段与完成后都能安全绘制
+        now = time.monotonic()
+        for age in (0.0, 0.9, 1.8, 2.6, 3.5):
+            self.ui.scene_fx = {"kind": "snowman_build", "start": now - age, "dur": 3.2}
+            self._render()
+        # 切到春天：雪人隐藏但记录仍在；切回冬天又出现
+        self.ui.pet["scene"]["theme_override"] = "spring_day"
+        self.assertFalse(self.ui._snowman_built())
+        self.ui.pet["scene"]["theme_override"] = "winter_night"
+        self.assertTrue(self.ui._snowman_built())
+        self._render()
+
+    def test_104_play_local_failure_does_not_build_snowman(self):
+        self.ui.pet["scene"] = {"theme_override": "winter_day", "snowman": 0}
+        self.stub_response = {"ok": False, "reply": "没力气啦", "care": {"ok": False, "action": "play"}}
+        self._tap(center(pet_main.RECTS["play"]))
+        self._tap(self._row_center("play", "play_local"))
+        self._flush()
+        self.assertIsNone(self.ui.scene_fx)
+        self.assertEqual(float(self.ui.pet["scene"].get("snowman") or 0), 0)
+
+    def test_105_play_peer_sends_snowball_in_winter_only(self):
+        self.ui.pet["scene"] = {"theme_override": "winter_day", "snowman": 0}
+        self._tap(center(pet_main.RECTS["play"]))
+        self._tap(self._row_center("play", "play_peer"))
+        self._flush()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]["op"], "social")
+        self.assertEqual(self.calls[0]["kind"], "play")
+        self.assertEqual(self.calls[0]["peer"], "b")
+        self.assertEqual(self.calls[0]["text"], "来打雪仗！")
+        self.assertEqual(self.ui.scene_fx["kind"], "snowball_throw")
+        now = time.monotonic()
+        for age in (0.1, 0.5, 0.9):
+            self.ui.scene_fx = {"kind": "snowball_throw", "start": now - age, "dur": 1.1}
+            self._render()
+        # 非冬季：不触发雪球特效，文本为空
+        self.calls.clear()
+        self.ui.scene_fx = None
+        self.ui.pet["scene"] = {"theme_override": "spring_day", "snowman": 0}
+        self._tap(center(pet_main.RECTS["play"]))
+        self._tap(self._row_center("play", "play_peer"))
+        self._flush()
+        self.assertEqual(self.calls[0]["op"], "social")
+        self.assertEqual(self.calls[0]["kind"], "play")
+        self.assertEqual(self.calls[0]["text"], "")
+        self.assertIsNone(self.ui.scene_fx)
+
+    def test_106_scene_events_and_social_snowball(self):
+        # 后台广播换主题
+        self.ui._handle_event({"seq": 1, "type": "scene", "action": "theme", "theme": "spring_night",
+                               "override": "spring_night", "text": "场景换成「春·夜晚」啦～"})
+        self.assertEqual(self.ui.pet["scene"]["theme_override"], "spring_night")
+        self.assertEqual(self.ui._scene_theme(), "spring_night")
+        # 后台广播堆雪人（语音/工具触发）
+        self.ui._handle_event({"seq": 2, "type": "scene", "action": "snowman", "ts": 1234.5,
+                               "theme": "winter_day", "text": "雪人堆好啦！"})
+        self.assertEqual(float(self.ui.pet["scene"]["snowman"]), 1234.5)
+        self.assertEqual(self.ui.scene_fx["kind"], "snowman_build")
+        # 后台广播回自动主题（override 为空串）：清除手动主题，不能误当成手动 winter_day
+        self.ui._handle_event({"seq": 21, "type": "scene", "action": "theme", "theme": "winter_day",
+                               "override": "", "text": "场景回到自动啦"})
+        self.assertEqual(self.ui.pet["scene"]["theme_override"], "")
+        self.ui.pet["scene"]["theme_override"] = "autumn_dusk"
+        self.ui._handle_event({"seq": 22, "type": "scene", "action": "theme", "theme": "autumn_dusk",
+                               "override": "autumn_dusk"})
+        self.assertEqual(self.ui.pet["scene"]["theme_override"], "autumn_dusk")
+        # 后台广播清雪人（语音/工具触发）：立即清除
+        self.ui._handle_event({"seq": 20, "type": "scene", "action": "snowman_clear", "theme": "winter_day"})
+        self.assertEqual(float(self.ui.pet["scene"]["snowman"]), 0.0)
+        self.assertFalse(self.ui._snowman_built("winter_day"))
+        # 收到打雪仗事件 / 对端 play 文本：被雪球击中
+        self.ui._handle_event({"seq": 3, "type": "scene", "action": "snowball_recv"})
+        self.assertEqual(self.ui.scene_fx["kind"], "snowball_hit")
+        self.ui.scene_fx = None
+        self.ui.pet["scene"] = {"theme_override": "winter_day", "snowman": 0}
+        self.ui._handle_event({"seq": 4, "type": "social_recv", "kind": "play", "from_pet": "栗栗",
+                               "reply": "来打雪仗！", "text": "来打雪仗！", "effect": {"anim": "play"}})
+        self.assertEqual(self.ui.scene_fx["kind"], "snowball_hit")
+        # 对端发来「堆雪人」→ 本机也出现雪人
+        self.ui.pet["scene"] = {"theme_override": "winter_day", "snowman": 0}
+        self.ui._handle_event({"seq": 5, "type": "social_recv", "kind": "play", "from_pet": "栗栗",
+                               "reply": "我也堆了个雪人", "text": "我也堆了个雪人", "effect": {"anim": "play"}})
+        self.assertGreater(float(self.ui.pet["scene"].get("snowman") or 0), 0)
+        self.assertEqual(self.ui.scene_fx["kind"], "snowman_build")
+        # 返回结果里的 scene 快照回填
+        self.stub_response = {"ok": True, "reply": "好", "message_id": "m-scene2",
+                              "scene": {"theme_override": "autumn_dusk", "snowman": 88.0, "theme": "autumn_dusk"}}
+        self.ui._do_care("pat", "nut", "抚摸 · 贴贴")
+        self._flush()
+        self.assertEqual(self.ui.pet["scene"]["theme_override"], "autumn_dusk")
+        self.assertEqual(float(self.ui.pet["scene"]["snowman"]), 88.0)
+        # 换主题会让静态底板签名失效（触发重绘）
+        sig1 = self.ui._base_signature(100.0)
+        self.ui.pet["scene"]["theme_override"] = "summer_day"
+        self.assertNotEqual(sig1, self.ui._base_signature(100.0))
+
+    def test_107_all_themes_and_scene_fx_render_with_weather(self):
+        now = time.monotonic()
+        self.ui.pet["scene"] = {"theme_override": "winter_day", "snowman": 777.0}
+        for theme in pet_main.SCENE_THEME_KEYS:
+            with self.subTest(theme=theme):
+                self.ui.pet["scene"] = {"theme_override": theme, "snowman": 777.0 if theme.startswith("winter_") else 0}
+                self.ui.scene_fx = None
+                # 环境粒子每个主题都应绘制（雪/花瓣/萤火虫·蝴蝶/落叶）
+                dst = preview_mock.MockImageModule.Image(640, 480)
+                calls = []
+                orig = preview_mock.MockImageObj.draw_circle
+
+                def spy(target, cx, cy, r, color, thickness=1):
+                    calls.append((int(cx), int(cy)))
+                    return orig(target, cx, cy, r, color, thickness)
+
+                with mock.patch.object(preview_mock.MockImageObj, "draw_circle", spy):
+                    pal = pet_main.pal()
+                    self.ui._render_scene_weather(dst, pal, 1.25, theme)
+                self.assertGreater(len(calls), 0, f"{theme} 应有环境粒子")
+                sx, sy, sw, sh = pet_main.RECTS["stage"]
+                for cx, cy in calls:
+                    self.assertTrue(sx <= cx <= sx + sw and sy <= cy <= sy + sh - 20, f"{theme} 粒子跑到舞台外/被 Dock 挡住: {(cx, cy)}")
+        # 所有互动特效在进度中段可绘制
+        fx_list = [
+            ("snowball_throw", 1.1, 0.5), ("snowball_hit", 0.9, 0.4), ("petals", 2.6, 0.5),
+            ("fireflies", 2.8, 0.5), ("leaves", 2.4, 0.5), ("butterflies", 2.4, 0.5),
+            ("snowman_build", 3.2, 1.2),
+        ]
+        self.ui.pet["scene"] = {"theme_override": "winter_day", "snowman": 777.0}
+        for kind, dur, age in fx_list:
+            with self.subTest(fx=kind):
+                self.ui.scene_fx = {"kind": kind, "start": now - age, "dur": dur}
+                self._render()
+        # 特效表情：扔雪球开心、被击中疲惫
+        self.ui.scene_fx = {"kind": "snowball_hit", "start": now, "dur": 0.9}
+        self.assertEqual(self.ui._scene_face(now + 0.2), "tired")
+        self.ui.scene_fx = {"kind": "snowball_throw", "start": now, "dur": 1.1}
+        self.assertEqual(self.ui._scene_face(now + 0.2), "excited")

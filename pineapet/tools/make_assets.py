@@ -3,9 +3,9 @@
 """生成松果灵宠（PineaPet）美化版高清抗锯齿美术素材。
 
 在电脑端用 Pillow 以 3 倍超采样绘制、LANCZOS 降采样抗锯齿，预合成为不依赖运行期 alpha 的 RGB 图片：
-  - app/assets/s_<form>_<face>_<pose>.jpg : 356×204 舞台精灵图（4形态 × 9表情 × 2呼吸帧，从 612×340 全舞台母图裁切）
-  - app/assets/stage_<form>.jpg          : 612×340 陪伴页全舞台背景（夜晚松果森林空地，圆角与描边烘焙进图）
-  - app/assets/bg.jpg                    : 640×480 全局深海军蓝微渐变氛围底图
+  - app/assets/s_<theme>_<form>_<face>_<pose>.jpg : 356×204 舞台精灵图（16 主题 × 4 形态 × 9 表情 × 2 呼吸帧，从 612×340 全舞台母图裁切）
+  - app/assets/stage_<theme>_<form>.jpg          : 612×340 陪伴页全舞台背景（春夏秋冬 × 晨昼暮夜 16 主题，圆角与描边烘焙进图）
+  - app/assets/bg.jpg                            : 640×480 全局深海军蓝微渐变氛围底图
   - app/assets/badge.png                 : 36×36 顶栏松果小徽章（底色与 panel 一致，直接平贴无锯齿）
   - app/icon.png                         : 64×64 首页应用图标
 
@@ -167,15 +167,119 @@ def _ground_edge(x):
     return 300.0 - 96.0 * math.sqrt(1.0 - dx * dx)
 
 
-def make_scene_bg(form: int) -> Image.Image:
+SEASONS = ("spring", "summer", "autumn", "winter")
+DAYPARTS = ("morning", "day", "dusk", "night")
+STAGE_THEME_KEYS = tuple(f"{s}_{d}" for s in SEASONS for d in DAYPARTS)
+
+# 季节基础色（按白天自然光设计，再随时段整体调色）
+SEASON_BASE = {
+    "spring": {
+        "far_hill": (104, 138, 118), "far_pine": (56, 106, 82),
+        "near_hill": (72, 120, 84), "near_pine": (40, 92, 64),
+        "bough": ((24, 78, 50), (40, 108, 68), (66, 140, 86)),
+        "grass": ((68, 136, 82), (84, 156, 94), (102, 174, 102), (124, 192, 112)),
+        "path": (132, 172, 110), "tuft": (54, 124, 74),
+        "caps": "blossom", "flower": True, "snow": False, "leaves": False, "fireflies": 4,
+    },
+    "summer": {
+        "far_hill": (72, 124, 116), "far_pine": (34, 86, 70),
+        "near_hill": (44, 104, 78), "near_pine": (24, 74, 54),
+        "bough": ((14, 58, 44), (24, 82, 58), (42, 108, 72)),
+        "grass": ((44, 112, 72), (58, 132, 82), (74, 152, 90), (94, 172, 98)),
+        "path": (104, 146, 86), "tuft": (34, 96, 62),
+        "caps": "lush", "flower": True, "snow": False, "leaves": False, "fireflies": 10,
+    },
+    "autumn": {
+        "far_hill": (116, 102, 104), "far_pine": (104, 76, 54),
+        "near_hill": (106, 86, 62), "near_pine": (82, 60, 42),
+        "bough": ((92, 52, 30), (128, 74, 36), (166, 102, 44)),
+        "grass": ((112, 96, 48), (132, 114, 54), (152, 132, 62), (176, 150, 72)),
+        "path": (146, 124, 72), "tuft": (98, 82, 42),
+        "caps": "autumn", "flower": False, "snow": False, "leaves": True, "fireflies": 3,
+    },
+    "winter": {
+        "far_hill": (142, 170, 200), "far_pine": (34, 62, 76),
+        "near_hill": (160, 184, 208), "near_pine": (24, 48, 62),
+        "bough": ((18, 46, 50), (30, 68, 66), (48, 92, 84)),
+        "grass": ((198, 214, 232), (218, 230, 244), (236, 244, 252), (248, 252, 255)),
+        "path": (224, 234, 246), "tuft": (166, 190, 212),
+        "caps": "snow", "flower": False, "snow": True, "leaves": False, "fireflies": 0,
+    },
+}
+
+
+def _mix(a, b, t):
+    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+
+
+def _dp_adj(col, daypart, kind="normal"):
+    """把白天自然色按时段调成晨光 / 白天 / 晚霞 / 夜晚。"""
+    if daypart == "morning":
+        t = {"far": 0.32, "snow": 0.08}.get(kind, 0.16)
+        return _mix(col, (252, 250, 248), t)
+    if daypart == "day":
+        return col
+    if daypart == "dusk":
+        t = {"far": 0.18, "snow": 0.16}.get(kind, 0.26)
+        return _mix(col, (64, 42, 62), t)
+    # night
+    t = {"far": 0.52, "snow": 0.34}.get(kind, 0.58)
+    return _mix(col, (10, 20, 34), t)
+
+
+def _sky_stops(season, daypart):
+    if daypart == "night":
+        return ((0, (9, 18, 36)), (108, (13, 27, 49)), (204, (21, 43, 64)),
+                (246, (17, 34, 48)), (340, (12, 24, 36)))
+    if daypart == "dusk":
+        return ((0, (40, 36, 86)), (108, (104, 62, 112)), (204, (210, 114, 102)),
+                (246, (246, 168, 112)), (340, (116, 94, 90)))
+    if daypart == "morning":
+        base = [(0, (114, 166, 214)), (108, (174, 212, 238)), (204, (242, 247, 248)),
+                (246, (226, 240, 240)), (340, (206, 228, 226))]
+        horizon = {
+            "spring": ((253, 236, 240), (248, 230, 236), (234, 218, 222)),
+            "summer": ((252, 246, 228), (244, 238, 216), (228, 226, 204)),
+            "autumn": ((252, 240, 216), (244, 224, 194), (228, 210, 182)),
+            "winter": ((250, 252, 253), (238, 246, 248), (220, 236, 240)),
+        }[season]
+        base[2] = (204, horizon[0])
+        base[3] = (246, horizon[1])
+        base[4] = (340, horizon[2])
+        return tuple(base)
+    # day
+    base = [(0, (66, 146, 218)), (108, (122, 190, 236)), (204, (192, 226, 246)),
+            (246, (204, 232, 236)), (340, (188, 222, 220))]
+    horizon = {
+        "spring": ((208, 232, 244), (214, 238, 240), (198, 226, 222)),
+        "summer": ((184, 224, 246), (196, 234, 240), (180, 224, 220)),
+        "autumn": ((236, 226, 198), (232, 220, 190), (214, 202, 174)),
+        "winter": ((214, 234, 248), (218, 238, 242), (200, 226, 232)),
+    }[season]
+    base[2] = (204, horizon[0])
+    base[3] = (246, horizon[1])
+    base[4] = (340, horizon[2])
+    return tuple(base)
+
+
+def make_scene_bg(form: int, season: str = "winter", daypart: str = "night") -> Image.Image:
+    """生成一张 612×340 全舞台场景（3× 超采样）：
+    四季（春樱/夏萤/秋叶/冬雪）× 四时段（晨/昼/暮/夜），中央留给宠物形态主题光环。"""
+    season = season if season in SEASONS else "winter"
+    daypart = daypart if daypart in DAYPARTS else "night"
+    base = SEASON_BASE[season]
     th = STAGE_THEMES[form]
     W, H = STAGE_W * S, STAGE_H * S
     img = Image.new("RGBA", (W, H), (10, 20, 38, 255))
     d = ImageDraw.Draw(img)
+    rng = random.Random(202612 + SEASONS.index(season) * 17 + DAYPARTS.index(daypart) * 7 + form)
 
-    # 1) 夜空纵向渐变
-    stops = ((0, (9, 18, 36)), (108, (13, 27, 49)), (204, (21, 43, 64)),
-             (246, (17, 34, 48)), (340, (12, 24, 36)))
+    bright = daypart in ("morning", "day")
+    is_night = daypart == "night"
+    is_dusk = daypart == "dusk"
+
+    # 1) 天空纵向渐变
+    stops = _sky_stops(season, daypart)
     for y in range(H):
         yy = y / float(S)
         col = stops[-1][1] + (255,)
@@ -188,70 +292,153 @@ def make_scene_bg(form: int) -> Image.Image:
                 break
         d.line([(0, y), (W, y)], fill=col)
 
-    # 2) 大气光：右上月晕冷雾 / 左侧暖灯 / 地平线薄雾
-    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 438, 62, 150, 92, (56, 189, 248), 24, 34))
-    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 84, 118, 112, 118, (251, 191, 36), 22, 34))
-    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 206, 270, 40, (72, 152, 162), 22, 20))
+    # 2) 大气光
+    if is_night:
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 438, 62, 150, 92, (56, 189, 248), 24, 34))
+        lamp_glow = 22 if season != "winter" else 18
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 84, 118, 112, 118, (251, 191, 36), lamp_glow, 34))
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 206, 270, 40, (72, 152, 162), 22, 20))
+    elif is_dusk:
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 466, 164, 170, 90, (255, 148, 92), 74, 34))
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 84, 118, 104, 112, (251, 191, 36), 18, 34))
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 206, 270, 44, (255, 170, 130), 30, 22))
+    elif daypart == "morning":
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 462, 78, 140, 86, (255, 224, 170), 54, 34))
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 206, 280, 44, (255, 250, 240), 40, 22))
+    else:
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 470, 58, 150, 90, (255, 244, 196), 58, 34))
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 206, 280, 44, (230, 246, 255), 32, 22))
 
-    # 3) 星星（避开中央宠物光环区）
-    rng = random.Random(11)
-    star_lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(star_lay)
-    for _ in range(78):
-        xs = rng.uniform(6, STAGE_W - 6)
-        ys = rng.uniform(4, 190)
-        if 205 < xs < 405 and 64 < ys < 205:
-            continue
-        r = rng.uniform(0.5, 1.35)
-        a = rng.randint(70, 170)
-        col = rng.choice(((255, 244, 214), (200, 230, 255), (255, 214, 130), (190, 240, 230)))
-        sd.ellipse(_b((xs - r, ys - r, xs + r, ys + r)), fill=col + (a,))
-    img.alpha_composite(star_lay)
-    for sx_, sy_, sr, sc in ((398, 34, 3.4, 120), (472, 88, 2.6, 110), (500, 44, 2.4, 100),
-                             (146, 52, 2.8, 105), (176, 34, 2.2, 90)):
-        draw_sparkle4(d, sx_, sy_, sr, (255, 236, 186, sc))
+    # 3) 星空 / 弯月（夜晚）；晚霞余晖（黄昏）；太阳与云（晨/昼）
+    if is_night:
+        star_lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(star_lay)
+        star_n = 78 if season in ("winter", "summer") else (60 if season == "spring" else 48)
+        for _ in range(star_n):
+            xs = rng.uniform(6, STAGE_W - 6)
+            ys = rng.uniform(4, 190)
+            if 205 < xs < 405 and 64 < ys < 205:
+                continue
+            r = rng.uniform(0.5, 1.35)
+            a = rng.randint(70, 170)
+            col = rng.choice(((255, 244, 214), (200, 230, 255), (255, 214, 130), (190, 240, 230)))
+            sd.ellipse(_b((xs - r, ys - r, xs + r, ys + r)), fill=col + (a,))
+        img.alpha_composite(star_lay)
+        for sx_, sy_, sr, sc in ((398, 34, 3.4, 120), (472, 88, 2.6, 110), (500, 44, 2.4, 100),
+                                 (146, 52, 2.8, 105), (176, 34, 2.2, 90)):
+            draw_sparkle4(d, sx_, sy_, sr, (255, 236, 206, sc))
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 438, 58, 40, 40, (255, 224, 150), 64, 15))
+        moon = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        md = ImageDraw.Draw(moon)
+        md.ellipse(_b((438 - 15, 58 - 15, 438 + 15, 58 + 15)), fill=(255, 240, 196, 255))
+        md.ellipse(_b((438 - 5, 58 - 21, 438 + 27, 58 + 11)), fill=(0, 0, 0, 0))
+        img.alpha_composite(moon.filter(ImageFilter.GaussianBlur(0.3 * S)))
+    elif is_dusk:
+        # 低垂夕阳 + 晚霞云带
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 468, 168, 92, 92, (255, 190, 110), 100, 24))
+        sd_lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        sdd = ImageDraw.Draw(sd_lay)
+        sdd.ellipse(_b((468 - 24, 168 - 24, 468 + 24, 168 + 24)), fill=(255, 214, 138, 255))
+        sdd.ellipse(_b((468 - 17, 168 - 19, 468 + 19, 168 + 15)), fill=(255, 244, 206, 255))
+        img.alpha_composite(sd_lay.filter(ImageFilter.GaussianBlur(0.8 * S)))
+        cloud_lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        cld = ImageDraw.Draw(cloud_lay)
+        for cx, cy, sc in ((132, 126, 1.1), (340, 148, 0.95), (516, 102, 0.85), (232, 84, 0.7)):
+            for ox, oy, rx, ry in ((-22, 4, 20, 9), (0, 0, 26, 12), (24, 5, 18, 8), (4, 8, 32, 8)):
+                cld.ellipse(_b((cx + ox * sc - rx * sc, cy + oy * sc - ry * sc,
+                                cx + ox * sc + rx * sc, cy + oy * sc + ry * sc)), fill=(255, 196, 168, 140))
+        img.alpha_composite(cloud_lay.filter(ImageFilter.GaussianBlur(4.0 * S)))
+    else:
+        # 晨/昼：太阳 + 软云
+        sx0, sy0, sr0 = (462, 78, 17) if daypart == "morning" else (470, 58, 20)
+        sun_col = (255, 244, 214) if daypart == "morning" else (255, 250, 218)
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), sx0, sy0, 62, 62, (255, 220, 140), 90 if daypart == "morning" else 76, 22))
+        sun_lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        sud = ImageDraw.Draw(sun_lay)
+        sud.ellipse(_b((sx0 - sr0, sy0 - sr0, sx0 + sr0, sy0 + sr0)), fill=sun_col + (255,))
+        sud.ellipse(_b((sx0 - sr0 - 5, sy0 - sr0 - 5, sx0 + sr0 + 5, sy0 + sr0 + 5)),
+                    outline=(255, 236, 180, 110), width=2 * S)
+        img.alpha_composite(sun_lay.filter(ImageFilter.GaussianBlur(0.7 * S)))
+        cloud_lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        cld = ImageDraw.Draw(cloud_lay)
+        specs = ((122, 88, 1.05), (296, 126, 0.85), (524, 114, 0.9), (72, 148, 0.65)) if daypart == "morning" \
+            else ((112, 80, 1.1), (278, 116, 0.9), (430, 98, 0.8), (558, 136, 0.75))
+        ca = 170 if daypart == "morning" else 195
+        for cx, cy, sc in specs:
+            for ox, oy, rx, ry in ((-22, 4, 20, 10), (0, 0, 26, 13), (24, 5, 18, 9), (4, 8, 32, 9)):
+                cld.ellipse(_b((cx + ox * sc - rx * sc, cy + oy * sc - ry * sc,
+                                cx + ox * sc + rx * sc, cy + oy * sc + ry * sc)), fill=(255, 255, 255, ca))
+        img.alpha_composite(cloud_lay.filter(ImageFilter.GaussianBlur(4.0 * S)))
 
-    # 4) 弯月（右上，避开顶部胶囊）
-    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 438, 58, 40, 40, (255, 224, 150), 64, 15))
-    moon = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    md = ImageDraw.Draw(moon)
-    md.ellipse(_b((438 - 15, 58 - 15, 438 + 15, 58 + 15)), fill=(255, 240, 196, 255))
-    md.ellipse(_b((438 - 5, 58 - 21, 438 + 27, 58 + 11)), fill=(0, 0, 0, 0))
-    img.alpha_composite(moon.filter(ImageFilter.GaussianBlur(0.3 * S)))
-
-    # 5) 远山
+    # 4) 远山 / 远松林 / 近山 / 第二排松林
+    far_hill = _dp_adj(base["far_hill"], daypart, "far")
+    far_pine = _dp_adj(base["far_pine"], daypart, "far")
+    near_hill = _dp_adj(base["near_hill"], daypart, "far")
+    near_pine = _dp_adj(base["near_pine"], daypart, "far")
     poly(d, [(0, 214), (0, 194), (60, 176), (140, 190), (232, 170), (326, 186), (416, 168),
-             (500, 182), (562, 174), (612, 188), (612, 232), (0, 232)], (21, 41, 64, 255))
-    # 6) 远松林剪影（第一排：较浅、较高）
+             (500, 182), (562, 174), (612, 188), (612, 232), (0, 232)], far_hill + (255,))
     far_specs = [(10, 22), (34, 30), (58, 24), (84, 34), (112, 26), (140, 32), (176, 22),
                  (212, 28), (248, 20), (290, 26), (330, 22), (372, 28), (410, 20), (446, 30),
                  (482, 24), (514, 32), (546, 24), (578, 30), (602, 22)]
     for i, (px_, ph_) in enumerate(far_specs):
-        _pine_sil(d, px_, 204.0 + 4.0 * math.sin(i * 1.3), ph_, ph_ * 0.62, (14, 32, 50, 255))
-    # 7) 近山 + 第二排深色松林
+        _pine_sil(d, px_, 204.0 + 4.0 * math.sin(i * 1.3), ph_, ph_ * 0.62, far_pine + (255,))
     poly(d, [(0, 234), (0, 212), (86, 200), (178, 214), (268, 198), (356, 214), (448, 200),
-             (540, 214), (612, 204), (612, 244), (0, 244)], (15, 32, 48, 255))
+             (540, 214), (612, 204), (612, 244), (0, 244)], near_hill + (255,))
     for i, (px_, ph_) in enumerate(((24, 30), (64, 38), (104, 30), (150, 34), (196, 26), (430, 28),
                                     (470, 36), (512, 30), (552, 36), (592, 28))):
-        _pine_sil(d, px_, 224.0, ph_, ph_ * 0.66, (12, 27, 41, 255))
+        _pine_sil(d, px_, 224.0, ph_, ph_ * 0.66, near_pine + (255,))
 
-    # 8) 草地土丘（不透明覆盖下半部；大地色 + 中心提亮 + 浅土径）
+    # 5) 草地/雪地土丘（按季节主色 + 中心提亮 + 浅色小径）
+    g0, g1, g2, g3 = (_dp_adj(c, daypart, "snow" if base["snow"] else "normal") for c in base["grass"])
+    path_col = _dp_adj(base["path"], daypart, "snow" if base["snow"] else "normal")
     poly(d, [(0, 246)] + [(x, _ground_edge(x)) for x in range(0, STAGE_W + 1, 6)]
-         + [(STAGE_W, 246), (STAGE_W, 340), (0, 340)], (17, 44, 43, 255))
-    oval(d, 306, 292, 300, 72, (21, 52, 47, 255))
-    oval(d, 306, 280, 236, 56, (26, 61, 51, 255))
-    oval(d, 306, 266, 168, 38, (31, 71, 56, 255))
-    oval(d, 306, 258, 104, 15, (48, 68, 54, 255))
+         + [(STAGE_W, 246), (STAGE_W, 340), (0, 340)], g0 + (255,))
+    oval(d, 306, 292, 300, 72, g1 + (255,))
+    oval(d, 306, 280, 236, 56, g2 + (255,))
+    oval(d, 306, 266, 168, 38, g3 + (255,))
+    oval(d, 306, 258, 104, 15, path_col + (255,))
 
-    # 9) 左右大松树（树干 + 分团松枝 + 星饰/松果）
-    c_dark, c_mid, c_hi = (13, 46, 45, 255), (20, 63, 55, 255), (31, 85, 68, 255)
-    poly(d, [(50, 146), (71, 146), (79, 248), (88, 340), (44, 340), (52, 250), (42, 178)], (45, 33, 28, 255))
-    poly(d, [(58, 146), (69, 146), (76, 248), (83, 332), (66, 332), (62, 250), (54, 190)], (67, 47, 36, 255))
-    oval(d, 58, 206, 4.5, 6.5, (28, 20, 18, 255))
-    oval(d, 63, 246, 3.2, 5.0, (28, 20, 18, 255))
-    poly(d, [(582, 150), (602, 150), (607, 250), (598, 340), (560, 340), (571, 250), (576, 190)], (43, 31, 27, 255))
-    poly(d, [(583, 150), (591, 150), (585, 250), (578, 332), (566, 332), (574, 250), (578, 196)], (65, 45, 35, 255))
-    oval(d, 586, 214, 4.2, 6.2, (27, 19, 17, 255))
+    # 6) 左右大松树（树干 + 分团松枝 + 季节装饰：雪帽/花簇/秋叶）
+    bd, bm, bh = (_dp_adj(c, daypart, "normal") for c in base["bough"])
+    snow_cols = (_dp_adj((246, 250, 255), daypart, "snow"), _dp_adj((214, 228, 244), daypart, "snow")) \
+        if base["snow"] else None
+    caps = base["caps"]
+
+    def bough(cx, cy, rx, ry):
+        _bough(d, cx, cy, rx, ry, bd + (255,), bm + (255,), bh + (255,))
+        if caps == "snow" and snow_cols:
+            shi, smid = snow_cols
+            oval(d, cx - rx * 0.02, cy - ry * 0.46, rx * 0.70, ry * 0.30, shi + (240,))
+            oval(d, cx + rx * 0.20, cy - ry * 0.26, rx * 0.42, ry * 0.23, smid + (235,))
+            oval(d, cx - rx * 0.34, cy - ry * 0.32, rx * 0.28, ry * 0.17, shi + (235,))
+        elif caps == "blossom":
+            for _ in range(3):
+                bx = cx + rng.uniform(-rx * 0.62, rx * 0.62)
+                by = cy + rng.uniform(-ry * 0.52, ry * 0.12)
+                br = rng.uniform(2.6, 4.2)
+                fc = rng.choice(((255, 198, 216), (255, 170, 198), (255, 226, 236), (252, 238, 228)))
+                oval(d, bx, by, br, br * 0.82, fc + (255,), outline=(236, 152, 184, 255), width=0.5)
+        elif caps == "autumn":
+            for _ in range(3):
+                bx = cx + rng.uniform(-rx * 0.58, rx * 0.58)
+                by = cy + rng.uniform(-ry * 0.42, ry * 0.22)
+                fc = rng.choice(((236, 166, 72), (214, 112, 52), (250, 204, 96), (190, 82, 44)))
+                oval(d, bx, by, 2.8, 1.8, fc + (255,))
+        elif caps == "lush":
+            for _ in range(2):
+                bx = cx + rng.uniform(-rx * 0.45, rx * 0.45)
+                by = cy + rng.uniform(-ry * 0.35, ry * 0.1)
+                oval(d, bx, by, 2.2, 3.0, (96, 158, 102, 220))
+
+    trunk_dark = _dp_adj((45, 33, 28), daypart, "normal")
+    trunk_hi = _dp_adj((67, 47, 36), daypart, "normal")
+    poly(d, [(50, 146), (71, 146), (79, 248), (88, 340), (44, 340), (52, 250), (42, 178)], trunk_dark + (255,))
+    poly(d, [(58, 146), (69, 146), (76, 248), (83, 332), (66, 332), (62, 250), (54, 190)], trunk_hi + (255,))
+    oval(d, 58, 206, 4.5, 6.5, _dp_adj((28, 20, 18), daypart) + (255,))
+    oval(d, 63, 246, 3.2, 5.0, _dp_adj((28, 20, 18), daypart) + (255,))
+    poly(d, [(582, 150), (602, 150), (607, 250), (598, 340), (560, 340), (571, 250), (576, 190)], trunk_dark + (255,))
+    poly(d, [(583, 150), (591, 150), (585, 250), (578, 332), (566, 332), (574, 250), (578, 196)], trunk_hi + (255,))
+    oval(d, 586, 214, 4.2, 6.2, _dp_adj((27, 19, 17), daypart) + (255,))
 
     left_boughs = ((26, 46, 34, 24), (66, 30, 40, 26), (102, 50, 32, 22),
                    (18, 88, 38, 25), (58, 78, 40, 24), (98, 96, 32, 22),
@@ -259,48 +446,64 @@ def make_scene_bg(form: int) -> Image.Image:
                    (14, 176, 30, 22), (48, 176, 32, 20),
                    (6, 218, 26, 20), (40, 222, 24, 18))
     for cx, cy, rx, ry in left_boughs:
-        _bough(d, cx, cy, rx, ry, c_dark, c_mid, c_hi)
+        bough(cx, cy, rx, ry)
     right_boughs = ((588, 46, 34, 24), (558, 68, 30, 22), (606, 94, 28, 22),
                     (570, 108, 32, 22), (602, 136, 26, 21), (580, 160, 30, 21),
                     (604, 188, 26, 20), (578, 208, 24, 18))
     for cx, cy, rx, ry in right_boughs:
-        _bough(d, cx, cy, rx, ry, c_dark, c_mid, c_hi)
+        bough(cx, cy, rx, ry)
     for cx, cy, sr in ((70, 66, 3.0), (20, 104, 2.4), (88, 118, 2.2),
                        (562, 132, 2.6), (594, 96, 2.2), (582, 182, 2.2)):
-        draw_sparkle4(d, cx, cy, sr, (255, 224, 150, 235))
+        if not bright:
+            draw_sparkle4(d, cx, cy, sr, (255, 224, 150, 235))
+        elif season in ("spring", "summer"):
+            draw_sparkle4(d, cx, cy, sr * 0.8, (255, 252, 236, 200))
     for cx, cy in ((34, 152), (106, 168), (112, 106)):
-        oval(d, cx, cy, 4.2, 6.0, (168, 104, 54, 255), outline=(92, 54, 30, 255), width=0.8)
-        oval(d, cx - 0.8, cy - 1.2, 2.2, 3.0, (226, 156, 88, 255))
+        if caps == "blossom":
+            oval(d, cx, cy, 4.6, 4.6, rng.choice(((255, 190, 212), (255, 220, 232))), outline=(230, 140, 174), width=0.6)
+            oval(d, cx, cy, 1.8, 1.8, (255, 226, 130))
+        elif caps == "autumn":
+            oval(d, cx, cy, 4.6, 3.2, (214, 118, 54), outline=(142, 72, 34), width=0.6)
+        else:
+            oval(d, cx, cy, 4.2, 6.0, (168, 104, 54), outline=(92, 54, 30), width=0.8)
+            oval(d, cx - 0.8, cy - 1.2, 2.2, 3.0, (226, 156, 88))
+            if caps == "snow" and snow_cols:
+                oval(d, cx, cy - 4.4, 5.2, 2.2, snow_cols[0] + (245,))
 
-    # 10) 顶部串灯（中心区域，弧线 + 8 颗暖/薄荷小灯泡）
+    # 7) 顶部串灯（夜晚/黄昏亮灯，白天保留小彩灯但减弱灯晕）
     pts = _quad_pts((120, 3), (286, 66), (452, 2), 28)
-    line(d, pts, (34, 50, 68, 255), width=1.3)
+    line(d, pts, _dp_adj((34, 50, 68), daypart) + (255,), width=1.3)
     bulb_halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     bulb_core = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     hd, cd = ImageDraw.Draw(bulb_halo), ImageDraw.Draw(bulb_core)
     bulb_cols = ((255, 206, 110), (128, 236, 210), (255, 244, 214), (255, 176, 96))
+    halo_a = 86 if (is_night or is_dusk) else 34
     for i, t in enumerate((0.09, 0.21, 0.33, 0.45, 0.57, 0.69, 0.81, 0.93)):
         bx = (1 - t) * (1 - t) * 120 + 2 * t * (1 - t) * 286 + t * t * 452
         by = (1 - t) * (1 - t) * 3 + 2 * t * (1 - t) * 66 + t * t * 2
         col = bulb_cols[i % len(bulb_cols)]
-        hd.ellipse(_b((bx - 7, by + 2 - 7, bx + 7, by + 2 + 7)), fill=col + (86,))
+        hd.ellipse(_b((bx - 7, by + 2 - 7, bx + 7, by + 2 + 7)), fill=col + (halo_a,))
         rrect(cd, bx - 2.2, by - 1.6, 4.4, 3.4, 1.2, (58, 68, 86, 255))
         cd.ellipse(_b((bx - 2.6, by + 0.6, bx + 2.6, by + 5.8)), fill=col + (255,))
     img.alpha_composite(bulb_halo.filter(ImageFilter.GaussianBlur(4.5 * S)))
     img.alpha_composite(bulb_core)
 
-    # 11) 左侧挂灯（挂在左松枝下）
-    line(d, [(96, 58), (100, 84)], (36, 42, 52, 255), width=1.5)
-    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 100, 102, 42, 42, (255, 196, 96), 96, 14))
+    # 8) 左侧挂灯
+    line(d, [(96, 58), (100, 84)], _dp_adj((36, 42, 52), daypart) + (255,), width=1.5)
+    if not bright:
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 100, 102, 42, 42, (255, 196, 96), 96, 14))
     rrect(d, 92, 79, 16, 8, 3, (118, 76, 34, 255))
     line(d, [(100, 77), (100, 71)], (50, 40, 32, 255), width=1.4)
-    rrect(d, 88, 86, 24, 30, 8, (255, 196, 100, 255), outline=(122, 78, 34, 255), width=1.4)
+    rrect(d, 88, 86, 24, 30, 8, (255, 196, 100, 255) if not bright else (222, 184, 120, 255),
+          outline=(122, 78, 34, 255), width=1.4)
     line(d, [(90, 92), (110, 92)], (176, 118, 52, 255), width=1.0)
     line(d, [(90, 110), (110, 110)], (176, 118, 52, 255), width=1.0)
-    oval(d, 100, 101, 5, 8, (255, 240, 184, 255))
+    oval(d, 100, 101, 5, 8, (255, 240, 184, 255) if not bright else (246, 228, 186, 255))
     oval(d, 99, 99, 2, 4, (255, 252, 232, 255))
+    if caps == "snow" and snow_cols:
+        rrect(d, 90, 75, 20, 5, 2.5, snow_cols[0] + (245,))
 
-    # 12) 左下松果篮 / 右下木路牌
+    # 9) 左下松果篮 / 右下木路牌（季节装饰与积雪）
     rrect(d, 76, 244, 42, 26, 9, (118, 80, 46, 255), outline=(72, 46, 28, 255), width=1.3)
     for yy in (251, 258, 265):
         line(d, [(80, yy), (114, yy)], (86, 56, 34, 255), width=1.0)
@@ -311,30 +514,63 @@ def make_scene_bg(form: int) -> Image.Image:
     oval(d, 89, 232, 4, 5, (244, 176, 96, 255))
     oval(d, 105, 235, 6, 8, (170, 102, 48, 255), outline=(108, 62, 32, 255), width=0.8)
     oval(d, 104, 233, 3.5, 4.5, (238, 166, 88, 255))
+    if caps == "snow" and snow_cols:
+        rrect(d, 72, 234, 50, 7, 3.5, snow_cols[0] + (245,))
+    elif caps == "blossom":
+        for bx, by, fc in ((82, 231, (255, 190, 212)), (108, 226, (255, 224, 234)), (98, 224, (255, 206, 222))):
+            oval(d, bx, by, 4.0, 3.4, fc + (255,), outline=(232, 150, 182, 255), width=0.5)
+            oval(d, bx, by, 1.5, 1.3, (255, 226, 130, 255))
+    elif caps == "autumn":
+        oval(d, 90, 232, 7, 5, (226, 142, 60), outline=(124, 68, 32), width=0.7)
+        oval(d, 105, 233, 6, 4.4, (212, 108, 50), outline=(116, 60, 30), width=0.7)
     rrect(d, 504, 232, 8, 62, 3, (88, 58, 36, 255), outline=(52, 34, 22, 255), width=1.0)
     rrect(d, 478, 222, 58, 24, 6, (122, 82, 48, 255), outline=(64, 40, 24, 255), width=1.4)
     rrect(d, 482, 225, 50, 18, 4, (140, 96, 56, 255))
     oval(d, 498, 234, 4.2, 5.4, (240, 170, 88, 255))
     oval(d, 497, 232.5, 2.4, 3, (255, 214, 140, 255))
     poly(d, [(510, 230), (520, 234), (510, 238)], (248, 214, 140, 255))
+    if caps == "snow" and snow_cols:
+        rrect(d, 478, 217, 58, 7, 3.5, snow_cols[0] + (245,))
+        oval(d, 540, 224, 6, 3, snow_cols[1] + (240,))
+    elif caps == "blossom":
+        oval(d, 530, 224, 4.0, 3.4, (255, 198, 216, 255), outline=(232, 144, 178, 255), width=0.5)
 
-    # 13) 草地边缘草丛 / 野花 / 蘑菇 / 卵石
+    # 10) 草地边缘草丛 / 野花 / 落叶 / 积雪 / 蘑菇 / 卵石
+    tuft_col = _dp_adj(base["tuft"], daypart, "snow" if base["snow"] else "normal") + (255,)
+    tuft_alt = _mix(tuft_col[:3], (255, 255, 255), 0.12) + (255,)
     for i, x in enumerate(range(10, STAGE_W - 6, 16)):
         if 200 < x < 412:
-            continue  # 中央留给宠物的光晕/脚边
+            continue
         ey = _ground_edge(x) + 3.5
         hgt = 5.0 + (i % 3) * 1.6
-        col = (30, 82, 66, 255) if i % 2 == 0 else (25, 72, 60, 255)
+        col = tuft_col if i % 2 == 0 else tuft_alt
         line(d, [(x, ey), (x - 1.6, ey - hgt)], col, width=1.3)
         line(d, [(x + 1.5, ey), (x + 2.2, ey - hgt * 0.8)], col, width=1.2)
         line(d, [(x + 3.0, ey), (x + 5.0, ey - hgt * 0.55)], col, width=1.1)
-    for x in range(168, 452, 22):
-        ey = _ground_edge(x) + 9
-        line(d, [(x, ey), (x, ey - 7)], (30, 80, 64, 255), width=1.2)
-        fc = ((255, 214, 140), (244, 146, 176), (255, 244, 220))[(x // 22) % 3]
-        for ox, oy in ((0, -8.6), (-2.8, -6.2), (2.8, -6.2), (-1.6, -10.4), (1.6, -10.4)):
-            oval(d, x + ox, ey + oy, 1.6, 1.5, fc + (255,))
-        oval(d, x, ey - 8.0, 1.4, 1.4, (255, 190, 84, 255))
+
+    if base["flower"]:
+        flower_palette = ((255, 214, 140), (244, 146, 176), (255, 244, 220), (255, 170, 198), (186, 230, 255))
+        for j, x in enumerate(range(168, 452, 22)):
+            ey = _ground_edge(x) + 9
+            line(d, [(x, ey), (x, ey - 7)], tuft_col, width=1.2)
+            fc = flower_palette[(j + (1 if season == "spring" else 0)) % len(flower_palette)]
+            for ox, oy in ((0, -8.6), (-2.8, -6.2), (2.8, -6.2), (-1.6, -10.4), (1.6, -10.4)):
+                oval(d, x + ox, ey + oy, 1.6, 1.5, fc + (255,))
+            oval(d, x, ey - 8.0, 1.4, 1.4, (255, 190, 84, 255))
+    elif base["leaves"]:
+        for _ in range(34):
+            lx = rng.uniform(12, STAGE_W - 12)
+            ly = rng.uniform(_ground_edge(lx) + 8, 322)
+            if 230 < lx < 382 and 210 < ly < 296:
+                continue
+            col = rng.choice(((226, 142, 60), (204, 96, 44), (246, 190, 86), (170, 72, 36)))
+            oval(d, lx, ly, rng.uniform(2.0, 3.6), rng.uniform(1.1, 1.8), col + (235,))
+    elif base["snow"]:
+        # 雪地：柔和雪堆 + 雪面高光
+        for cx, cy, rx, ry in ((130, 272, 46, 7), (496, 268, 44, 7), (206, 252, 28, 5),
+                               (410, 250, 28, 5), (318, 268, 42, 6)):
+            oval(d, cx, cy, rx, ry, g3 + (220,))
+            oval(d, cx - rx * 0.15, cy - ry * 0.25, rx * 0.6, ry * 0.45, (255, 255, 255, 185))
 
     def _mushroom(cx, base_y, sc, cap):
         rrect(d, cx - 2.6 * sc, base_y - 9 * sc, 5.2 * sc, 10 * sc, 2.4 * sc, (232, 216, 188, 255))
@@ -342,46 +578,59 @@ def make_scene_bg(form: int) -> Image.Image:
         oval(d, cx - 3.2 * sc, base_y - 12 * sc, 1.7 * sc, 1.2 * sc, (255, 238, 214, 255))
         oval(d, cx + 2.4 * sc, base_y - 11 * sc, 1.4 * sc, 1.0 * sc, (255, 238, 214, 255))
         oval(d, cx + 0.2 * sc, base_y - 8 * sc, 1.3 * sc, 1.0 * sc, (255, 238, 214, 255))
+        if caps == "snow" and snow_cols:
+            oval(d, cx - 1.5 * sc, base_y - 14.2 * sc, 5.8 * sc, 2.0 * sc, snow_cols[0] + (245,))
 
     _mushroom(152, 258, 1.0, (236, 112, 82))
     _mushroom(168, 262, 0.72, (244, 156, 84))
     _mushroom(464, 258, 0.95, (236, 112, 82))
     _mushroom(448, 263, 0.68, (244, 156, 84))
-    for cx, cy, rx, ry, col in ((126, 262, 6, 3, (66, 82, 82)), (486, 262, 7, 3, (62, 78, 78)),
-                                (200, 266, 5, 2.5, (58, 78, 74)), (424, 266, 5, 2.5, (58, 78, 74))):
-        oval(d, cx, cy, rx, ry, col + (255,))
-        oval(d, cx - rx * 0.2, cy - ry * 0.25, rx * 0.5, ry * 0.4, (104, 122, 112, 255))
+    pebble = _dp_adj((66, 82, 82), daypart, "snow" if base["snow"] else "normal")
+    pebble_hi = _dp_adj((104, 122, 112), daypart, "snow" if base["snow"] else "normal")
+    for cx, cy, rx, ry in ((126, 262, 6, 3), (486, 262, 7, 3), (200, 266, 5, 2.5), (424, 266, 5, 2.5)):
+        oval(d, cx, cy, rx, ry, pebble + (255,))
+        oval(d, cx - rx * 0.2, cy - ry * 0.25, rx * 0.5, ry * 0.4, pebble_hi + (255,))
 
-    # 14) 中央光环（形态主题色）+ 脚下能量环 + 接触阴影
-    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 148, 136, 104, th["glow"], 34, 30))
-    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 156, 108, 86, th["tint"], 132, 30))
+    # 11) 中央光环（形态主题色）+ 脚下能量环 + 接触阴影（白天减弱暗底，避免亮景发脏）
+    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 148, 136, 104, th["glow"],
+                                 22 if bright else 38, 30))
+    if bright:
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 156, 112, 86, (255, 255, 255), 30, 30))
+    else:
+        img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 156, 108, 86, th["tint"],
+                                     100 if is_dusk else 132, 30))
     floor_y = SCENE_OY + 190   # 220：与精灵脚底对齐
     ring_lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     rd = ImageDraw.Draw(ring_lay)
+    ring_a = 130 if bright else 80
     rd.ellipse(_b((306 - 106, floor_y - 19, 306 + 106, floor_y + 19)),
-               outline=tuple(th["ring"]) + (70,), width=2 * S)
+               outline=tuple(th["ring"]) + (ring_a,), width=2 * S)
     rd.ellipse(_b((306 - 86, floor_y - 12, 306 + 86, floor_y + 12)),
-               outline=tuple(th["ring"]) + (38,), width=1 * S)
+               outline=tuple(th["ring"]) + (ring_a // 2,), width=1 * S)
     img.alpha_composite(ring_lay.filter(ImageFilter.GaussianBlur(0.8 * S)))
     shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     sd2 = ImageDraw.Draw(shadow)
-    sd2.ellipse(_b((306 - 60, floor_y - 9, 306 + 60, floor_y + 9)), fill=(4, 8, 16, 172))
+    sd2.ellipse(_b((306 - 60, floor_y - 9, 306 + 60, floor_y + 9)),
+                fill=(4, 8, 16, 90 if bright else 160))
     img.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(5 * S)))
 
-    # 15) 萤火虫（暖/薄荷小光点，柔光晕）
-    fly_halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    fly_core = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    fhd, fcd = ImageDraw.Draw(fly_halo), ImageDraw.Draw(fly_core)
-    flies = ((124, 116, 2.8, (255, 206, 120)), (150, 190, 2.2, (128, 236, 210)),
-             (476, 146, 2.8, (255, 206, 120)), (492, 206, 2.2, (128, 236, 210)),
-             (184, 92, 2.0, (255, 240, 190)), (428, 112, 2.0, (255, 206, 120)),
-             (96, 216, 2.0, (128, 236, 210)), (522, 186, 2.2, (255, 206, 120)),
-             (136, 246, 1.8, (255, 240, 190)), (480, 244, 1.8, (128, 236, 210)))
-    for fx, fy, fr, fcol in flies:
-        fhd.ellipse(_b((fx - fr * 3.2, fy - fr * 3.2, fx + fr * 3.2, fy + fr * 3.2)), fill=fcol + (64,))
-        fcd.ellipse(_b((fx - fr, fy - fr, fx + fr, fy + fr)), fill=fcol + (255,))
-    img.alpha_composite(fly_halo.filter(ImageFilter.GaussianBlur(4.0 * S)))
-    img.alpha_composite(fly_core)
+    # 12) 萤火虫（夏夜最多，春夜少量，秋夜零星）
+    fly_n = int(base["fireflies"]) if (is_night or is_dusk) else 0
+    if fly_n > 0:
+        fly_halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        fly_core = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        fhd, fcd = ImageDraw.Draw(fly_halo), ImageDraw.Draw(fly_core)
+        flies = ((124, 116, 2.8, (255, 206, 120)), (150, 190, 2.2, (128, 236, 210)),
+                 (476, 146, 2.8, (255, 206, 120)), (492, 206, 2.2, (128, 236, 210)),
+                 (184, 92, 2.0, (255, 240, 190)), (428, 112, 2.0, (255, 206, 120)),
+                 (96, 216, 2.0, (128, 236, 210)), (522, 186, 2.2, (255, 206, 120)),
+                 (136, 246, 1.8, (255, 240, 190)), (480, 244, 1.8, (128, 236, 210)))
+        fa = 64 if is_night else 36
+        for fx, fy, fr, fcol in flies[:fly_n]:
+            fhd.ellipse(_b((fx - fr * 3.2, fy - fr * 3.2, fx + fr * 3.2, fy + fr * 3.2)), fill=fcol + (fa,))
+            fcd.ellipse(_b((fx - fr, fy - fr, fx + fr, fy + fr)), fill=fcol + (230,))
+        img.alpha_composite(fly_halo.filter(ImageFilter.GaussianBlur(4.0 * S)))
+        img.alpha_composite(fly_core)
     return img
 
 
@@ -847,60 +1096,66 @@ def generate_all() -> dict:
     icon = make_app_icon()
     icon.convert("RGB").save(APP_DIR / "icon.png")
 
-    # 2. 4 张全舞台背景（612×340，圆角+描边烘焙）+ 72 张舞台精灵图（从同一张 3x 母图裁切，像素对齐）
+    # 2. 16 主题 × 4 形态全舞台背景（612×340，圆角+描边烘焙）+ 配套精灵图（从同一张 3x 母图裁切，像素对齐）
+    #    先清掉旧单主题素材，避免安装包夹带过期图片
+    for old in list(ASSETS_DIR.glob("stage_*.jpg")) + list(ASSETS_DIR.glob("s_*.jpg")):
+        old.unlink()
     total_bytes = 0
     count = 0
+    stage_count = 0
     crop_box = (SCENE_OX * S, SCENE_OY * S, (SCENE_OX + SCENE_W) * S, (SCENE_OY + SCENE_H) * S)
     for form in (1, 2, 3, 4):
-        bg = make_scene_bg(form)
-        # 舞台底图：3x 画圆角描边 → 圆角外置透明 → LANCZOS 降采样 → 贴到页面底色上（烘焙圆角，运行期免 alpha）
-        stage_rgba = bg.copy()
-        sdr = ImageDraw.Draw(stage_rgba)
-        sdr.rounded_rectangle((0, 0, STAGE_W * S - 1, STAGE_H * S - 1), radius=STAGE_RADIUS * S,
-                              outline=STAGE_BORDER_RGB + (255,), width=S)
-        mask = Image.new("L", (STAGE_W * S, STAGE_H * S), 0)
-        ImageDraw.Draw(mask).rounded_rectangle((0, 0, STAGE_W * S - 1, STAGE_H * S - 1),
-                                               radius=STAGE_RADIUS * S, fill=255)
-        stage_rgba.putalpha(mask)
-        stage_small = stage_rgba.resize((STAGE_W, STAGE_H), Image.Resampling.LANCZOS)
-        stage_out = Image.new("RGB", (STAGE_W, STAGE_H), STAGE_BG_RGB)
-        stage_out.paste(stage_small, (0, 0), stage_small)
-        st_path = ASSETS_DIR / f"stage_{form}.jpg"
-        stage_out.save(st_path, quality=90, subsampling=1, optimize=True)
-        total_bytes += st_path.stat().st_size
-
-        # 缓存透明角色层（同 form 下表情/pose 组合各画一次）
+        # 透明角色层与背景无关：同一形态只画一次，供 16 个主题复用（省 15 倍绘制时间）
         chars = {}
         for face in FACES:
             for pose in (0, 1):
-                key = (face, pose)
-                chars[key] = draw_character(form, face, pose)
-        for face in FACES:
-            for pose in (0, 1):
-                scene = bg.copy()
-                layer = chars[(face, pose)]
-                scene.alpha_composite(layer, (SCENE_OX * S, SCENE_OY * S))
-                # 只裁精灵视口区域，与 stage_<form>.jpg 的同一位置像素对齐；LANCZOS 降采样保留 3x 抗锯齿
-                scene = scene.crop(crop_box).convert("RGB").resize((SCENE_W, SCENE_H), Image.Resampling.LANCZOS)
-                out_path = ASSETS_DIR / f"s_{form}_{face}_{pose}.jpg"
-                scene.save(out_path, quality=88, subsampling=2, optimize=True)
-                total_bytes += out_path.stat().st_size
-                count += 1
+                chars[(face, pose)] = draw_character(form, face, pose)
+        for theme in STAGE_THEME_KEYS:
+            season, daypart = theme.split("_", 1)
+            bg = make_scene_bg(form, season, daypart)
+            # 舞台底图：3x 画圆角描边 → 圆角外置透明 → LANCZOS 降采样 → 贴到页面底色上（烘焙圆角，运行期免 alpha）
+            stage_rgba = bg.copy()
+            sdr = ImageDraw.Draw(stage_rgba)
+            sdr.rounded_rectangle((0, 0, STAGE_W * S - 1, STAGE_H * S - 1), radius=STAGE_RADIUS * S,
+                                  outline=STAGE_BORDER_RGB + (255,), width=S)
+            mask = Image.new("L", (STAGE_W * S, STAGE_H * S), 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, STAGE_W * S - 1, STAGE_H * S - 1),
+                                                   radius=STAGE_RADIUS * S, fill=255)
+            stage_rgba.putalpha(mask)
+            stage_small = stage_rgba.resize((STAGE_W, STAGE_H), Image.Resampling.LANCZOS)
+            stage_out = Image.new("RGB", (STAGE_W, STAGE_H), STAGE_BG_RGB)
+            stage_out.paste(stage_small, (0, 0), stage_small)
+            st_path = ASSETS_DIR / f"stage_{theme}_{form}.jpg"
+            stage_out.save(st_path, quality=88, subsampling=1, optimize=True)
+            total_bytes += st_path.stat().st_size
+            stage_count += 1
+            for face in FACES:
+                for pose in (0, 1):
+                    scene = bg.copy()
+                    scene.alpha_composite(chars[(face, pose)], (SCENE_OX * S, SCENE_OY * S))
+                    # 只裁精灵视口区域，与 stage_<theme>_<form>.jpg 的同一位置像素对齐
+                    scene = scene.crop(crop_box).convert("RGB").resize((SCENE_W, SCENE_H), Image.Resampling.LANCZOS)
+                    out_path = ASSETS_DIR / f"s_{theme}_{form}_{face}_{pose}.jpg"
+                    scene.save(out_path, quality=86, subsampling=2, optimize=True)
+                    total_bytes += out_path.stat().st_size
+                    count += 1
 
-    # 3. 角色插画预览拼图（4 形态 × 8 表情，取 pose=0）
+    # 3. 角色插画预览拼图（4 形态 × 9 表情，取默认主题 winter_day 的 pose=0）
     cell_w, cell_h = SCENE_W * 2 // 5, SCENE_H * 2 // 5
     sheet = Image.new("RGB", (cell_w * len(FACES), cell_h * 4), (10, 17, 30))
     for r, form in enumerate((1, 2, 3, 4)):
         for c, face in enumerate(FACES):
-            im = Image.open(ASSETS_DIR / f"s_{form}_{face}_0.jpg").resize((cell_w, cell_h), Image.Resampling.LANCZOS)
+            im = Image.open(ASSETS_DIR / f"s_winter_day_{form}_{face}_0.jpg").resize((cell_w, cell_h), Image.Resampling.LANCZOS)
             sheet.paste(im, (c * cell_w, r * cell_h))
     sheet.save(PREVIEW_DIR / "new_pet_sprites_sheet.jpg", quality=92)
 
-    return {"scene_count": count, "scene_total_bytes": total_bytes,
+    return {"scene_count": count, "stage_count": stage_count, "theme_count": len(STAGE_THEME_KEYS),
+            "scene_total_bytes": total_bytes,
             "sheet": str(PREVIEW_DIR / "new_pet_sprites_sheet.jpg")}
 
 
 if __name__ == "__main__":
     info = generate_all()
-    print(f"Generated {info['scene_count']} scene sprites, total {info['scene_total_bytes']} bytes ({info['scene_total_bytes']/1024/1024:.2f} MB)")
+    print(f"Generated {info['theme_count']} themes, {info['stage_count']} stage backgrounds, {info['scene_count']} scene sprites, "
+          f"total {info['scene_total_bytes']} bytes ({info['scene_total_bytes']/1024/1024:.2f} MB)")
     print(f"Contact sheet: {info['sheet']}")
