@@ -1130,12 +1130,26 @@ class SmallScreenAgentUITests(unittest.TestCase):
         self.ui.handle_touch(x, y, False, True, False)
         self.ui.handle_touch(x, y, False, False, True)
 
+    def _render_texts(self):
+        from unittest import mock
+        texts = []
+        orig = pet_main.draw_text
+
+        def spy_text(dst, x, y, text, color, font="pet16"):
+            texts.append(str(text))
+            return orig(dst, x, y, text, color, font)
+
+        dst = preview_mock.MockImageModule.Image(640, 480)
+        with mock.patch.object(pet_main, "draw_text", side_effect=spy_text):
+            self.ui.render(dst)
+        return "\n".join(texts)
+
     # 3.5 左右滑动切页：每页选一个“非控件空白点”作为滑动起点（与真机主循环一致，按住期间 track_touch 持续记录坐标）
     SWIPE_POINTS = {
         "home": (580, 240),   # 舞台右侧留白（避开宠物身体与右上胶囊）
         "chat": (320, 160),   # 对话气泡流区域
         "live": (320, 200),   # 取景框区域
-        "tools": (320, 250),  # 列表与内建能力标题之间的空白
+        "tools": (320, 330),  # 翻页/提示行中间空白（大卡片区域不参与滑动起手）
         "sched": (320, 305),  # 任务卡与快捷添加之间的空白
         "bridge": (320, 340), # 刷新按钮与结果卡之间的缝隙
     }
@@ -1319,60 +1333,296 @@ class SmallScreenAgentUITests(unittest.TestCase):
         self.assertEqual(len(self.ui.chat_messages), before + 1)
 
     def test_52_tools_view_cards_hits_run_delete_and_pager(self):
+        from unittest import mock
         tools = [
             {"id": "t1", "name": "查温度", "description": "读取 CPU 温度", "command": "cat /sys/class/thermal/thermal_zone0/temp", "run_count": 3},
             {"id": "t2", "name": "看看磁盘", "description": "", "command": "df -h /root", "run_count": 0},
             {"id": "t3", "name": "回声", "description": "重复参数", "command": "echo {args}", "run_count": 9},
         ]
+        # 3.8 精简布局：旧的相邻小按钮 / 密集胶囊全部移除；新热区足够大
+        for gone in ("tool_add1", "tool_add2", "tool_add3"):
+            self.assertNotIn(gone, pet_main.RECTS, f"旧工具页热区 {gone} 应移除")
+        self.assertEqual(set(pet_main.VIEW_RECTS["tools"]),
+                         {"tools_manage", "tools_page_up", "tools_page_down", "tool_add_preset", "tools_add_ext"})
+        self.assertGreaterEqual(pet_main.RECTS["tools_manage"][3], 44)
+        self.assertGreaterEqual(pet_main.RECTS["tool_add_preset"][3], 52)
+        self.assertGreaterEqual(pet_main.RECTS["tools_add_ext"][3], 52)
+        self.assertGreaterEqual(pet_main.TOOL_CARD_H, 90, "工具卡片必须是大触控目标")
+        # 大卡片区不能充当滑动起手，避免点卡片被滑动手势吞掉
+        self.assertFalse(self.ui._swipe_start_allowed(300, 150))
+        self.assertTrue(self.ui._swipe_start_allowed(320, 330))
+
         self.ui.pet["custom_tools"] = list(tools)
         self.ui.view = "tools"
-        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+        joined = self._render_texts()
+        for want in ("我的工具", "管理工具", "查温度", "看看磁盘", "运行", "＋ 添加常用", "＋ 扫码加能力", "HTTP 0 · MCP 服务 0 · 手机扫码配置", "点卡片运行"):
+            self.assertIn(want, joined)
+        for gone in ("＋ 查温度", "＋ 磁盘占用", "＋ 进程排行", "内建能力", "对话添加", "已运行 3 次 · 整张卡片都可点") :
+            if gone == "已运行 3 次 · 整张卡片都可点":
+                self.assertIn(gone, joined)
+            else:
+                self.assertNotIn(gone, joined, f"工具页不再堆「{gone}」")
 
-        # 第 0 页第 0 张：运行
-        self._tap(_center((418, 80 + 11, 82, 44)))
+        # 点击卡片文字区域（非右下角运行按钮）也触发运行：整卡 612×96 都是热区
+        self.stub_response = {
+            "ok": True, "tool": "查温度", "command": "cat /sys/class/thermal/thermal_zone0/temp",
+            "exit_code": 0, "stdout": "42\n", "stderr": "", "timed_out": False,
+            "reply": "工具「查温度」运行成功：42", "message_id": "m-run-1", "tools": tools,
+        }
+        self._tap((100, 150))
         self._flush()
         run_call = [c for c in self.calls if c.get("op") == "tool_run"]
         self.assertEqual(run_call[-1].get("name"), "t1")
-        self.assertTrue(any(m["text"] == "好耶" for m in self.ui.chat_messages))
+        self.assertTrue(any("工具「查温度」运行成功" in str(m["text"]) for m in self.ui.chat_messages))
+        # 运行结果浮层：显示真实 stdout、退出码，不再静默无反馈
+        res = self.ui.tool_result
+        self.assertIsInstance(res, dict)
+        self.assertEqual(res["title"], "运行完成 · 查温度")
+        self.assertIn("退出码 0", res["meta"])
+        joined = self._render_texts()
+        for want in ("运行完成 · 查温度", "42", "退出码 0", "点一下关闭 · 完整结果已存到「对话」页"):
+            self.assertIn(want, joined)
+        # 点浮层只关闭结果，不误触底层卡片
+        n_runs = len([c for c in self.calls if c.get("op") == "tool_run"])
+        self._tap((320, 200))
+        self.assertIsNone(self.ui.tool_result)
+        self.assertEqual(len([c for c in self.calls if c.get("op") == "tool_run"]), n_runs)
 
-        # 第 0 页第 1 张（cy=152）：删除
-        self._tap(_center((506, 152 + 11, 48, 44)))
+        # 「管理工具」抽屉：56px 大行，点行删除；删除后回到工具页显示结果浮层
+        self._tap(_center(pet_main.RECTS["tools_manage"]))
+        self.assertEqual(self.ui.sheet, {"kind": "toolmgr"})
+        model = self.ui._sheet_model("toolmgr")
+        self.assertEqual(len(model["rows"]), 3)
+        self.assertTrue(all(r["rect"][3] >= 46 for r in model["rows"]))
+        self.stub_response = {"ok": True, "text": "已删除工具「看看磁盘」。", "reply": "已删除工具「看看磁盘」。",
+                              "message_id": "m-del-1", "tools": [tools[0], tools[2]]}
+        self._tap(_center(model["rows"][1]["rect"]))
         self._flush()
         del_call = [c for c in self.calls if c.get("op") == "tool_remove"]
         self.assertEqual(del_call[-1].get("name"), "t2")
+        self.assertEqual([t["name"] for t in self.ui.pet["custom_tools"]], ["查温度", "回声"])
+        self.assertEqual(self.ui.tool_result["title"], "已删除工具")
+        self.assertIn("已删除工具「看看磁盘」", self.ui.tool_result["text"])
 
-        # 翻页：3 条 → 2 页；上页不越界
+        # 翻页：恢复 3 条 → 2 页；上页不越界；第 1 页整卡点击作用于 t3
+        self.ui.pet["custom_tools"] = list(tools)
+        self.ui.tool_result = None
+        self.ui.tool_page = 0
+        self.ui.tools_page = 0
         self._tap(_center(pet_main.RECTS["tools_page_up"]))
         self.assertEqual(self.ui.tools_page, 0)
         self._tap(_center(pet_main.RECTS["tools_page_down"]))
         self.assertEqual(self.ui.tools_page, 1)
-        # 第 1 页只剩 t3：点第 0 张运行应作用于 t3
-        self._tap(_center((418, 80 + 11, 82, 44)))
+        joined = self._render_texts()
+        self.assertIn("2 / 2", joined)
+        self.stub_response = {"ok": True, "tool": "回声", "stdout": "hi", "exit_code": 0, "reply": "好",
+                              "message_id": "m-run-3", "tools": tools}
+        self._tap((300, 130))
         self._flush()
         run_call = [c for c in self.calls if c.get("op") == "tool_run"]
         self.assertEqual(run_call[-1].get("name"), "t3")
-        # 第 1 页卡片 1 为空位，点击不应触发请求
+        self.ui.tool_result = None
         n_before = len(self.calls)
-        self._tap(_center((418, 152 + 11, 82, 44)))
-        self.assertEqual(len(self.calls), n_before)
+        self._tap((300, 254))
+        self.assertEqual(len(self.calls), n_before, "第 1 页第 2 张为空，点击不应触发请求")
         self._tap(_center(pet_main.RECTS["tools_page_down"]))
         self.assertEqual(self.ui.tools_page, 1)
-        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+        self._tap(_center(pet_main.RECTS["tools_page_up"]))
+        self.assertEqual(self.ui.tools_page, 0)
 
-        # 空工具箱与结果回填
+        # 空工具箱与外部工具计数回填
         self.ui.pet["custom_tools"] = []
         self.ui.tools_page = 0
-        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
-        self.ui._inbox.put(("result", "删除工具", {"ok": True, "reply": "已删除", "tools": tools[:2]}, None))
-        self.ui.advance()
-        self.assertEqual([t["name"] for t in self.ui.pet["custom_tools"]], ["查温度", "看看磁盘"])
-        self.assertTrue(any(m["text"] == "已删除" for m in self.ui.chat_messages))
-        # P3：外部工具数量随 tool_list 回填并在工具页标题旁展示
+        joined = self._render_texts()
+        self.assertIn("还没有自定义小工具", joined)
         self.ui._inbox.put(("result", "刷新工具", {"ok": True, "tools": tools[:2], "external_tools": [{"name": "weather_now"}], "external_count": 1}, None))
         self.ui.advance()
         self.assertEqual(len(self.ui.external_tools), 1)
         self.assertEqual(self.ui.external_tools[0]["name"], "weather_now")
-        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
+        joined = self._render_texts()
+        self.assertIn("HTTP 1 · MCP 服务 0 · 手机扫码配置", joined)
+
+    def test_77_tooladd_sheet_adds_preset_and_rejects_duplicate(self):
+        existing = [{"id": "t1", "name": "查温度", "description": "读取 CPU 温度", "command": "cat /sys/class/thermal/thermal_zone0/temp", "run_count": 1}]
+        self.ui.pet["custom_tools"] = list(existing)
+        self.ui.view = "tools"
+        self._tap(_center(pet_main.RECTS["tool_add_preset"]))
+        self.assertEqual(self.ui.sheet, {"kind": "tooladd"})
+        model = self.ui._sheet_model("tooladd")
+        self.assertEqual(model["title"], "添加常用工具")
+        self.assertEqual([r["id"] for r in model["rows"]], ["tooladd_0", "tooladd_1", "tooladd_2"])
+        self.assertEqual(model["rows"][0]["tag"], "已有")
+        self.assertEqual(model["rows"][1]["tag"], "添加")
+        joined = self._render_texts()
+        for want in ("添加常用工具", "磁盘占用", "进程排行", "添加"):
+            self.assertIn(want, joined)
+
+        new_tool = {"id": "t9", "name": "磁盘占用", "description": "查看各分区剩余空间", "command": "df -h", "run_count": 0}
+        self.stub_response = {"ok": True, "tool": new_tool, "tools": existing + [new_tool],
+                              "text": "做好啦！以后对我说「运行工具 磁盘占用」我就执行它。",
+                              "reply": "做好啦！以后对我说「运行工具 磁盘占用」我就执行它。", "message_id": "m-add-1"}
+        self._tap(_center(model["rows"][1]["rect"]))
+        self._flush()
+        add_call = [c for c in self.calls if c.get("op") == "tool_add"]
+        self.assertEqual(len(add_call), 1)
+        self.assertEqual(add_call[-1]["name"], "磁盘占用")
+        self.assertEqual([t["name"] for t in self.ui.pet["custom_tools"]], ["查温度", "磁盘占用"])
+        self.assertEqual(self.ui.tool_result["title"], "已添加工具")
+        self.assertIn("做好啦", self.ui.tool_result["text"])
+        joined = self._render_texts()
+        self.assertIn("已添加工具", joined)
+        self.assertIn("磁盘占用", joined)
+
+        # 再次打开：点已有预设不会重复请求后台，而是提示已有
+        self.ui.tool_result = None
+        self._tap(_center(pet_main.RECTS["tool_add_preset"]))
+        model = self.ui._sheet_model("tooladd")
+        n_add = len([c for c in self.calls if c.get("op") == "tool_add"])
+        self._tap(_center(model["rows"][0]["rect"]))
+        self.assertEqual(len([c for c in self.calls if c.get("op") == "tool_add"]), n_add)
+        self.assertIsNone(self.ui.sheet)
+        self.assertEqual(self.ui.tool_result["title"], "已有同名工具")
+        self.assertIn("查温度", self.ui.tool_result["text"])
+
+        # 底部「扫码加能力」大按钮直达 extcap 抽屉并自动 begin
+        self.ui.tool_result = None
+        self.stub_response = {"ok": False, "reply": "配置页未启动"}
+        self._tap(_center(pet_main.RECTS["tools_add_ext"]))
+        self._flush()
+        self.assertEqual(self.ui.sheet, {"kind": "extcap"})
+        self.assertTrue(any(c.get("op") == "ext_setup_begin" for c in self.calls))
+        self.ui._close_sheet()
+        self.ui._ext_setup = None
+
+    def test_78_tool_run_busy_overlay_confirm_and_error_feedback(self):
+        from threading import Event
+        t1 = {"id": "t1", "name": "查温度", "description": "读取 CPU 温度", "command": "cat temp", "run_count": 0}
+        t2 = {"id": "t2", "name": "看看磁盘", "command": "df -h", "run_count": 0}
+        self.ui.pet["custom_tools"] = [t1, t2]
+        self.ui.view = "tools"
+        gate = Event()
+        orig_action = self.ui.client.pet_action
+
+        def blocking_action(body, timeout=15.0):
+            self.calls.append(dict(body))
+            if body.get("op") == "tool_run":
+                gate.wait(2.0)
+            return self.stub_response
+
+        self.ui.client.pet_action = blocking_action
+        self.stub_response = {"ok": True, "tool": "查温度", "stdout": "42\n", "exit_code": 0,
+                              "reply": "工具「查温度」运行成功：42", "message_id": "m-run-b1", "tools": [t1, t2]}
+        self._tap((300, 150))
+        time.sleep(0.05)
+        self.assertEqual(self.ui.busy_op, "运行工具")
+        self.assertEqual((self.ui._tool_running or {}).get("id"), "t1")
+        joined = self._render_texts()
+        self.assertIn("运行中…", joined)
+        self.assertIn("正在运行「查温度」…", joined)
+        # 运行中再点另一张卡：不重复发请求，改为结果浮层提示稍等
+        self._tap((300, 254))
+        self.assertEqual(len([c for c in self.calls if c.get("op") == "tool_run"]), 1)
+        self.assertEqual((self.ui.tool_result or {}).get("title"), "稍等一下")
+        self.assertIn("正在执行「运行工具」", self.ui.tool_result["text"])
+        self.ui.tool_result = None
+        gate.set()
+        self._flush()
+        self.assertEqual(self.ui.tool_result["title"], "运行完成 · 查温度")
+        self.assertIsNone(self.ui._tool_running)
+
+        # 危险工具进入屏幕确认：先显示「等待确认」，确认后把真输出回填工具页
+        self.ui.tool_result = None
+        self.stub_response = {"ok": True, "reply": "这个操作需要你在屏幕上确认一下。", "message_id": "m-run-c1",
+                              "pending": [{"confirm_id": "c1", "title": "确认执行工具", "summary": "rm -rf /tmp/x", "risk": "danger"}],
+                              "tools": [t1, t2]}
+        self._tap((300, 150))
+        self._flush()
+        self.assertEqual(self.ui.tool_result["title"], "等待确认")
+        self.assertTrue(self.ui.pending)
+        self.assertIsNotNone(self.ui._tool_running)
+        # 取消确认：清掉运行标记并提示已取消
+        self.ui._inbox.put(("result", "取消确认", {"ok": True, "reply": "好哒，已经取消啦", "message_id": "m-cancel"}, None))
+        self.ui.advance()
+        self.assertIsNone(self.ui._tool_running)
+        self.assertEqual(self.ui.tool_result["title"], "已取消运行")
+        self.ui.pending = []  # 模拟收到 confirm_result 事件后待确认列表清空
+        # 再走一遍并「确认执行」：结果嵌套在 result.result 里，也要显示 stdout
+        self.ui.tool_result = None
+        self._tap((300, 150))
+        self._flush()
+        self.ui._inbox.put(("result", "确认执行", {
+            "ok": True, "reply": "执行完成", "message_id": "m-ok", "pending": [],
+            "result": {"ok": True, "tool": "查温度", "stdout": "confirmed-42", "stderr": "", "exit_code": 0},
+        }, None))
+        self.ui.advance()
+        self.assertEqual(self.ui.tool_result["title"], "运行完成 · 查温度")
+        self.assertIn("confirmed-42", self.ui.tool_result["text"])
+        self.assertIn("退出码 0", self.ui.tool_result["meta"])
+        self.assertIsNone(self.ui._tool_running)
+
+        # 后台异常：工具页显示失败浮层，而不是静默
+        def boom(body, timeout=15.0):
+            self.calls.append(dict(body))
+            raise RuntimeError("连接后台超时")
+
+        self.ui.client.pet_action = boom
+        self.ui.tool_result = None
+        self.ui.pending = []
+        self._tap((300, 150))
+        self._flush()
+        self.assertEqual(self.ui.tool_result["title"], "运行工具没成功")
+        self.assertFalse(self.ui.tool_result["ok"])
+        self.assertIn("连接后台超时", self.ui.tool_result["text"])
+        joined = self._render_texts()
+        self.assertIn("运行工具没成功", joined)
+
+        # 失败结果（ok=False）用红色样式并展示 stderr
+        self.ui.client.pet_action = orig_action
+        self.stub_response = {"ok": False, "tool": "查温度", "stdout": "", "stderr": "cat: temp: No such file", "exit_code": 1,
+                              "reply": "工具「查温度」运行结束：cat: temp: No such file", "message_id": "m-fail-1", "tools": [t1, t2]}
+        self.ui.tool_result = None
+        self.ui.busy_op = None
+        self._tap((300, 150))
+        self._flush()
+        self.assertEqual(self.ui.tool_result["title"], "运行失败 · 查温度")
+        self.assertFalse(self.ui.tool_result["ok"])
+        self.assertIn("No such file", self.ui.tool_result["text"])
+        self.assertIn("退出码 1", self.ui.tool_result["meta"])
+
+    def test_79_toolmgr_paging_and_empty_state(self):
+        tools = [{"id": f"t{i}", "name": f"工具{i}", "description": f"说明{i}", "command": f"echo {i}", "run_count": i} for i in range(1, 6)]
+        self.ui.pet["custom_tools"] = list(tools)
+        self.ui.view = "tools"
+        self._tap(_center(pet_main.RECTS["tools_manage"]))
+        model = self.ui._sheet_model("toolmgr")
+        self.assertEqual(len(model["rows"]), 5, "4 个工具行 + 1 个翻页行")
+        self.assertEqual(model["rows"][-1]["id"], "toolmgr_page")
+        self.assertEqual(model["rows"][-1]["title"], "下一页")
+        self.assertEqual(self.ui.tool_mgr_page, 0)
+        self._tap(_center(model["rows"][-1]["rect"]))
+        self.assertEqual(self.ui.tool_mgr_page, 1)
+        model = self.ui._sheet_model("toolmgr")
+        self.assertEqual([r["id"] for r in model["rows"]], ["toolmgr_del_t5", "toolmgr_page"])
+        self.assertEqual(model["rows"][-1]["title"], "回到第一页")
+        self.stub_response = {"ok": True, "text": "已删除工具「工具5」。", "reply": "已删除工具「工具5」。",
+                              "message_id": "m-del-5", "tools": tools[:4]}
+        self._tap(_center(model["rows"][0]["rect"]))
+        self._flush()
+        self.assertEqual([c for c in self.calls if c.get("op") == "tool_remove"][-1]["name"], "t5")
+        self.assertEqual(len(self.ui.pet["custom_tools"]), 4)
+        self.assertEqual(self.ui.tool_result["title"], "已删除工具")
+        self.assertIsNone(self.ui.sheet)
+
+        # 空工具箱的管理抽屉只显示空态行，点击无副作用
+        self.ui.pet["custom_tools"] = []
+        self.ui.tool_result = None
+        self.ui.sheet = {"kind": "toolmgr"}
+        model = self.ui._sheet_model("toolmgr")
+        self.assertEqual([r["id"] for r in model["rows"]], ["toolmgr_none"])
+        n_calls = len(self.calls)
+        self._tap(_center(model["rows"][0]["rect"]))
+        self.assertEqual(len(self.calls), n_calls)
+        self.assertEqual(self.ui.sheet, {"kind": "toolmgr"})
 
     def test_53_schedule_view_hits_quick_add_and_describe(self):
         now = time.mktime((2026, 12, 23, 7, 30, 0, 0, 0, -1))
@@ -1742,9 +1992,8 @@ class MergedBridgeTabTests(unittest.TestCase):
 
             with mock.patch.object(pet_main, "draw_text", spy_text):
                 self.ui.render(preview_mock.MockImageModule.Image(640, 480))
-            # 3.5 底部 Tab 按钮已隐藏为滑动指示条：只画当前页名 + 圆点 + 左右箭头
-            for label in ("‹", "›", "设备"):
-                self.assertIn(label, texts)
+            # 3.5 底部 Tab 按钮已隐藏为滑动指示条：只画当前页名 + 圆点 + 左右矢量箭头（3.7.1 起箭头用折线绘制）
+            self.assertIn("设备", texts)
             for gone in ("陪伴", "对话", "画面", "工具", "定时"):
                 self.assertNotIn(gone, texts, "底部 6 Tab 按钮已移除，只显示当前页名与圆点")
             self.assertIn(res["title"], texts)
@@ -2040,6 +2289,9 @@ class HomeDrawerSheetTests(unittest.TestCase):
             "inbox": ["好友来信", "全部已读", "栗栗 · 传话"],
             "ai": ["AI 设置", "等待生成二维码", "生成配对二维码", "清除 API Key", "全链路自检"],
             "remote": ["远端配置", "尚未配置远端", "生成配置二维码", "清除远端配置"],
+            "extcap": ["添加能力", "等待生成二维码", "生成配置二维码", "关闭配置页"],
+            "tooladd": ["添加常用工具", "查温度", "磁盘占用", "进程排行", "添加"],
+            "toolmgr": ["管理工具", "还没有自定义工具"],
             "diary": ["今日与我", "写今天的日记"],
             "achv": ["成就图鉴", "刷新进度"],
             "report": ["成长周报", "导出成长档案"],
@@ -2100,6 +2352,15 @@ class HomeDrawerSheetTests(unittest.TestCase):
             "remote": {"configured": False, "server": "", "device_id": "a", "device_name": "果仔-a",
                        "registered": False, "online": False, "last_error": "", "last_error_code": ""},
             "reply": "远端配置页已开启",
+        }
+
+    def _ext_begin_response(self):
+        return {
+            "ok": True, "active": True, "code": "135790", "host": "10.0.0.5", "port": 45680,
+            "url": "http://10.0.0.5:45680/ext-setup?code=135790", "expires_in": 300,
+            "qr_size": 33, "qr_rows": self._qr_rows_33(),
+            "snapshot": {"http_count": 1, "mcp_count": 1, "mcp_servers": [{"name": "demo", "url": "http://10.0.0.9/mcp", "enabled": True, "tools": ["w1"], "error": "", "has_token": False}]},
+            "reply": "能力配置页已开启",
         }
 
     def _render_texts(self):
@@ -2404,6 +2665,108 @@ class HomeDrawerSheetTests(unittest.TestCase):
             "device_name": "果仔-a", "registered": True, "online": True,
         }})
         self.assertIsNone(ui._remote_setup)
+
+    def test_74_tools_add_ext_button_and_voice_open_extcap_auto_begin(self):
+        self.assertEqual(pet_main.parse_pet_command("添加能力"), {"kind": "open_sheet", "sheet": "extcap"})
+        self.assertEqual(pet_main.parse_pet_command("扫码加能力"), {"kind": "open_sheet", "sheet": "extcap"})
+        self.assertEqual(pet_main.parse_pet_command("能力管理"), {"kind": "open_sheet", "sheet": "extcap"})
+        # 工具页：可绘制「＋ 扫码加能力」按钮，点击直接打开能力配置抽屉并自动生成二维码
+        self.stub_response = self._ext_begin_response()
+        self.ui.view = "tools"
+        self.ui.sheet = None
+        joined = self._render_texts()
+        self.assertIn("＋ 扫码加能力", joined)
+        self.calls.clear()
+        self._tap(_center(pet_main.RECTS["tools_add_ext"]))
+        self.assertEqual(self.ui.sheet, {"kind": "extcap"})
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "ext_setup_begin")
+        setup = self.ui._ext_setup
+        self.assertIsInstance(setup, dict)
+        self.assertTrue(setup["active"])
+        self.assertEqual(setup["code"], "135790")
+        self.assertEqual(len(setup["qr_rows"]), 33)
+        self.assertEqual(len(self.ui.external_servers), 1, "begin 返回的 snapshot 应回填 MCP 服务数")
+        model = self.ui._sheet_model("extcap")
+        self.assertEqual(model["rows"][0]["tag"], "待扫码")
+        self.assertEqual(model["rows"][0]["title"], "重新生成二维码")
+        joined = self._render_texts()
+        for want in ("添加能力", "等待扫码", "配置码 135790", "重新生成二维码", "关闭配置页",
+                     "HTTP 0 个 · MCP 服务 1 个", "10.0.0.5:45680", "扫码加能力"):
+            if want == "扫码加能力":
+                continue
+            self.assertIn(want, joined)
+        self.assertTrue(any(t.startswith("剩余 ") for t in joined.split("\n")), "应显示配置页倒计时")
+
+        # 重新生成二维码：再次请求 ext_setup_begin
+        before = len(self.calls)
+        self._tap(self._row_center("extcap", "extcap_begin"))
+        self._flush()
+        self.assertEqual(len(self.calls), before + 1)
+        self.assertEqual(self.calls[-1]["op"], "ext_setup_begin")
+
+        # 关闭抽屉（×）应清空会话并通知后台取消临时配置页
+        cx, cy, cw, ch = model["close"]
+        self._tap((cx + cw // 2, cy + ch // 2))
+        self.assertIsNone(self.ui.sheet)
+        self.assertIsNone(self.ui._ext_setup)
+        self.assertTrue(self._wait_call("ext_setup_cancel"), "关闭能力配置抽屉应调用 ext_setup_cancel")
+
+    def test_75_extcap_expired_render_close_row_and_late_result(self):
+        self.ui.sheet = {"kind": "extcap"}
+        self.ui._ext_setup = {
+            "active": True, "code": "135790", "url": "http://10.0.0.5:45680/ext-setup?code=135790",
+            "port": 45680, "qr_size": 33, "qr_rows": self._qr_rows_33(),
+            "deadline": time.monotonic() - 3, "expires_in": 300,
+        }
+        joined = self._render_texts()
+        for want in ("二维码已过期", "重新生成二维码", "添加能力"):
+            self.assertIn(want, joined)
+        self.assertEqual(self.ui._sheet_model("extcap")["rows"][0]["tag"], "已过期")
+
+        # 「关闭配置页」行：关闭抽屉并取消
+        self.stub_response = self._ext_begin_response()
+        self.ui.sheet = {"kind": "extcap"}
+        self.ui._ext_setup = {
+            "active": True, "code": "135790", "qr_rows": self._qr_rows_33(),
+            "deadline": time.monotonic() + 200,
+        }
+        self._tap(self._row_center("extcap", "extcap_close"))
+        self.assertIsNone(self.ui.sheet)
+        self.assertIsNone(self.ui._ext_setup)
+        self.assertTrue(self._wait_call("ext_setup_cancel"))
+
+        # 生成请求晚到但抽屉已关闭：不保留本地会话，并通知后台取消
+        self.calls.clear()
+        self.ui.sheet = None
+        self.ui._ext_setup = None
+        self.ui._handle_ext_setup_result("能力配置码", self._ext_begin_response(), None)
+        self.assertIsNone(self.ui._ext_setup)
+        self.assertTrue(self._wait_call("ext_setup_cancel"))
+        # 错误结果提示
+        self.ui._handle_ext_setup_result("能力配置码", None, RuntimeError("连接后台超时"))
+        self.assertEqual(self.ui.title, "能力配置没启动")
+        self.assertIn("连接后台超时", self.ui.reply)
+
+    def test_76_tool_changed_event_refreshes_tool_list(self):
+        self.ui.external_servers = []
+        self.stub_response = {
+            "ok": True, "tools": [], "external_tools": [{"id": "ext_demo_w1", "name": "w1", "kind": "mcp", "server": "demo"}],
+            "external_servers": [{"name": "demo", "url": "http://10.0.0.9/mcp", "enabled": True, "tools": ["w1"], "error": "", "has_token": False}],
+            "external_http_count": 0, "external_mcp_count": 1, "external_errors": [],
+        }
+        self.ui.view = "tools"
+        self.ui._handle_event({"type": "tool_changed"})
+        self.assertTrue(self._wait_call("tool_list"), "tool_changed 事件应触发 tool_list 刷新")
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 1.5 and not self.ui.external_servers:
+            self.ui.advance()
+            time.sleep(0.01)
+        self.assertEqual(len(self.ui.external_servers), 1)
+        self.assertEqual(len(self.ui.external_tools), 1)
+        joined = self._render_texts()
+        self.assertIn("HTTP 0 · MCP 服务 1 · 手机扫码配置", joined)
+        self.assertIn("＋ 扫码加能力", joined)
 
 
 class RealtimeCallUITests(unittest.TestCase):
@@ -2937,7 +3300,7 @@ class SwipeNavigationTests(unittest.TestCase):
         "home": (580, 240),   # 舞台右侧留白（避开宠物身体与右上胶囊）
         "chat": (320, 160),   # 对话气泡流
         "live": (320, 200),   # 取景框
-        "tools": (320, 250),  # 列表与内建能力标题之间的空白
+        "tools": (320, 330),  # 翻页/提示行中间空白（大卡片区域不参与滑动起手）
         "sched": (320, 305),  # 任务卡与快捷添加之间的空白
         "bridge": (320, 340), # 刷新按钮与结果卡之间的缝隙
     }
@@ -3066,17 +3429,36 @@ class SwipeNavigationTests(unittest.TestCase):
         self.ui.swipe_lock_until = 0.0
 
         texts = []
+        line_calls = []
         orig_draw_text = pet_main.draw_text
+        orig_draw_line = preview_mock.MockImageObj.draw_line
 
         def spy_text(dst, x, y, text, color, font="pet16"):
             texts.append(str(text))
             return orig_draw_text(dst, x, y, text, color, font)
 
+        def spy_line(dst, x1, y1, x2, y2, color, thickness=1):
+            line_calls.append((x1, y1, x2, y2))
+            return orig_draw_line(dst, x1, y1, x2, y2, color, thickness)
+
         dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
-        with mock.patch.object(pet_main, "draw_text", spy_text):
+        with mock.patch.object(pet_main, "draw_text", spy_text), mock.patch.object(preview_mock.MockImageObj, "draw_line", spy_line):
             self.ui.render(dst)
-        for want in ("‹", "›", "陪伴"):
-            self.assertIn(want, texts, "滑动指示条应画左右箭头与当前页名")
+        self.assertIn("陪伴", texts, "滑动指示条应画当前页名")
+        # 3.7.1：左右箭头改为矢量折线，垂直中心必须落在条带中线（此前用 pet20 字形，墨迹明显偏上 8px）
+        sx, sy, sw, sh = pet_main.SWIPE_STRIP_RECT
+        cy = sy + sh // 2
+        arrows = []
+        for x1, y1, x2, y2 in line_calls:
+            if sy <= min(y1, y2) and max(y1, y2) <= sy + sh:
+                mid_x = (x1 + x2) / 2.0
+                if abs(mid_x - (sx + 40)) <= 8 or abs(mid_x - (sx + sw - 40)) <= 8:
+                    arrows.append((x1, y1, x2, y2))
+        self.assertEqual(len(arrows), 4, "左右各两条折线组成箭头")
+        for side_x in (sx + 40, sx + sw - 40):
+            ys = [y for x1, y1, x2, y2 in arrows if abs((x1 + x2) / 2.0 - side_x) <= 8 for y in (y1, y2)]
+            self.assertTrue(ys)
+            self.assertEqual(min(ys) + max(ys), 2 * cy, "左右箭头应垂直居中于滑动指示条")
         for gone in ("对话", "画面", "工具", "定时", "设备"):
             self.assertNotIn(gone, texts, "底部只显示当前页名，不再平铺 6 个 Tab")
         # 切到第 6 页「设备」后指示条当前页名同步更新

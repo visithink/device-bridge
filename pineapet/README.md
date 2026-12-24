@@ -1,7 +1,8 @@
-# 松果灵宠（PineaPet，`pineapet`）3.7.0 · 已合并设备桥
+# 松果灵宠（PineaPet，`pineapet`）3.7.1 · 已合并设备桥
 
 住在松果派 PineaCAM（MaixCAM2）里的桌面宠物 Agent：
 
+- **3.7.1 底部滑动条箭头居中**：底部导航指示条的左右箭头由 `pet20` 字体字形（`‹` / `›`，墨迹中心比条带中线高约 8px）改为 `draw_chevron` 矢量折线（2px 线宽、上下各 5px），以 `SWIPE_STRIP_RECT` 垂直中线 `cy = sy + sh // 2` 为几何中心绘制；真机与本地预览渲染均严格居中，和圆点、当前页名对齐。`test_95` 增加折线几何断言（左右各两条线、端点 y 关于条带中线对称），前台 **88 项通过**。
 - **3.7 云端实时生图 / 场景导演（V3）**：把「本地四季舞台」升级为可随时请云端导演画一整幅含宠物的 16:9 场景图，作为陪伴页舞台覆盖层，失败/过期/收起自动回到 3.6 本地四季主题：
   - **一句话导演**：语音/文字说「用 AI 画一个雪夜小木屋」「把场景换成樱花树下野餐」「关掉 AI 场景 / 回本地场景」，或点首页右上「更多 → AI 场景」抽屉里的「AI 即兴来一张」和三个灵感预设（雪夜小木屋 / 樱花树下野餐 / 夏夜萤火虫），也可由云端 Agent 调 `pet_scene(action="ai_scene", idea="…")` / `clear_ai` 触发。确定性语音快车道先于本地主题匹配，带「设置/配置/Key/API/通话/聊天/语音」的句子不会误触发；问句/教程交大模型解释。
   - **两段式生成**：后台 `dbridge/pet_scene_ai.py`（纯标准库）先让云端 LLM（系统提示「云端场景导演」）按主人想法 + 当前季节时段 + 宠物形态/心情输出 `{title, caption, prompt}`（title≤12 字、caption≤40 字、prompt 120–220 英文词，强制描述整幅完整场景 + 松果精灵主角 + storybook 画风、无文字/水印/UI）；导演不可用/超时/解析失败自动退回本地模板（标题取 idea 前 12 字、`director=local`），不阻断生图。随后调用 OpenAI 兼容 `POST {endpoint}/images/generations`（`pet_board.image_generations`，共用服务地址/Key，默认 `1024x576`，模型由 `ai.image_model` 或 `pet.image_model` 配置），兼容 `b64_json`（含 `data:` 前缀）与 `url` 下载，校验 JPEG/PNG 魔数与 12MB 上限；网关不认 `response_format`/`size` 时仅遇 HTTP 400/422 逐级精简参数重试（401/403/5xx/超时直接报错，不重复计费）。
@@ -13,6 +14,10 @@
   - **接口**：`POST /pet/action {"op":"scene","action":"ai_scene","idea":"…","source":"drawer"}`（别名 `ai_generate / director / generate / ai_direct`）异步返回 `ai_pending: true` 与 `scene.ai.status=generating`，完成后广播 `scene` 事件 `action=ai_scene`（含 `path/title/caption/director/source/text/scene`），失败广播 `action=ai_scene_error`；`action=clear_ai`（别名 `ai_clear / ai_off / ai_scene_clear`）收起并广播 `ai_scene_clear`；`status` 回复会带上当前展示的 AI 场景标题。`/pet/status` 的 `ai` 字段新增 `image_model / image_ready / scene_auto`，`pet.scene.ai` 提供前端所需全部状态。
   - **验证**：前台 `test_pet_ui.py` **82 项通过**（新增 `AiSceneV37Tests` 5 项：更多入口与 AI 抽屉四种状态/渲染、抽屉行派发 `op=scene`、AI 事件与整幅覆盖渲染/胶囊/过期回退/失败提示/静默收起、加载失败冷却与缓存重置、`execute_intent(kind="scene")` 语音/工具链路）；后台全量 **219 项通过（skipped=1）**（新增 `SceneAiV37Tests` 6 项：状态配额 TTL 跨天重置/中断恢复、配置合并与图片下载解析/URL 归一、导演兜底与生图参数变体重试/落盘清理、后台工作线程成功/失败/自动收起/清理、语音快车道与 `pet_scene` 工具 schema/权限、生图模型校验与 CLI 字段保留）；**板 A 已部署并实屏端到端 20/20 PASS**（run `20261224-120614-live_test_pet8`：启动 3.7 布局 + 后台 `scene.ai` 快照、更多抽屉 8 瓦片含 `t_aiscene`、缺生图模型时 AI 场景抽屉引导去 AI 设置且后台明确拒绝不发起云端请求、真机加载示例图 612×340 覆盖舞台并显示「AI 场景」胶囊、收起后回本地季节场景；实屏见 `docs/images/pet37-ai-stage.jpg`、`pet37-aiscene-sheet.jpg`、`pet37-ai-cleared.jpg`，预览见 `pet37-ui-preview.jpg` 与 `pineapet/tools/previews/ai_scene_demo.jpg`）。**说明**：板 A 当前仍未配置生图模型名，真实云端导演+生图（`/images/generations`）链路只在本地单测用 mock 与本地 HTTP 服务验证过；在「更多 → AI 设置」填入服务商可用的生图模型后即可在「更多 → AI 场景」实际生成。
 
+- **工具页精简 + 执行反馈（3.7 修订，2026-12-24）**：解决工具页过挤、点击不准与「运行了像没反应」：
+  - **布局与热区**：每页只放 2 张 612×96 大卡片（`TOOL_CARD_*` 共享常量同时用于渲染、命中与滑动排除区），整张卡片可点运行；卡片内不再有删除小按钮，删除收进顶部「管理工具」抽屉（4 行/页、56px 行、超 4 个才翻页），添加预设收进底部「＋ 添加常用」抽屉（3 行 56px 大行，已有预设标「已有」且不重复下发）；多页时使用左右两个 198×48 大翻页按钮；底部两个 298×52 大按钮分别打开添加常用 / 扫码加能力。
+  - **执行反馈**：点卡片运行后卡片高亮「运行中…」，结果直接以浮层覆盖卡片区显示成功/失败/超时标题、真实 stdout/stderr（最多 900 字，预览 5 行）、退出码与耗时；需确认时浮层显示「等待确认」并走原确认弹窗，确认成功后回填真实 stdout，取消显示「已取消运行」；重复点击/后台异常/超时也会显示「稍等一下 / 运行失败 / 运行超时」，点浮层只关闭不穿透；完整结果仍同步进「对话」页，离开工具页或 90 秒后自动清理浮层。
+  - **验证**：`test_pet_ui.py` **72 项 OK**（重写 `test_52`，新增 `test_77–79`，覆盖整卡运行、stdout/退出码浮层、浮层点击不穿透、确认/取消/异常/超时、`tooladd` 重复拦截、`toolmgr` 翻页与空态）；`tools/render_preview.py` 新增 `8b_tools_result / 8c_sheet_tooladd / 8d_sheet_toolmgr` 预览并核对布局无豆腐块；板 A 已备份旧版为 `main.py.p3e_run.bak`、部署新 `main.py`（357893 字节）、板端 `py_compile` 通过并经启动器重启，日志出现 `[pet] PineaPet started, screen=640x480` 且 `busy` 归属新进程（未做人工触摸实测，待实屏点按确认）。
 - **会成长**：等级/经验、4 阶段进化外观、饱食/心情/精力/亲密四维、6 项技能熟练度、松果币、徽章与长期记忆；退出前台界面后后台仍继续陪伴成长。
 - **宠物本身是 Agent**：常驻在板端后台 `dbridge` 里，本机主人在场时拥有 `root` 完整能力（执行 shell、读写文件、管进程、看系统状态、控制 LED/GPIO、摄像头拍照、调云端识图与 VoxCPM2 朗读、查看/操作本机应用、调 `device_bridge` 对端工具），高风险操作必须先经主人在屏幕上点「确认执行」。
 - **跨板宠物互动**：复用 `device_bridge` 的 HMAC 签名 `/call` 与双向直连链路，支持两块板之间**串门、玩耍、送礼、传话、夸夸**，还能让自家宠物**给对端宠物委派任务**（对端默认只放行只读命令）。
@@ -66,6 +71,19 @@
   - **管理入口**：CLI `python -m dbridge.cli ext-tool --action list|add|remove|toggle|run`（支持 `--config … --device a` 经 SSH 下发，或板端 `--file` 直接操作）；`/pet/action` 新增 `ext_tools / ext_tool_add / ext_tool_remove / ext_tool_toggle / ext_tool_run`；`/pet/tools` 与 `tool_list` 返回 `external_tools / external_count`，前台工具页标题旁显示「· 外部工具 m 个」。
   - **真云结果（板 A）**：评测扩到 33 条（`--suite p3` 新增 #33 外部工具场景，板端临时本地 HTTP mock 服务 + CLI 登记 `weather_board`/`light_board`）：首轮被板载温度快车道截胡（MISS）→ 修快车道豁免后 **#33 HIT：agent 1 步 2418ms、`weather_board`、回复「北京 23℃」、mock 日志确认真实 `GET /weather?city=北京`**；全量 33 条 **工具命中 29/29=100%**（云端 Agent 决策 **10/10**）、闲聊克制 4/4、`recoveries=1`（#31）、`claim_mismatch=0`；回复要点 4/5（#25 一次云端 400 限流降级，等 20s 单跑复测 OK 命中）。写确认真机验证：`ext_tool_run light_board` 先返回 `needs_confirmation`（mock 无 POST），`approve` 后才发 1 次 `POST /light {"on":true}`。
   - **测试与清理**：`test_pet.py` 113 项（`P3ExternalToolTests` 8 项用本地 mock HTTP 覆盖注册表/schema/认证脱敏/超时截断/写确认/对话调用/管理入口/CLI）、后端全量 213 项 OK（skipped=1）；板 A 部署 `pet_ext.py` 及同期 `pet_scene_ai.py` 等后端文件（备份 `*.v342p3.bak`），评测后已删除 mock 工具注册并清空测试历史，`external_count=0`、定时仍为原有 2 条、记忆 0 条。结果归档 `2026-12-24_p3_33_r2.json`、`2026-12-24_p3_all_r1.json`。
+
+- **Agent 能力 P3-D：MCP 协议适配（只接协议，2026-12-24，详见 `device_bridge/README.md`）**：
+  - 新增 `dbridge/pet_mcp.py`：纯标准库 Streamable HTTP + JSON-RPC 2.0 最小客户端（`initialize → notifications/initialized → tools/list(分页) → tools/call`），兼容 JSON 与 `text/event-stream` SSE，复用 `Mcp-Session-Id` 并在会话失效时自动重握一次；统一错误码、禁跳转/代理、只暴露 origin，`structuredContent` 优先与 `isError` 工具级错误归一。
+  - `pet_tools.json` 支持 `mcp_servers`（最多 3 个服务、单服务 6 个工具、MCP 工具总数 8），服务字段 `name / url / risk / timeout_s / max_response_chars / enabled / headers / auth(token_file)`；**`risk` 默认 `write`**（只读服务需显式 `read`）；工具映射为 `mcp_<server>_<remote>`，进入与 HTTP 工具相同的动态 schema、owner-only、屏幕确认、脱敏截断与纠偏链路。
+  - CLI `ext-tool` 新增 `mcp-list / mcp-add / mcp-remove / mcp-toggle`，`run --name mcp_*` 可直接调用；提示词第 14 条涵盖 HTTP/MCP 工具。
+  - 修复真云逼出的兜底 bug：云端失败时 `_run_brain` 不再直接解包 `_reflex_owner()`（点名外部工具时返回 `None`），改为诚实降级文案 + `mode=local_fallback` + `ai_status`。
+  - **验证**：`test_pet.py` 127 项（新增 `P3McpProtocolTests.test_111–118`，本地 mock MCP 覆盖握手/分页/SSE/bearer/脱敏/超时截断/写确认/会话重握/CLI/纠偏/兜底回归）、后端全量 227 项 OK（skipped=1）、`test_pet_ui.py` 82 项 OK；板 A 协议冒烟与真云链路通过（清空旧历史后 `chat`「用 mcp_demo_weather_now 看看成都天气」→ `mode=agent`、`tools_used=["mcp_demo_weather_now"]`、回复「成都 23℃」，mock 收到 `tools/call weather_now {"city":"成都"}`），测试后 mock/临时配置/历史已清理，`external_count=0`、定时 2 条、记忆 0 条；归档 `tools/eval_results/2026-12-24_p3d_mcp_smoke.json`。
+
+- **Agent 能力 P3-E：能力可视化管理（手机扫码配置页，2026-12-24，详见 `device_bridge/README.md`）**：
+  - 工具页右上新增「＋ 扫码加能力」按钮（标题旁显示 `HTTP n / MCP 服务 m / 工具 k`）；语音/文本说「添加能力 / 能力管理 / 管理能力 / 扫码加能力 / 打开添加能力 / 能力配置」也能直达 `extcap` 抽屉（语音只做轻量入口，不在语音里口述 URL / JSON / token）。
+  - `extcap` 抽屉：左侧一次性二维码 / 过期卡片 / 未开启占位，右侧显示 HTTP 与 MCP 服务数量、手机访问地址、6 位配置码与 `剩余 M:SS` 倒计时、操作步骤；底部「重新生成二维码 / 生成配置二维码」「关闭配置页」；打开后自动 `ext_setup_begin`，关闭 `×` / 点面板外 / 切页 / 打开其他抽屉都会清本地会话并 `ext_setup_cancel`（晚到结果同样取消），过期自动显示过期态。
+  - 手机扫码打开内联一次性配置页：查看 / 启停 / 删除已有 HTTP 工具与 MCP 服务，添加或更新 HTTP 工具 / MCP 服务；HTTP 只做配置校验，MCP 保存前真实握手 + `tools/list` 探测，失败不落盘；token 只填板端 `token_file` 路径、不进配置正文也不回显。保存后 `tool_changed` 事件驱动工具页静默刷新。
+  - **验证**：后台新增 `dbridge/ext_setup.py`、`pet_ext.probe_mcp_spec`、`/pet/action ext_setup_* / ext_mcp_*` 与 `tool_list/tools_snapshot` 外部服务字段；`test_pet.py` **132 项 OK**（新增 `P3ExtSetupTests` 5 项）、后端全量 **232 项 OK（skipped=1）**；`test_pet_ui.py` **69 项 OK**（新增 `test_74–76` 覆盖按钮/语音入口、二维码与过期态、关闭取消与 `tool_changed` 刷新）；板 A 已部署前台 `main.py` 与后端并完成真机冒烟（开启配置页 → 页面/状态/错码与跨站拒绝 → HTTP 保存/停用/删除 → mock MCP 探测/保存/`ext_tool_run` 返回北京 21℃/停用/删除 → 取消后页面 410），测试后 `external_count=0`、临时文件清空、Agent 运行正常；归档 `device_bridge/tools/eval_results/2026-12-24_p3e_cap_setup_smoke.json`。
 
 - **3.4 主动性 + 成长沉淀 + 云端真跑自检（界面再简化）**：
   - **它会自己决定做什么（本质上是 Agent，不是写死台词）**：后台新增长驻「主动生活引擎」`_maybe_life()`——只在界面活跃、且主人没在聊天时触发，两级决策：**本地规则兜底**（饿了/困了/心情低/很久没人理/深夜）先选动作（`look / stretch / stroll / hum / beg / miss`），**云端 LLM 低频自省**（默认间隔 15 分钟、每天最多 16 次、23:00–07:00 静音段只做不说）在配额内让它自己挑一句人话；没有 Key 或调用失败自动退回本地文案。整套跑在独立线程，不阻塞 5 秒心跳，也不会打断正在进行的对话。

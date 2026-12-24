@@ -124,12 +124,12 @@ RECTS = {
     "live_snap": (80, 370, 140, 50),
     "live_ask": (236, 370, 180, 50),
     "live_close": (432, 370, 128, 50),
-    # 工具（Tools）
-    "tools_page_up": (576, 82, 46, 46),
-    "tools_page_down": (576, 138, 46, 46),
-    "tool_add1": (14, 368, 196, 46),
-    "tool_add2": (216, 368, 196, 46),
-    "tool_add3": (418, 368, 208, 46),
+    # 工具（Tools）：3.8 精简版——大卡片整卡点击运行，删除收进「管理工具」抽屉，避免相邻误触
+    "tools_manage": (500, 50, 126, 44),
+    "tools_page_up": (14, 310, 198, 48),
+    "tools_page_down": (428, 310, 198, 48),
+    "tool_add_preset": (14, 364, 298, 52),
+    "tools_add_ext": (328, 364, 298, 52),
     # 定时（Schedule）
     "sched_page_up": (576, 82, 46, 46),
     "sched_page_down": (576, 138, 46, 46),
@@ -164,7 +164,7 @@ VIEW_RECTS = {
     "home": ("inbox_btn", "close_preview", "more_btn", "dossier_btn", "stats_card", "feed", "play", "train", "sleep", "mic"),
     "chat": ("chat_page_up", "chat_page_down", "chat_speak", "chat_clear", "chip_status", "chip_photo", "chip_social", "chip_vision", "chat_mic", "chat_speak_bottom", "chat_latest"),
     "live": ("live_snap", "live_ask", "live_close"),
-    "tools": ("tools_page_up", "tools_page_down", "tool_add1", "tool_add2", "tool_add3"),
+    "tools": ("tools_manage", "tools_page_up", "tools_page_down", "tool_add_preset", "tools_add_ext"),
     "sched": ("sched_page_up", "sched_page_down", "sched_chip1", "sched_chip2", "sched_chip3"),
     "bridge": ("b_ping", "b_info", "b_capture", "b_led", "b_ai_auto", "b_ai_chat", "b_refresh"),
 }
@@ -175,11 +175,11 @@ SHEET_HEADER_H, SHEET_PAD_BOTTOM = 72, 14
 SHEET_ROW_H, SHEET_ROW_GAP = 56, 8
 SHEET_TILE_H, SHEET_TILE_GAP = 58, 8
 SHEET_KINDS = ("feed", "play", "train", "sleep", "more", "social", "delegate", "inbox", "dossier", "ai", "remote",
-               "diary", "achv", "report", "aiscene")
+               "extcap", "tooladd", "toolmgr", "diary", "achv", "report", "aiscene")
 SHEET_ACCENTS = {
     "feed": "amber", "play": "green", "train": "purple", "sleep": "sky",
     "more": "mint", "social": "orange", "delegate": "sky", "inbox": "amber", "dossier": "mint", "ai": "mint", "remote": "sky",
-    "aiscene": "purple",
+    "extcap": "mint", "tooladd": "mint", "toolmgr": "amber", "aiscene": "purple",
 }
 # 3.7 云端 AI 场景导演抽屉预设（标题, 给云端导演的画面描述）
 AI_SCENE_PRESETS = {
@@ -215,12 +215,20 @@ def sheet_tile_rects(panel_y, count, cols=2):
     return out
 
 TOOLS_PAGE_SIZE = 2
+# 3.8 工具页精简布局常量：整卡可点运行，热区与绘制共用同一组坐标，避免两处写死错位
+TOOL_CARD_X, TOOL_CARD_Y, TOOL_CARD_W, TOOL_CARD_H, TOOL_CARD_STEP = 14, 102, 612, 96, 104
+TOOLS_RESULT_RECT = (14, 102, 612, 200)
+TOOL_PRESETS = (
+    ("查温度", "读取 CPU 温度", "cat /sys/class/thermal/thermal_zone0/temp"),
+    ("磁盘占用", "查看各分区剩余空间", "df -h"),
+    ("进程排行", "按 CPU 排序看前 6 个进程", "ps -eo pid,pcpu,pmem,comm --sort=-pcpu | head -6"),
+)
 SCHED_PAGE_SIZE = 3
 MAX_SCHEDULES = 20
 MAX_CUSTOM_TOOLS = 16
 CAPTURE_DIR = "/root/devicebridge/pet/captures"
 BRIDGE_PREVIEW_PATH = "/tmp/pineapet_peer_preview.jpg"
-APP_VERSION = "3.7.0"
+APP_VERSION = "3.7.1"
 TOOL_FALLBACK_CHIPS = ("终端命令", "文件读写", "进程管理", "系统信息", "本机拍照", "云端识图", "语音朗读", "补光灯")
 
 PET_HIT_RECT = (142, 76, 356, 204)
@@ -354,6 +362,10 @@ def parse_pet_command(raw_text):
         r"^(?:打开|配置|设置)?(?:远端配置|远端设置|远程配置|远端服务器)$", compact
     ):
         return {"kind": "open_sheet", "sheet": "remote"}
+    if compact in ("添加能力", "能力管理", "管理能力", "扫码加能力", "打开添加能力", "能力配置") or re.search(
+        r"^(?:打开|配置|设置|扫码|管理)?(?:添加能力|能力管理|能力配置|扫码加能力)$", compact
+    ):
+        return {"kind": "open_sheet", "sheet": "extcap"}
     if re.search(r"(打电话|语音通话|实时通话|实时语音|发起通话|开个通话)", compact) or compact in ("通话", "打给你"):
         return {"kind": "call"}
 
@@ -929,6 +941,15 @@ def draw_text(dst, x, y, text, color, font="pet16"):
 
 def draw_center(dst, cx, y, text, color, font="pet14"):
     draw_text(dst, cx - text_width(text, font) // 2, y, text, color, font)
+
+
+def draw_chevron(dst, cx, cy, direction, color, half_h=5, half_w=3, thick=2):
+    """3.7.1 矢量尖括号箭头（direction=-1 左 / +1 右）：以 (cx, cy) 为几何中心，避免字体字形上下偏移。"""
+    cx, cy = int(cx), int(cy)
+    tip_x = cx + direction * half_w
+    tail_x = cx - direction * half_w
+    dst.draw_line(tail_x, cy - half_h, tip_x, cy, color, thick)
+    dst.draw_line(tip_x, cy, tail_x, cy + half_h, color, thick)
 
 
 def round_rect(dst, x, y, w, h, r, color):
@@ -1610,9 +1631,13 @@ class PetApp:
         self._chat_layout_key = None
         self._chat_layout_val = None
         self.tools_page = 0
+        self.tool_result = None          # 3.8 工具页执行结果浮层（{title, ok, text, ts}）
+        self.tool_mgr_page = 0           # 「管理工具」抽屉页码
+        self._tool_running = None        # 正在运行的自定义工具 {id, name}
         self.sched_page = 0
         self.builtin_tools = []
         self.external_tools = []
+        self.external_servers = []
         self.live_cam = None
         self.live_frame = None
         self.live_err = ""
@@ -1644,6 +1669,9 @@ class PetApp:
         self._ai_setup = None
         # 3.3 远端配置扫码会话：{"active", "code", "url", "port", "qr_size", "qr_rows", "deadline", "expires_in"}
         self._remote_setup = None
+        # 3.9 能力配置扫码会话（HTTP 工具 / MCP 服务）
+        self._ext_setup = None
+        self._ext_auto_pending = False
 
         self._lock = threading.Lock()
         self._inbox = queue.Queue(maxsize=80)
@@ -2229,6 +2257,9 @@ class PetApp:
                 self.request_switch(target)
         elif et == "back_to_home":
             self.stop = True
+        elif et == "tool_changed":
+            if self.busy_op is None:
+                self._bg_get("tool_list", "刷新工具")
         elif et == "ai_config_changed":
             ai = dict(self.ai_info or {})
             configured = bool(evt.get("configured"))
@@ -2260,6 +2291,91 @@ class PetApp:
                     title="远端配置",
                 )
 
+    def _tool_output_text(self, result):
+        """把工具返回的 stdout/stderr 整理成给人看的正文（优先真实输出，不用截断的 reply）。"""
+        if not isinstance(result, dict):
+            return ""
+        out = str(result.get("stdout") or "").strip()
+        err = str(result.get("stderr") or "").strip()
+        if out and err:
+            return out + "\n\n[stderr]\n" + err
+        return out or err or str(result.get("reply") or result.get("error") or "")
+
+    def _handle_tool_result(self, label, result, err):
+        """3.8 工具页操作结果：写进工具页结果浮层，同时在对话/气泡留档，不再静默无反馈。"""
+        running = self._tool_running if isinstance(self._tool_running, dict) else None
+        running_name = str((running or {}).get("name") or "")
+        started = float((running or {}).get("since") or 0.0)
+        now = time.monotonic()
+        elapsed = max(0.0, now - started) if started else 0.0
+        if err is not None:
+            if label == "运行工具":
+                self._tool_running = None
+            msg = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
+            msg = msg or f"执行失败：{type(err).__name__}"
+            self.tool_result = {"title": f"{label}没成功", "ok": False, "text": msg[:600], "meta": "", "ts": now}
+            self.set_dialog("工具没办成", msg[:140])
+            return
+        if not isinstance(result, dict):
+            return
+        self._apply_refresh(result)
+        pend = result.get("pending")
+        if isinstance(pend, list):
+            self.pending = pend
+        reply = str(result.get("reply") or result.get("text") or "")
+        if label == "运行工具":
+            tool_name = str(result.get("tool") or running_name or "工具")
+            if result.get("status") == "needs_confirmation" or pend:
+                # 保留 _tool_running：等屏幕确认/取消后把真正执行结果回填到工具页
+                self.tool_result = {
+                    "title": "等待确认",
+                    "ok": True,
+                    "text": reply or "这个工具需要你在弹窗里点「确认执行」后才会运行。",
+                    "meta": "",
+                    "ts": now,
+                }
+            else:
+                self._tool_running = None
+                ok = bool(result.get("ok"))
+                if result.get("timed_out"):
+                    title = f"运行超时 · {tool_name}"
+                    ok = False
+                else:
+                    title = f"{'运行完成' if ok else '运行失败'} · {tool_name}"
+                parts = []
+                if result.get("exit_code") is not None:
+                    parts.append(f"退出码 {result.get('exit_code')}")
+                if elapsed > 0:
+                    parts.append(f"{elapsed:.1f}s")
+                self.tool_result = {
+                    "title": title,
+                    "ok": ok,
+                    "text": (self._tool_output_text(result) or reply or "命令执行完成，没有输出。")[:900],
+                    "meta": " · ".join(parts),
+                    "ts": now,
+                }
+        elif label == "添加工具":
+            ok = bool(result.get("ok"))
+            self.tool_result = {
+                "title": "已添加工具" if ok else "添加工具失败",
+                "ok": ok,
+                "text": (reply or ("已添加到工具页，点卡片就能运行。" if ok else "没有添加成功，请重试。"))[:600],
+                "meta": "", "ts": now,
+            }
+        else:
+            ok = bool(result.get("ok"))
+            self.tool_result = {
+                "title": "已删除工具" if ok else "删除工具失败",
+                "ok": ok,
+                "text": (reply or ("已从工具页移除。" if ok else "没有删除成功，请重试。"))[:600],
+                "meta": "", "ts": now,
+            }
+        if reply:
+            self._handle_reply_message(
+                reply, mode=str(result.get("mode") or "agent"),
+                message_id=str(result.get("message_id") or ""), title=label,
+            )
+
     def _handle_result(self, label, result, err):
         if label.startswith("桥·"):
             self._handle_bridge_result(label, result, err)
@@ -2273,12 +2389,25 @@ class PetApp:
         if label in ("远端配置码", "清除远端配置", "取消远端配置码"):
             self._handle_remote_result(label, result, err)
             return
+        if label in ("能力配置码", "取消能力配置码"):
+            self._handle_ext_setup_result(label, result, err)
+            return
+        if label in ("运行工具", "添加工具", "删除工具"):
+            self._handle_tool_result(label, result, err)
+            return
+        if label == "取消确认" and self._tool_running:
+            self._tool_running = None
+            self.tool_result = {"title": "已取消运行", "ok": True, "text": "好哒，这个工具没有执行。", "meta": "", "ts": time.monotonic()}
         if label in ("刷新工具", "刷新定时"):
             if err is None and isinstance(result, dict):
                 self._apply_refresh(result)
             return
         if err is not None:
             self._pending_play_scene = ""
+            if self._tool_running and label == "确认执行":
+                msg0 = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
+                self.tool_result = {"title": "运行没成功", "ok": False, "text": (msg0 or f"执行失败：{type(err).__name__}")[:600], "meta": "", "ts": time.monotonic()}
+                self._tool_running = None
             msg = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
             self.set_dialog("没办成", msg[:140] if msg else f"执行失败：{type(err).__name__}")
             return
@@ -2298,6 +2427,19 @@ class PetApp:
         pend = result.get("pending")
         if isinstance(pend, list):
             self.pending = pend
+        # 危险工具在屏幕确认后：把真正的执行输出也回填到工具页浮层，避免确认完看不到结果
+        if label == "确认执行" and self._tool_running:
+            inner = result.get("result") if isinstance(result.get("result"), dict) else result
+            tool_name = str(inner.get("tool") or self._tool_running.get("name") or "工具")
+            ok = bool(inner.get("ok", result.get("ok", True)))
+            self.tool_result = {
+                "title": f"{'运行完成' if ok else '运行失败'} · {tool_name}",
+                "ok": ok,
+                "text": (self._tool_output_text(inner) or str(result.get("reply") or "命令执行完成。"))[:900],
+                "meta": (f"退出码 {inner.get('exit_code')}" if inner.get("exit_code") is not None else ""),
+                "ts": time.monotonic(),
+            }
+            self._tool_running = None
         if label == "已读好友消息":
             if isinstance(result.get("pet"), dict):
                 self.pet = result["pet"]
@@ -2428,6 +2570,8 @@ class PetApp:
             self.pet["custom_tools"] = result["tools"]
         if isinstance(result.get("external_tools"), list):
             self.external_tools = result["external_tools"]
+        if isinstance(result.get("external_servers"), list):
+            self.external_servers = result["external_servers"]
         if isinstance(result.get("schedules"), list):
             self.pet["schedules"] = result["schedules"]
 
@@ -2790,6 +2934,32 @@ class PetApp:
                 item["rect"] = rect
             return self._sheet_base_model(kind, "远端配置", sub, panel, rows=specs)
 
+        if kind == "extcap":
+            panel = (SHEET_X, 60, SHEET_W, 414)
+            setup = self._ext_setup if isinstance(self._ext_setup, dict) else None
+            active = bool(setup and setup.get("active") and float(setup.get("deadline") or 0) > time.monotonic())
+            expired = bool(setup and not active)
+            if active:
+                sub = "一次性二维码 · 5 分钟内有效 · 关闭抽屉即取消"
+            elif expired:
+                sub = "二维码已过期 · 请重新生成"
+            else:
+                sub = "手机扫码管理 HTTP 工具与 MCP 服务 · token 只存本板"
+            specs = [
+                row("extcap_begin", "重新生成二维码" if active else "生成配置二维码",
+                    "手机扫码添加 / 停用 / 删除 HTTP 工具与 MCP 服务",
+                    "qr", "mint",
+                    "待扫码" if active else ("已过期" if expired else "未开启"),
+                    "ok" if active else "warn", primary=not active),
+                row("extcap_close", "关闭配置页", "作废二维码并关闭临时端口，回到工具页" if active else "当前没有进行中的配置页",
+                    "power", "red", "关闭" if active else "无", "dim", primary=False),
+            ]
+            r1 = (SHEET_X + 16, panel[1] + 268, SHEET_W - 32, SHEET_ROW_H)
+            r2 = (SHEET_X + 16, panel[1] + 332, SHEET_W - 32, SHEET_ROW_H)
+            for item, rect in zip(specs, (r1, r2)):
+                item["rect"] = rect
+            return self._sheet_base_model(kind, "添加能力", sub, panel, rows=specs)
+
         if kind == "dossier":
             panel = (SHEET_X, 88, SHEET_W, 386)
             form = max(1, min(4, int(pet.get("form") or 1)))
@@ -2827,6 +2997,57 @@ class PetApp:
             model = self._sheet_base_model(kind, "成长周报", "最近 7 天 · 数据来自每天的真实互动", panel)
             model["export_rect"] = (26, panel[1] + 322, 180, 44)
             return model
+
+        if kind == "tooladd":
+            existing = {str(t.get("name") or "") for t in (pet.get("custom_tools") or [])}
+            specs = []
+            for idx, (name, desc, command) in enumerate(TOOL_PRESETS):
+                exists = name in existing
+                specs.append(row(
+                    f"tooladd_{idx}", name,
+                    f"{desc} · {command}",
+                    "train", "sky" if exists else "mint",
+                    "已有" if exists else "添加",
+                    "ok" if exists else "warn",
+                    primary=not exists,
+                ))
+            rows_h = len(specs) * SHEET_ROW_H + max(0, len(specs) - 1) * SHEET_ROW_GAP
+            panel = sheet_panel_rect(SHEET_HEADER_H + rows_h + SHEET_PAD_BOTTOM)
+            for item, rect in zip(specs, sheet_row_rects(panel[1], len(specs))):
+                item["rect"] = rect
+            return self._sheet_base_model(kind, "添加常用工具", "点一下即可添加 · 其他 HTTP / MCP 能力请用「扫码加能力」", panel, rows=specs)
+
+        if kind == "toolmgr":
+            tools = list(pet.get("custom_tools") or [])
+            per_page = 4
+            pages = max(1, (len(tools) + per_page - 1) // per_page)
+            page = max(0, min(int(self.tool_mgr_page or 0), pages - 1))
+            self.tool_mgr_page = page
+            shown = tools[page * per_page:(page + 1) * per_page]
+            specs = []
+            for t in shown:
+                tid = str(t.get("id") or t.get("name") or "")
+                name = str(t.get("name") or tid)
+                desc = str(t.get("description") or "").strip()
+                cmd = str(t.get("command") or "").strip()
+                summary = (desc + " · " + cmd) if desc and cmd else (desc or cmd)
+                specs.append(row(
+                    f"toolmgr_del_{tid}", name, summary or "点按删除这个工具",
+                    "power", "red", "删除", "dim", primary=False,
+                ))
+            if not specs:
+                specs.append(row("toolmgr_none", "还没有自定义工具", "先用「添加常用」或扫码加能力登记一个再做管理", "info", "mint", "空", "dim", primary=False))
+            elif pages > 1:
+                specs.append(row("toolmgr_page", "下一页" if page < pages - 1 else "回到第一页",
+                                 f"第 {page + 1}/{pages} 页 · 点按切换", "more", "sky",
+                                 f"{page + 1}/{pages}", "dim", primary=False))
+            # 固定面板高度，翻页时行位不跳动
+            row_slots = 5
+            panel_h = SHEET_HEADER_H + row_slots * SHEET_ROW_H + (row_slots - 1) * SHEET_ROW_GAP + SHEET_PAD_BOTTOM
+            panel = sheet_panel_rect(panel_h)
+            for item, rect in zip(specs, sheet_row_rects(panel[1], len(specs))):
+                item["rect"] = rect
+            return self._sheet_base_model(kind, "管理工具", f"共 {len(tools)} 个 · 第 {page + 1}/{pages} 页 · 点按行删除", panel, rows=specs)
         return None
 
     def _quiet_cancel_ai_setup(self):
@@ -2837,6 +3058,7 @@ class PetApp:
 
     def _leave_ai_sheet(self):
         """离开 AI 抽屉时取消后台一次性配对会话，避免临时端口继续暴露。"""
+        self._leave_ext_setup()
         setup = self._ai_setup
         self._ai_setup = None
         was_ai = isinstance(self.sheet, dict) and self.sheet.get("kind") == "ai"
@@ -2848,6 +3070,7 @@ class PetApp:
         self.sheet = None
 
     def _open_ai_sheet(self):
+        self._leave_ext_setup()
         self._leave_remote_sheet()
         self.sheet = {"kind": "ai"}
         ai = self.ai_info or {}
@@ -3017,6 +3240,78 @@ class PetApp:
             self._remote_setup = None
             self.set_dialog("远端配置", str(result.get("reply") or "已清除远端配置。")[:140], "已停止远端注册")
 
+    # ------------------------------------------------- 3.9 能力配置页（HTTP / MCP）
+    def _quiet_cancel_ext_setup(self, expected_code=""):
+        try:
+            payload = {"op": "ext_setup_cancel"}
+            if expected_code:
+                payload["expected_code"] = str(expected_code)
+            self.client.pet_action(payload, timeout=4.0)
+        except Exception:
+            pass
+
+    def _leave_ext_setup(self):
+        """离开能力配置抽屉时取消后台一次性配置会话，避免临时端口继续暴露。"""
+        setup = self._ext_setup
+        self._ext_setup = None
+        self._ext_auto_pending = False
+        code = str(setup.get("code") or "") if isinstance(setup, dict) else ""
+        if code or (isinstance(setup, dict) and setup.get("active")):
+            threading.Thread(target=self._quiet_cancel_ext_setup, args=(code,), daemon=True).start()
+
+    def _open_ext_setup_sheet(self):
+        if self.busy_op is not None:
+            self.set_dialog("请稍等一下", f"我正在忙「{self.busy_label}」，马上就能打开能力配置页～", "等我一下下嘛")
+            return
+        self._leave_ai_sheet()
+        self._leave_remote_sheet()
+        self.sheet = {"kind": "extcap"}
+        self._ext_auto_pending = True
+        self._ext_begin_setup()
+
+    def _ext_begin_setup(self):
+        if self.busy_op is not None:
+            return
+        started = self._worker_call(
+            "能力配置码",
+            lambda: self.client.pet_action({"op": "ext_setup_begin", "ui_pid": os.getpid()}, timeout=12.0),
+            kind="extcap",
+        )
+        if started:
+            self._ext_auto_pending = False
+
+    def _handle_ext_setup_result(self, label, result, err):
+        if label == "取消能力配置码":
+            return
+        if err is not None:
+            msg = str(getattr(err, "args", [err])[0] if getattr(err, "args", None) else err)
+            self.set_dialog("能力配置没启动", (msg or f"执行失败：{type(err).__name__}")[:140])
+            return
+        if not isinstance(result, dict):
+            return
+        if label == "能力配置码":
+            if not result.get("ok"):
+                self.set_dialog("能力配置没启动", str(result.get("reply") or result.get("error") or "配置页没启动，请重试")[:140])
+                return
+            rows = result.get("qr_rows") if isinstance(result.get("qr_rows"), list) else []
+            snap = result.get("snapshot") if isinstance(result.get("snapshot"), dict) else None
+            if snap and isinstance(snap.get("mcp_servers"), list):
+                self.external_servers = list(snap["mcp_servers"])
+            if isinstance(self.sheet, dict) and self.sheet.get("kind") == "extcap" and rows:
+                expires_in = max(10, int(result.get("expires_in") or 300))
+                self._ext_setup = {
+                    "active": True,
+                    "code": str(result.get("code") or ""),
+                    "url": str(result.get("url") or ""),
+                    "port": int(result.get("port") or 0),
+                    "qr_size": int(result.get("qr_size") or len(rows)),
+                    "qr_rows": [str(r) for r in rows],
+                    "deadline": time.monotonic() + expires_in,
+                    "expires_in": expires_in,
+                }
+            else:
+                threading.Thread(target=self._quiet_cancel_ext_setup, args=(str(result.get("code") or ""),), daemon=True).start()
+
     def _sheet_touch(self, x, y):
         """抽屉打开时独占触摸：点面板外/× 关闭，点行/瓦片/底部按钮执行对应操作。"""
         sheet = self.sheet
@@ -3162,6 +3457,55 @@ class PetApp:
         if rid == "remote_clear":
             self._remote_clear()
             return
+        if rid == "extcap_begin":
+            self._ext_begin_setup()
+            return
+        if rid == "extcap_close":
+            self._close_sheet()
+            return
+        if rid.startswith("tooladd_"):
+            try:
+                name, desc, command = TOOL_PRESETS[int(rid[len("tooladd_"):])]
+            except (ValueError, IndexError):
+                return
+            self._close_sheet()
+            if any(str(t.get("name") or "") == name for t in (self.pet.get("custom_tools") or [])):
+                self.tool_result = {"title": "已有同名工具", "ok": True, "text": f"工具页里已经有「{name}」了，直接点卡片就能运行；想重新添加可先去「管理工具」删掉它。", "meta": "", "ts": time.monotonic()}
+                return
+            if self.busy_op is not None:
+                self.tool_result = {"title": "稍等一下", "ok": False, "text": f"正在执行「{self.busy_label}」，完成后再点一次～", "meta": "", "ts": time.monotonic()}
+                return
+            self.tool_result = None
+            self._worker_call(
+                "添加工具",
+                lambda name=name, desc=desc, command=command: self.client.pet_action(
+                    {"op": "tool_add", "name": name, "description": desc, "command": command, "ui_pid": os.getpid()}, timeout=12.0
+                ),
+            )
+            return
+        if rid == "toolmgr_page":
+            tools = list(self.pet.get("custom_tools") or [])
+            pages = max(1, (len(tools) + 3) // 4)
+            self.tool_mgr_page = (int(self.tool_mgr_page or 0) + 1) % pages
+            return
+        if rid.startswith("toolmgr_del_"):
+            tid = rid[len("toolmgr_del_"):]
+            self._close_sheet()
+            if not tid:
+                return
+            if self.busy_op is not None:
+                self.tool_result = {"title": "稍等一下", "ok": False, "text": f"正在执行「{self.busy_label}」，完成后再点一次～", "meta": "", "ts": time.monotonic()}
+                return
+            self.tool_result = None
+            self._worker_call(
+                "删除工具",
+                lambda tid=tid: self.client.pet_action(
+                    {"op": "tool_remove", "name": tid, "ui_pid": os.getpid()}, timeout=10.0
+                ),
+            )
+            return
+        if rid == "toolmgr_none":
+            return
         if rid == "t_social":
             self._leave_ai_sheet()
             self._leave_remote_sheet()
@@ -3303,6 +3647,8 @@ class PetApp:
         self._close_sheet()
         if self.recording:
             self.finish_recording()
+        if self.view == "tools" and view != "tools":
+            self.tool_result = None
         if self.view == "live":
             self._close_camera()
         self.view = view
@@ -3621,6 +3967,8 @@ class PetApp:
                     self._open_ai_sheet()
                 elif sheet_kind == "remote":
                     self._open_remote_sheet()
+                elif sheet_kind == "extcap":
+                    self._open_ext_setup_sheet()
                 else:
                     self.sheet = {"kind": sheet_kind}
             return
@@ -3917,14 +4265,13 @@ class PetApp:
             return
 
     def _tool_hit(self, x, y):
+        """3.8 精简工具页：整张卡片都是运行热区（612×96），不再有相邻的小「删」按钮。"""
         tools = self.pet.get("custom_tools") or []
         start = self._page_start(len(tools), TOOLS_PAGE_SIZE, self.tools_page)
         for i in range(min(TOOLS_PAGE_SIZE, max(0, len(tools) - start))):
-            cy = 80 + i * 72
-            if hit_rect(x, y, (418, cy + 11, 82, 44)):
+            cy = TOOL_CARD_Y + i * TOOL_CARD_STEP
+            if hit_rect(x, y, (TOOL_CARD_X, cy, TOOL_CARD_W, TOOL_CARD_H)):
                 return "run", tools[start + i]
-            if hit_rect(x, y, (506, cy + 11, 48, 44)):
-                return "del", tools[start + i]
         return None
 
     def _sched_hit(self, x, y):
@@ -3982,33 +4329,54 @@ class PetApp:
             return
 
     def _tools_touch(self, x, y):
-        presets = {
-            "tool_add1": ("查温度", "读取 CPU 温度", "cat /sys/class/thermal/thermal_zone0/temp"),
-            "tool_add2": ("磁盘占用", "查看各分区剩余空间", "df -h"),
-            "tool_add3": ("进程排行", "按 CPU 排序看前 6 个进程", "ps -eo pid,pcpu,pmem,comm --sort=-pcpu | head -6"),
-        }
-        for key, (name, desc, command) in presets.items():
-            if hit_rect(x, y, RECTS[key]):
-                self._worker_call("添加工具", lambda name=name, desc=desc, command=command: self.client.pet_action({"op": "tool_add", "name": name, "description": desc, "command": command, "ui_pid": os.getpid()}, timeout=12.0))
-                return
+        if self.tool_result and hit_rect(x, y, TOOLS_RESULT_RECT):
+            self.tool_result = None
+            return
+        if hit_rect(x, y, RECTS["tools_manage"]):
+            self.tool_result = None
+            self.tool_mgr_page = 0
+            self.sheet = {"kind": "toolmgr"}
+            return
         tools = list(self.pet.get("custom_tools") or [])
         pages = max(1, (len(tools) + TOOLS_PAGE_SIZE - 1) // TOOLS_PAGE_SIZE)
         if hit_rect(x, y, RECTS["tools_page_up"]):
+            self.tool_result = None
             self.tools_page = max(0, min(self.tools_page, pages - 1) - 1)
             return
         if hit_rect(x, y, RECTS["tools_page_down"]):
+            self.tool_result = None
             self.tools_page = min(pages - 1, min(self.tools_page, pages - 1) + 1)
+            return
+        if hit_rect(x, y, RECTS["tool_add_preset"]):
+            self.tool_result = None
+            self.sheet = {"kind": "tooladd"}
+            return
+        if hit_rect(x, y, RECTS["tools_add_ext"]):
+            self.tool_result = None
+            self._open_ext_setup_sheet()
             return
         hit = self._tool_hit(x, y)
         if not hit:
             return
-        act, tool = hit
+        _act, tool = hit
         name = str(tool.get("name") or "")
         tid = str(tool.get("id") or name)
-        if act == "run":
-            self._worker_call("运行工具", lambda: self.client.pet_action({"op": "tool_run", "name": tid, "ui_pid": os.getpid()}, timeout=30.0))
-        elif act == "del":
-            self._worker_call("删除工具", lambda: self.client.pet_action({"op": "tool_remove", "name": tid, "ui_pid": os.getpid()}, timeout=10.0))
+        self.tool_result = None
+        if self.busy_op is not None:
+            self.tool_result = {
+                "title": "稍等一下",
+                "ok": False,
+                "text": f"正在执行「{self.busy_label}」，完成后再点一次～",
+                "ts": time.monotonic(),
+            }
+            return
+        self._tool_running = {"id": tid, "name": name, "since": time.monotonic()}
+        started = self._worker_call(
+            "运行工具",
+            lambda tid=tid: self.client.pet_action({"op": "tool_run", "name": tid, "ui_pid": os.getpid()}, timeout=30.0),
+        )
+        if not started:
+            self._tool_running = None
 
     def _sched_touch(self, x, y):
         scheds = list(self.pet.get("schedules") or [])
@@ -4351,10 +4719,16 @@ class PetApp:
                 continue  # 状态条只是展示，没有点击动作，允许从这里起滑
             if hit_rect(x, y, RECTS[key]):
                 return False
-        if view in ("tools", "sched"):
-            # 列表卡片上的动态按钮（运行/删除/开关）不在 RECTS 里，整卡排除以免按下被吞掉
-            rows = TOOLS_PAGE_SIZE if view == "tools" else SCHED_PAGE_SIZE
-            for i in range(rows):
+        if view == "tools":
+            # 工具页：大卡片整卡可点运行，结果浮层也可点按关闭；都要排除，避免被当成滑动起点
+            for i in range(TOOLS_PAGE_SIZE):
+                if hit_rect(x, y, (TOOL_CARD_X, TOOL_CARD_Y + i * TOOL_CARD_STEP, TOOL_CARD_W, TOOL_CARD_H)):
+                    return False
+            if self.tool_result and hit_rect(x, y, TOOLS_RESULT_RECT):
+                return False
+        if view == "sched":
+            # 列表卡片上的动态按钮（开关/删除）不在 RECTS 里，整卡排除以免按下被吞掉
+            for i in range(SCHED_PAGE_SIZE):
                 if hit_rect(x, y, (14, 80 + i * 72, 552, 66)):
                     return False
         if view == "home" and self.preview_img is None and pet_hit_test(x, y):
@@ -4447,6 +4821,8 @@ class PetApp:
         if self.view == "live" and self.live_cam is not None:
             self._poll_live_frame()
 
+        if isinstance(self.tool_result, dict) and now - float(self.tool_result.get("ts") or 0) > 90.0:
+            self.tool_result = None
         if self.busy_op is not None and now - self.busy_since > 62.0:
             # 超时保护：worker 仍在后台时允许界面恢复可操作（结果回来时忽略旧 busy）
             self.busy_op = None
@@ -4879,6 +5255,8 @@ class PetApp:
             self._render_sheet_ai(dst, p, model)
         elif kind == "remote":
             self._render_sheet_remote(dst, p, model)
+        elif kind == "extcap":
+            self._render_sheet_extcap(dst, p, model)
         elif kind == "diary":
             self._render_sheet_diary(dst, p, model)
         elif kind == "achv":
@@ -5324,6 +5702,123 @@ class PetApp:
         for row_item in model.get("rows") or []:
             self._render_sheet_row(dst, p, row_item)
         draw_center(dst, px + pw // 2, py + ph - 22, "一次性配对 · 关闭抽屉即取消 · 成功后自动关闭配对页", p["dim"], "pet12")
+
+    def _render_sheet_extcap(self, dst, p, model):
+        """能力配置抽屉：左侧二维码/状态卡 + 右侧步骤/配置码/倒计时 + 底部两行操作。"""
+        px, py, pw, ph = [int(v) for v in model["panel"]]
+        setup = self._ext_setup if isinstance(self._ext_setup, dict) else None
+        now = time.monotonic()
+        left = int(max(0, round(float(setup.get("deadline") or 0) - now))) if setup else 0
+        qr_rows = [str(r) for r in (setup.get("qr_rows") or [])] if setup else []
+        qr_size = len(qr_rows)
+        active = bool(setup and setup.get("active") and left > 0 and qr_size > 0)
+        expired = bool(setup and not active)
+        http_n = len([t for t in (self.external_tools or []) if str(t.get("kind") or "") != "mcp"])
+        mcp_n = len(self.external_servers or [])
+
+        qx, qy, qs = px + 16, py + 68, 186
+        rx = qx + qs + 14
+        rw = px + pw - 16 - rx
+
+        if active:
+            white = pal_color((248, 252, 250))
+            draw_card(dst, qx, qy, qs, qs, 16, white, p["mint"], 2)
+            pad = 12
+            avail = qs - pad * 2
+            n = qr_size if all(len(r) == qr_size for r in qr_rows) else 0
+            if n > 0:
+                qr_col = p["deep"]
+                for r_i, row in enumerate(qr_rows):
+                    y0 = qy + pad + int(round(r_i * avail / float(n)))
+                    y1 = qy + pad + int(round((r_i + 1) * avail / float(n)))
+                    if y1 <= y0:
+                        continue
+                    c_i = 0
+                    while c_i < n:
+                        if row[c_i] == "1":
+                            start = c_i
+                            while c_i < n and row[c_i] == "1":
+                                c_i += 1
+                            x0 = qx + pad + int(round(start * avail / float(n)))
+                            x1 = qx + pad + int(round(c_i * avail / float(n)))
+                            if x1 > x0:
+                                dst.draw_rect(int(x0), int(y0), int(x1 - x0), int(y1 - y0), qr_col, -1)
+                        else:
+                            c_i += 1
+        elif expired:
+            draw_card(dst, qx, qy, qs, qs, 16, p["panel2"], p["amber"], 2)
+            ccx, ccy = qx + qs // 2, qy + 72
+            chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.18))
+            dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+            draw_icon(dst, "qr", ccx, ccy, p["amber"], chip)
+            draw_center(dst, qx + qs // 2, qy + 122, "二维码已过期", p["amber"], "pet16")
+            draw_center(dst, qx + qs // 2, qy + 150, "点下方按钮重新生成", p["muted"], "pet12")
+        else:
+            draw_card(dst, qx, qy, qs, qs, 16, p["panel2"], p["border"], 2)
+            ccx, ccy = qx + qs // 2, qy + 72
+            chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.12))
+            dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
+            draw_icon(dst, "qr", ccx, ccy, p["muted"], chip)
+            draw_center(dst, qx + qs // 2, qy + 122, "等待生成二维码", p["text"], "pet16")
+            draw_center(dst, qx + qs // 2, qy + 150, "点下方按钮开启配置页", p["muted"], "pet12")
+
+        if active:
+            status_text, status_col, status_rgb = "等待扫码", p["mint"], PALETTE_RGB["mint"]
+        elif expired:
+            status_text, status_col, status_rgb = "二维码已过期", p["amber"], PALETTE_RGB["amber"]
+        else:
+            status_text, status_col, status_rgb = "未开启", p["muted"], PALETTE_RGB["muted"]
+        sw = max(72, int(text_width(status_text, "pet12")) + 34)
+        draw_pill(dst, rx, qy + 2, sw, 28, status_text, status_col,
+                  pal_color(mix_rgb(PALETTE_RGB["panel_dark"], status_rgb, 0.14)), status_col,
+                  dot_col=status_col, font="pet12")
+        draw_text(dst, rx, qy + 36, f"HTTP {http_n} 个 · MCP 服务 {mcp_n} 个", p["text"], "pet18")
+        host_txt = "手机与板子需连同一个 Wi-Fi / 局域网"
+        if active:
+            pair_host = re.sub(r"^https?://", "", str(setup.get("url") or ""), flags=re.I).split("/")[0]
+            if pair_host:
+                host_txt = f"{pair_host} · 手机浏览器访问"
+        draw_text(dst, rx, qy + 62, wrap_lines(host_txt, rw, font="pet12", max_lines=1)[0], p["muted"], "pet12")
+        dst.draw_line(int(rx), int(qy + 84), int(rx + rw), int(qy + 84), p["border"], 1)
+
+        if active:
+            lines = [
+                ("1 手机扫码打开「能力配置页」", p["text"], "pet14"),
+                ("2 添加 HTTP 工具或 MCP 服务", p["muted"], "pet12"),
+                ("3 测试连接后保存 · 立即生效", p["muted"], "pet12"),
+            ]
+        elif expired:
+            lines = [
+                ("二维码已过期（5 分钟有效）", p["amber"], "pet14"),
+                ("点下方「重新生成二维码」", p["text"], "pet12"),
+                ("旧配置码与临时端口已自动作废", p["muted"], "pet12"),
+            ]
+        else:
+            lines = [
+                ("点下方「生成配置二维码」", p["text"], "pet14"),
+                ("HTTP 工具：填地址/参数/认证文件路径", p["muted"], "pet12"),
+                ("MCP 服务：填 URL · 自动握手发现工具", p["muted"], "pet12"),
+            ]
+        for idx, (txt, col, font) in enumerate(lines):
+            draw_text(dst, rx, qy + 92 + idx * 22, wrap_lines(txt, rw, font=font, max_lines=1)[0], col, font)
+
+        if active:
+            code_txt = f"配置码 {str(setup.get('code') or '------')}"
+            cw_pill = max(120, int(text_width(code_txt, "pet14")) + 24)
+            draw_pill(dst, rx, qy + 158, cw_pill, 28, code_txt, p["amber"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["amber"], 0.13)), p["amber"], font="pet14")
+            cd_txt = f"剩余 {left // 60}:{left % 60:02d}"
+            cd_w = max(96, int(text_width(cd_txt, "pet14")) + 24)
+            draw_pill(dst, rx + cw_pill + 8, qy + 158, cd_w, 28, cd_txt, p["mint"],
+                      pal_color(mix_rgb(PALETTE_RGB["panel_dark"], PALETTE_RGB["mint"], 0.12)), p["mint"], font="pet14")
+        elif expired:
+            draw_text(dst, rx, qy + 158, "关闭抽屉再打开也会作废旧码", p["dim"], "pet12")
+        else:
+            draw_text(dst, rx, qy + 158, "token 只填写板端路径 · 内容不进页面", p["dim"], "pet12")
+
+        for row_item in model.get("rows") or []:
+            self._render_sheet_row(dst, p, row_item)
+        draw_center(dst, px + pw // 2, py + ph - 22, "一次性配置页 · 关闭抽屉即取消 · 过期自动关闭临时端口", p["dim"], "pet12")
 
     def _render_sheet_remote(self, dst, p, model):
         """远端配置抽屉：左侧二维码/状态卡 + 右侧服务器与设备摘要 + 底部两行操作。"""
@@ -5895,14 +6390,15 @@ class PetApp:
         draw_card(dst, sx, sy, sw, sh, 14, pal_color((14, 24, 40)), p["border"], 1)
         idx = PAGE_ORDER.index(view)
         n = len(PAGE_ORDER)
-        draw_center(dst, sx + 40, sy + 1, "‹", p["mint"] if idx > 0 else p["dim"], "pet20")
-        draw_center(dst, sx + sw - 40, sy + 1, "›", p["mint"] if idx < n - 1 else p["dim"], "pet20")
+        # 3.7.1：箭头改用矢量折线并以条带垂直中线 cy 为几何中心（原 pet20 字形墨迹中心比中线高 8px）
+        cy = sy + sh // 2
+        draw_chevron(dst, sx + 40, cy, -1, p["mint"] if idx > 0 else p["dim"])
+        draw_chevron(dst, sx + sw - 40, cy, 1, p["mint"] if idx < n - 1 else p["dim"])
         label = PAGE_LABELS.get(view, "")
         widths = [18 if i == idx else 6 for i in range(n)]
         gaps = 6
         total_w = sum(widths) + gaps * (n - 1) + 8 + text_width(label, "pet14")
         cur = sx + (sw - total_w) // 2
-        cy = sy + sh // 2
         for i, wdt in enumerate(widths):
             if i == idx:
                 round_rect(dst, cur, cy - 3, wdt, 6, 3, p["mint"])
@@ -6006,67 +6502,128 @@ class PetApp:
             draw_center(dst, rx + rw // 2, ry + 24, label, p["dim"], "pet12")
 
     def _render_tools_empty(self, dst, p):
-        draw_card(dst, 14, 80, 552, 128, 12, pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["mint"], 0.08)), pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.45)))
-        draw_text(dst, 30, 94, "还没有自定义工具", p["mint"], "pet18")
+        """3.8 空态：一个完整大卡片 + 三行说明，不再堆小胶囊。"""
+        cx, cy, cw, ch = TOOL_CARD_X, TOOL_CARD_Y, TOOL_CARD_W, TOOLS_RESULT_RECT[3]
+        draw_card(dst, cx, cy, cw, ch, 14, pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["mint"], 0.08)),
+                  pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["mint"], 0.45)), 1)
+        draw_text(dst, cx + 22, cy + 22, "还没有自定义小工具", p["mint"], "pet20")
         lines = [
-            "把常用命令做成工具，以后在对话里说「运行工具 名字」就能用。",
-            "语音/对话说：添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp",
+            "点下方「＋ 添加常用」一键添加：查温度 / 磁盘占用 / 进程排行",
+            "需要 HTTP 工具或 MCP 服务，用「＋ 扫码加能力」手机扫码配置",
+            "添加后这里会变成大卡片，点一下卡片就会运行",
         ]
-        yy = 126
+        yy = cy + 66
         for ln in lines:
-            for seg in wrap_lines(ln, 512, font="pet14", max_lines=2):
-                draw_text(dst, 30, yy, seg, p["muted"], "pet14")
-                yy += 20
+            for seg in wrap_lines(ln, cw - 44, font="pet14", max_lines=2):
+                draw_text(dst, cx + 22, yy, seg, p["muted"], "pet14")
+                yy += 23
+            yy += 6
+
+    def _render_tools_result(self, dst, p):
+        """3.8 工具执行结果浮层：大字号标题 + 原始 stdout/stderr 前 5 行 + 点击关闭提示。"""
+        res = self.tool_result if isinstance(self.tool_result, dict) else None
+        if not res:
+            return
+        rx, ry, rw, rh = [int(v) for v in TOOLS_RESULT_RECT]
+        ok = bool(res.get("ok"))
+        acc_key = "mint" if ok else "red"
+        acc = p[acc_key]
+        acc_rgb = PALETTE_RGB[acc_key]
+        fill = pal_color(mix_rgb(PALETTE_RGB["panel2"], acc_rgb, 0.10))
+        border = pal_color(mix_rgb(PALETTE_RGB["border"], acc_rgb, 0.62))
+        draw_shadow_card(dst, rx, ry, rw, rh, 14, fill, border, shadow=True, shadow_dy=3)
+        draw_card(dst, rx + 16, ry + 18, 6, 26, 3, acc, acc, 0)
+        title = wrap_lines(str(res.get("title") or "工具结果"), rw - 180, font="pet20", max_lines=1)[0]
+        draw_text(dst, rx + 32, ry + 16, title, acc, "pet20")
+        meta = str(res.get("meta") or "")
+        if meta:
+            mt = int(text_width(meta, "pet12"))
+            draw_text(dst, rx + rw - 18 - mt, ry + 25, meta, p["dim"], "pet12")
+        dst.draw_line(int(rx + 20), int(ry + 54), int(rx + rw - 20), int(ry + 54), p["border_soft"], 1)
+        body = str(res.get("text") or "").strip() or "没有输出"
+        lines = wrap_lines(body, rw - 44, font="pet14", max_lines=5)
+        yy = ry + 64
+        for ln in lines:
+            draw_text(dst, rx + 22, yy, ln, p["text"] if ok else pal_color((255, 214, 214)), "pet14")
+            yy += 21
+        draw_center(dst, rx + rw // 2, ry + rh - 26, "点一下关闭 · 完整结果已存到「对话」页", p["dim"], "pet12")
 
     def _render_tools_view(self, dst, p, t):
-        tools = self.pet.get("custom_tools") or []
+        """3.8 精简工具页：顶栏标题+管理入口 / 两张 612×96 大卡片（整卡点按运行）/ 翻页或提示 / 底部两个大按钮。"""
+        tools = list(self.pet.get("custom_tools") or [])
         total = len(tools)
         pages = max(1, (total + TOOLS_PAGE_SIZE - 1) // TOOLS_PAGE_SIZE)
         self.tools_page = max(0, min(int(self.tools_page or 0), pages - 1))
-        draw_text(dst, 18, 54, f"我的工具 ({total}/{MAX_CUSTOM_TOOLS})", p["text"], "pet16")
-        ext_n = len(self.external_tools or [])
-        if ext_n:
-            draw_text(dst, 214, 57, f"· 外部工具 {ext_n} 个", p["mint"], "pet12")
+        page = int(self.tools_page)
 
-        start = self._page_start(total, TOOLS_PAGE_SIZE, self.tools_page)
+        # 标题行：只保留标题、数量提示和「管理工具」（删除收进抽屉）
+        draw_text(dst, 18, 54, "我的工具", p["text"], "pet20")
+        draw_text(dst, 122, 62, f"{total}/{MAX_CUSTOM_TOOLS} · 点卡片运行", p["dim"], "pet12")
+        mx, my, mw, mh = [int(v) for v in RECTS["tools_manage"]]
+        draw_card(dst, mx, my, mw, mh, 12, p["panel2"], p["border"], 1)
+        draw_center(dst, mx + mw // 2, my + 11, "管理工具", p["muted"], "pet14")
+
+        start = self._page_start(total, TOOLS_PAGE_SIZE, page)
         shown = tools[start:start + TOOLS_PAGE_SIZE]
         if total == 0:
             self._render_tools_empty(dst, p)
         for i, tool in enumerate(shown):
-            cy = 80 + i * 72
-            draw_shadow_card(dst, 14, cy, 552, 66, 12, p["panel"], p["border"], shadow=True, shadow_dy=2)
-            name = str(tool.get("name") or "")[:8]
-            draw_text(dst, 26, cy + 8, name, p["text"], "pet18")
-            nw = min(144, int(text_width(name, "pet18")))
-            draw_text(dst, 26 + nw + 10, cy + 13, f"运行 {int(tool.get('run_count') or 0)} 次", p["dim"], "pet12")
+            cx, cy, cw, ch = TOOL_CARD_X, TOOL_CARD_Y + i * TOOL_CARD_STEP, TOOL_CARD_W, TOOL_CARD_H
+            tid = str(tool.get("id") or tool.get("name") or "")
+            running = bool(self._tool_running and str(self._tool_running.get("id") or "") == tid and self.busy_op == "运行工具")
+            border = p["amber"] if running else p["border"]
+            draw_shadow_card(dst, cx, cy, cw, ch, 14, p["panel"], border, shadow=True, shadow_dy=2)
+            draw_card(dst, cx + 12, cy + 18, 4, ch - 36, 2, p["amber"] if running else p["mint"], p["amber"] if running else p["mint"], 0)
+            name = str(tool.get("name") or "工具")[:12]
+            draw_text(dst, cx + 26, cy + 12, wrap_lines(name, 400, font="pet20", max_lines=1)[0], p["text"], "pet20")
+            draw_text(dst, cx + 26, cy + 44, f"已运行 {int(tool.get('run_count') or 0)} 次 · 整张卡片都可点", p["dim"], "pet12")
             desc = str(tool.get("description") or "").strip()
-            cmd = str(tool.get("command") or "")
-            sub = (desc + " · " + cmd) if desc else cmd
-            sub = wrap_lines(sub, 376, font="pet12", max_lines=1)[0]
-            draw_text(dst, 26, cy + 36, sub, p["muted"], "pet12")
-            rx, ry, rw, rh = 418, cy + 11, 82, 44
-            draw_card(dst, rx, ry, rw, rh, 10, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.32)), p["mint"], 2)
-            draw_center(dst, rx + rw // 2, ry + 12, "运行", p["mint"], "pet16")
-            dx, dy, dw, dh = 506, cy + 11, 48, 44
-            draw_card(dst, dx, dy, dw, dh, 10, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["red"], 0.28)), p["red"], 1)
-            draw_center(dst, dx + dw // 2, dy + 12, "删", p["red"], "pet16")
+            cmd = str(tool.get("command") or "").strip()
+            sub = (desc + " · " + cmd) if desc and cmd else (desc or cmd)
+            # 右侧留出 116px 运行按钮，说明文字最多画到按钮左边 12px
+            sub_w = max(120, (cx + cw - 12 - 116) - 12 - (cx + 26))
+            draw_text(dst, cx + 26, cy + 66, wrap_lines(sub, sub_w, font="pet12", max_lines=1)[0], p["muted"], "pet12")
+            bx, by, bw, bh = cx + cw - 12 - 116, cy + (ch - 54) // 2, 116, 54
+            if running:
+                draw_card(dst, bx, by, bw, bh, 12, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.22)), p["amber"], 2)
+                draw_center(dst, bx + bw // 2, by + 17, "运行中…", p["amber"], "pet16")
+            else:
+                draw_card(dst, bx, by, bw, bh, 12, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.26)), p["mint"], 2)
+                draw_center(dst, bx + bw // 2, by + 15, "运行", p["mint"], "pet20")
 
-        self._render_pager(dst, p, RECTS["tools_page_up"], RECTS["tools_page_down"], self.tools_page, pages)
+        # 翻页行（仅多页时出现）；单页时这行显示操作提示或运行状态
+        if pages > 1:
+            ux, uy, uw, uh = [int(v) for v in RECTS["tools_page_up"]]
+            dx2, dy2, dw2, dh2 = [int(v) for v in RECTS["tools_page_down"]]
+            col_prev = p["muted"] if page > 0 else p["dim"]
+            col_next = p["muted"] if page < pages - 1 else p["dim"]
+            draw_card(dst, ux, uy, uw, uh, 12, p["panel2"], p["border"], 1)
+            draw_center(dst, ux + uw // 2, uy + 14, "‹ 上一页", col_prev, "pet16")
+            draw_card(dst, dx2, dy2, dw2, dh2, 12, p["panel2"], p["border"], 1)
+            draw_center(dst, dx2 + dw2 // 2, dy2 + 14, "下一页 ›", col_next, "pet16")
+            draw_center(dst, 320, 324, f"{page + 1} / {pages}", p["text"], "pet16")
+        else:
+            if self.busy_op == "运行工具" and self._tool_running:
+                draw_center(dst, 320, 324, f"正在运行「{str(self._tool_running.get('name') or '')[:10]}」…", p["amber"], "pet14")
+            elif self.tool_result:
+                draw_center(dst, 320, 324, "结果卡片点一下即可关闭", p["dim"], "pet12")
+            else:
+                draw_center(dst, 320, 326, "点工具卡片即可运行 · 结果会直接显示在工具页", p["dim"], "pet12")
 
-        draw_text(dst, 18, 228, "＋ 对话添加：添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp", p["dim"], "pet12")
-        builtin = self.builtin_tools or []
-        chips = [str(b.get("label") or b.get("name") or "")[:6] for b in builtin[:8]] if builtin else list(TOOL_FALLBACK_CHIPS)
-        n_builtin = len(builtin) if builtin else 18
-        draw_text(dst, 18, 262, f"内建能力 {n_builtin} 项（对话中直接说就能调用）", p["text"], "pet14")
-        for i, label in enumerate(chips[:8]):
-            cx = 14 + (i % 4) * 152
-            cy = 288 + (i // 4) * 42
-            draw_card(dst, cx, cy, 146, 34, 9, p["panel"], p["border"])
-            draw_center(dst, cx + 73, cy + 8, label, p["muted"], "pet14")
-        for key, label in (("tool_add1", "＋ 查温度"), ("tool_add2", "＋ 磁盘占用"), ("tool_add3", "＋ 进程排行")):
-            rx, ry, rw, rh = [int(v) for v in RECTS[key]]
-            draw_card(dst, rx, ry, rw, rh, 11, pal_color((16, 46, 42)), pal_color((30, 100, 82)), 1)
-            draw_center(dst, rx + rw // 2, ry + 12, label, p["mint"], "pet16")
+        # 底部两个大按钮（52px 高）：添加常用（打开大行抽屉）/ 扫码加能力（HTTP + MCP）
+        http_n = len([x for x in (self.external_tools or []) if str(x.get("kind") or "") != "mcp"])
+        mcp_n = len(self.external_servers or [])
+        ax, ay, aw, ah = [int(v) for v in RECTS["tool_add_preset"]]
+        draw_card(dst, ax, ay, aw, ah, 13, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.14)), p["mint"], 2)
+        draw_center(dst, ax + aw // 2, ay + 14, "＋ 添加常用", p["mint"], "pet18")
+        ex, ey, ew, eh = [int(v) for v in RECTS["tools_add_ext"]]
+        draw_card(dst, ex, ey, ew, eh, 13, pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.14)), p["mint"], 2)
+        draw_center(dst, ex + ew // 2, ey + 5, "＋ 扫码加能力", p["mint"], "pet16")
+        draw_center(dst, ex + ew // 2, ey + 29, f"HTTP {http_n} · MCP 服务 {mcp_n} · 手机扫码配置", p["muted"], "pet12")
+
+        # 结果浮层最后画，覆盖卡片区但不遮住底部按钮和翻页
+        if isinstance(self.tool_result, dict):
+            self._render_tools_result(dst, p)
 
     def _render_sched_empty(self, dst, p):
         draw_card(dst, 14, 80, 552, 140, 12, pal_color(mix_rgb(PALETTE_RGB["panel"], PALETTE_RGB["amber"], 0.08)), pal_color(mix_rgb(PALETTE_RGB["border"], PALETTE_RGB["amber"], 0.45)))
