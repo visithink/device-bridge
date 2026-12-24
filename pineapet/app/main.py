@@ -213,7 +213,7 @@ MAX_SCHEDULES = 20
 MAX_CUSTOM_TOOLS = 16
 CAPTURE_DIR = "/root/devicebridge/pet/captures"
 BRIDGE_PREVIEW_PATH = "/tmp/pineapet_peer_preview.jpg"
-APP_VERSION = "3.5.0"
+APP_VERSION = "3.5.1"
 TOOL_FALLBACK_CHIPS = ("终端命令", "文件读写", "进程管理", "系统信息", "本机拍照", "云端识图", "语音朗读", "补光灯")
 
 PET_HIT_RECT = (142, 76, 356, 204)
@@ -1275,6 +1275,7 @@ _SCENE_ALIASES = {
 }
 _ASSET_SINGLE = {}
 _ASSET_SCENE = {}
+_ASSET_STAGE = {}
 _ASSET_MISS = set()
 
 # 8 个功能按钮的视觉主题（柔和描边 + 图标主题色 + 图标类型）
@@ -1307,6 +1308,25 @@ def _asset_single(name):
     except Exception:
         pass
     _ASSET_MISS.add(name)
+    return None
+
+
+def _asset_stage_bg(form):
+    """3.5.1 全舞台背景（612×340）：夜晚松果森林空地，按形态主题选光晕；圆角与描边已烘焙进图。"""
+    form = max(1, min(4, int(form or 1)))
+    if form in _ASSET_STAGE:
+        return _ASSET_STAGE[form]
+    if M_IMG is None:
+        return None
+    try:
+        path = ASSET_DIR / f"stage_{form}.jpg"
+        if path.is_file():
+            img = M_IMG.load(str(path))
+            if img is not None:
+                _ASSET_STAGE[form] = img
+                return img
+    except Exception:
+        pass
     return None
 
 
@@ -4298,6 +4318,14 @@ class PetApp:
     def _render_home_stage_base(self, dst, p):
         sx, sy, sw, sh = RECTS["stage"]
         draw_shadow_card(dst, sx, sy, sw, sh, 14, p["panel"], p["border"], shadow=True, shadow_dy=3)
+        # 3.5.1 全舞台场景底图（612×340，夜晚松果森林空地）：铺满整块舞台替代原先大片空置的纯色面板；
+        # 图内已烘焙圆角与 1px 描边；素材缺失时自动退回上面的纯色卡片。精灵图与底图同源裁切、像素对齐。
+        stage_bg = _asset_stage_bg(int(self.pet.get("form") or 1))
+        if stage_bg is not None:
+            try:
+                dst.draw_image(sx, sy, stage_bg)
+            except Exception:
+                pass
         # 经验细线贴在舞台底缘内侧（3px 高），不再占状态条位置
         ratio = float(self.pet.get("xp_ratio") or 0)
         draw_bar(dst, sx + 14, sy + sh - 8, sw - 28, 4, ratio, p["mint"], p["panel_dark"])
@@ -4990,12 +5018,11 @@ class PetApp:
             except Exception:
                 drawn = False
         if not drawn:
-            dst.draw_rect(SCENE_VIEW_X, SCENE_VIEW_Y, SCENE_VIEW_W, SCENE_VIEW_H, p["panel_dark"], -1)
+            # 3.5.1 精灵素材缺失时的兜底：直接矢量画在舞台场景底图上，不再铺一块遮住背景的纯色矩形
             draw_pet_character(
                 dst, p, 320, 160, form=form, face=face, t=t, scale=1.0,
                 blink=(face == "blink"), cheering=max(0.0, self.cheer_until - t),
             )
-        dst.draw_rect(SCENE_VIEW_X, SCENE_VIEW_Y, SCENE_VIEW_W, SCENE_VIEW_H, p["border_soft"], 1)
         for pt in self.particles:
             age = (now - pt["born"]) / float(pt["life"])
             if age < 0 or age > 1:

@@ -934,6 +934,7 @@ class RemoteInstallerSimulationTests(unittest.TestCase):
         self.assertIn("assets/badge.png", asset_keys)
         for form in (1, 2, 3, 4):
             self.assertIn(f"assets/s_{form}_happy_0.jpg", asset_keys)
+            self.assertIn(f"assets/stage_{form}.jpg", asset_keys)
         # 拒绝路径穿越与任意可执行文件进入安装包
         bad = dict(data)
         import base64
@@ -983,6 +984,11 @@ class RemoteInstallerSimulationTests(unittest.TestCase):
             with mock.patch.object(preview_mock.MockImageObj, "draw_image", spy_image):
                 self.ui.render(dst)
             self.assertIn((pet_main.SCENE_VIEW_X, pet_main.SCENE_VIEW_Y, 356, 204), images, f"form={form} 应使用预渲染场景精灵图")
+            # 3.5.1：整块舞台先铺 612×340 全舞台背景（夜晚松果森林空地），不再是空置纯色面板
+            self.assertIn((14, 46, 612, 340), images, f"form={form} 应绘制全舞台背景 stage_{form}.jpg")
+            stage_img = pet_main._asset_stage_bg(form)
+            self.assertIsNotNone(stage_img, f"stage_{form}.jpg 应存在并可加载")
+            self.assertEqual((int(stage_img.width()), int(stage_img.height())), (612, 340))
         # 录音时切换到 listening 表情素材
         self.ui.pet["mood_face"] = "happy"
         self.ui.recording = True

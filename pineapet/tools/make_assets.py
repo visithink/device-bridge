@@ -3,7 +3,8 @@
 """生成松果灵宠（PineaPet）美化版高清抗锯齿美术素材。
 
 在电脑端用 Pillow 以 3 倍超采样绘制、LANCZOS 降采样抗锯齿，预合成为不依赖运行期 alpha 的 RGB 图片：
-  - app/assets/s_<form>_<face>_<pose>.jpg : 356×204 左舞台栖息场景精灵图（4形态 × 8表情 × 2呼吸帧）
+  - app/assets/s_<form>_<face>_<pose>.jpg : 356×204 舞台精灵图（4形态 × 9表情 × 2呼吸帧，从 612×340 全舞台母图裁切）
+  - app/assets/stage_<form>.jpg          : 612×340 陪伴页全舞台背景（夜晚松果森林空地，圆角与描边烘焙进图）
   - app/assets/bg.jpg                    : 640×480 全局深海军蓝微渐变氛围底图
   - app/assets/badge.png                 : 36×36 顶栏松果小徽章（底色与 panel 一致，直接平贴无锯齿）
   - app/icon.png                         : 64×64 首页应用图标
@@ -13,6 +14,7 @@
 from __future__ import annotations
 
 import math
+import random
 from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
@@ -119,45 +121,267 @@ def soft_glow(size_wh, cx, cy, rx, ry, color, alpha, blur):
 
 
 # ---------------------------------------------------------------------------
-# 舞台背景（不含角色，含柔和径向光晕、光斑、脚下能量环与接触阴影）
+# 3.5.1 全舞台背景（612×340，铺满陪伴页整块舞台，不再只在精灵 356×204 小视口里铺底）
+# 画面：夜晚松果森林空地——星空 / 弯月 / 远山 / 松林剪影 / 左右大松树与暖灯 /
+#       顶部串灯 / 苔藓草地 / 蘑菇野花 / 松果篮 / 木路牌 / 萤火虫，中央留给宠物光环。
+# 精灵图 s_*.jpg 与舞台底图 stage_<form>.jpg 从同一张 3x 超采样母图裁切，位置像素对齐，
+# 运行期只需两次不透明 JPEG 绘制（无 alpha 依赖），接缝不可见。
 # ---------------------------------------------------------------------------
+STAGE_W, STAGE_H = 612, 340
+SCENE_OX, SCENE_OY = 128, 30      # 精灵视口在舞台内的左上角（== main.py 142-14, 76-46）
+STAGE_BG_RGB = (10, 17, 30)       # 圆角外露出色 == main.py PALETTE_RGB["bg"]
+STAGE_BORDER_RGB = (43, 67, 92)   # 圆角描边 == main.py PALETTE_RGB["border"]
+STAGE_RADIUS = 14
+
+
+def _quad_pts(p0, p1, p2, n=28):
+    out = []
+    for i in range(n + 1):
+        t = i / float(n)
+        a, b, c = (1 - t) * (1 - t), 2 * t * (1 - t), t * t
+        out.append((a * p0[0] + b * p1[0] + c * p2[0], a * p0[1] + b * p1[1] + c * p2[1]))
+    return out
+
+
+def _bough(d, cx, cy, rx, ry, c_dark, c_mid, c_hi):
+    """松枝团：三层椭圆叠出受光体积。"""
+    oval(d, cx, cy, rx, ry, c_dark)
+    oval(d, cx - rx * 0.08, cy - ry * 0.18, rx * 0.84, ry * 0.74, c_mid)
+    oval(d, cx - rx * 0.18, cy - ry * 0.32, rx * 0.52, ry * 0.42, c_hi)
+
+
+def _pine_sil(d, x, base_y, h, w, col):
+    """远景松树剪影：三层三角 + 细树干。"""
+    for t0, t1, wf in ((0.02, 0.46, 0.58), (0.30, 0.74, 0.82), (0.56, 1.0, 1.0)):
+        yt = base_y - h + t0 * h
+        yb = base_y - h + t1 * h
+        half = w * wf * 0.5
+        poly(d, [(x, yt), (x - half, yb), (x + half, yb)], col)
+    line(d, [(x, base_y - h * 0.18), (x, base_y + 2)], col, width=1.4)
+
+
+def _ground_edge(x):
+    """草地土丘上缘的 y 坐标（中心 204，两侧渐低到约 246）。"""
+    dx = (x - STAGE_W * 0.5) / 370.0
+    dx = max(-0.98, min(0.98, dx))
+    return 300.0 - 96.0 * math.sqrt(1.0 - dx * dx)
+
+
 def make_scene_bg(form: int) -> Image.Image:
     th = STAGE_THEMES[form]
-    w, h = SCENE_W * S, SCENE_H * S
-    img = Image.new("RGBA", (w, h), (14, 23, 38, 255))
-    # 径向氛围渐变（中心偏下）
-    bg_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    glow_big = soft_glow((SCENE_W, SCENE_H), SCENE_W * 0.5, SCENE_H * 0.56, 150, 105, th["glow"], 36, 26)
-    bg_layer.alpha_composite(glow_big)
-    tint_glow = soft_glow((SCENE_W, SCENE_H), SCENE_W * 0.5, SCENE_H * 0.52, 110, 86, th["tint"], 180, 30)
-    bg_layer.alpha_composite(tint_glow)
-    img.alpha_composite(bg_layer)
-
+    W, H = STAGE_W * S, STAGE_H * S
+    img = Image.new("RGBA", (W, H), (10, 20, 38, 255))
     d = ImageDraw.Draw(img)
-    # 远景虚化小光斑（轻柔森林萤火感）
-    dots = [
-        (38, 44, 7, 26), (74, 28, 4, 18), (312, 38, 6, 22), (330, 84, 4, 18),
-        (26, 138, 5, 20), (326, 152, 8, 20), (92, 168, 3, 22), (284, 160, 3, 20),
-        (52, 96, 3, 16), (304, 122, 3, 18),
-    ]
-    dot_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    dd = ImageDraw.Draw(dot_layer)
-    for dx, dy, r, a in dots:
-        dd.ellipse(_b((dx - r, dy - r, dx + r, dy + r)), fill=tuple(th["glow"]) + (a,))
-    img.alpha_composite(dot_layer.filter(ImageFilter.GaussianBlur(1.6 * S)))
 
-    # 脚下发光圆台环与柔和接触阴影
-    floor_y = 190
-    ring_lay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    # 1) 夜空纵向渐变
+    stops = ((0, (9, 18, 36)), (108, (13, 27, 49)), (204, (21, 43, 64)),
+             (246, (17, 34, 48)), (340, (12, 24, 36)))
+    for y in range(H):
+        yy = y / float(S)
+        col = stops[-1][1] + (255,)
+        for i in range(len(stops) - 1):
+            y0, c0 = stops[i]
+            y1, c1 = stops[i + 1]
+            if y0 <= yy <= y1:
+                t = (yy - y0) / float(y1 - y0)
+                col = tuple(int(c0[k] + (c1[k] - c0[k]) * t) for k in range(3)) + (255,)
+                break
+        d.line([(0, y), (W, y)], fill=col)
+
+    # 2) 大气光：右上月晕冷雾 / 左侧暖灯 / 地平线薄雾
+    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 438, 62, 150, 92, (56, 189, 248), 24, 34))
+    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 84, 118, 112, 118, (251, 191, 36), 22, 34))
+    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 206, 270, 40, (72, 152, 162), 22, 20))
+
+    # 3) 星星（避开中央宠物光环区）
+    rng = random.Random(11)
+    star_lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(star_lay)
+    for _ in range(78):
+        xs = rng.uniform(6, STAGE_W - 6)
+        ys = rng.uniform(4, 190)
+        if 205 < xs < 405 and 64 < ys < 205:
+            continue
+        r = rng.uniform(0.5, 1.35)
+        a = rng.randint(70, 170)
+        col = rng.choice(((255, 244, 214), (200, 230, 255), (255, 214, 130), (190, 240, 230)))
+        sd.ellipse(_b((xs - r, ys - r, xs + r, ys + r)), fill=col + (a,))
+    img.alpha_composite(star_lay)
+    for sx_, sy_, sr, sc in ((398, 34, 3.4, 120), (472, 88, 2.6, 110), (500, 44, 2.4, 100),
+                             (146, 52, 2.8, 105), (176, 34, 2.2, 90)):
+        draw_sparkle4(d, sx_, sy_, sr, (255, 236, 186, sc))
+
+    # 4) 弯月（右上，避开顶部胶囊）
+    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 438, 58, 40, 40, (255, 224, 150), 64, 15))
+    moon = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    md = ImageDraw.Draw(moon)
+    md.ellipse(_b((438 - 15, 58 - 15, 438 + 15, 58 + 15)), fill=(255, 240, 196, 255))
+    md.ellipse(_b((438 - 5, 58 - 21, 438 + 27, 58 + 11)), fill=(0, 0, 0, 0))
+    img.alpha_composite(moon.filter(ImageFilter.GaussianBlur(0.3 * S)))
+
+    # 5) 远山
+    poly(d, [(0, 214), (0, 194), (60, 176), (140, 190), (232, 170), (326, 186), (416, 168),
+             (500, 182), (562, 174), (612, 188), (612, 232), (0, 232)], (21, 41, 64, 255))
+    # 6) 远松林剪影（第一排：较浅、较高）
+    far_specs = [(10, 22), (34, 30), (58, 24), (84, 34), (112, 26), (140, 32), (176, 22),
+                 (212, 28), (248, 20), (290, 26), (330, 22), (372, 28), (410, 20), (446, 30),
+                 (482, 24), (514, 32), (546, 24), (578, 30), (602, 22)]
+    for i, (px_, ph_) in enumerate(far_specs):
+        _pine_sil(d, px_, 204.0 + 4.0 * math.sin(i * 1.3), ph_, ph_ * 0.62, (14, 32, 50, 255))
+    # 7) 近山 + 第二排深色松林
+    poly(d, [(0, 234), (0, 212), (86, 200), (178, 214), (268, 198), (356, 214), (448, 200),
+             (540, 214), (612, 204), (612, 244), (0, 244)], (15, 32, 48, 255))
+    for i, (px_, ph_) in enumerate(((24, 30), (64, 38), (104, 30), (150, 34), (196, 26), (430, 28),
+                                    (470, 36), (512, 30), (552, 36), (592, 28))):
+        _pine_sil(d, px_, 224.0, ph_, ph_ * 0.66, (12, 27, 41, 255))
+
+    # 8) 草地土丘（不透明覆盖下半部；大地色 + 中心提亮 + 浅土径）
+    poly(d, [(0, 246)] + [(x, _ground_edge(x)) for x in range(0, STAGE_W + 1, 6)]
+         + [(STAGE_W, 246), (STAGE_W, 340), (0, 340)], (17, 44, 43, 255))
+    oval(d, 306, 292, 300, 72, (21, 52, 47, 255))
+    oval(d, 306, 280, 236, 56, (26, 61, 51, 255))
+    oval(d, 306, 266, 168, 38, (31, 71, 56, 255))
+    oval(d, 306, 258, 104, 15, (48, 68, 54, 255))
+
+    # 9) 左右大松树（树干 + 分团松枝 + 星饰/松果）
+    c_dark, c_mid, c_hi = (13, 46, 45, 255), (20, 63, 55, 255), (31, 85, 68, 255)
+    poly(d, [(50, 146), (71, 146), (79, 248), (88, 340), (44, 340), (52, 250), (42, 178)], (45, 33, 28, 255))
+    poly(d, [(58, 146), (69, 146), (76, 248), (83, 332), (66, 332), (62, 250), (54, 190)], (67, 47, 36, 255))
+    oval(d, 58, 206, 4.5, 6.5, (28, 20, 18, 255))
+    oval(d, 63, 246, 3.2, 5.0, (28, 20, 18, 255))
+    poly(d, [(582, 150), (602, 150), (607, 250), (598, 340), (560, 340), (571, 250), (576, 190)], (43, 31, 27, 255))
+    poly(d, [(583, 150), (591, 150), (585, 250), (578, 332), (566, 332), (574, 250), (578, 196)], (65, 45, 35, 255))
+    oval(d, 586, 214, 4.2, 6.2, (27, 19, 17, 255))
+
+    left_boughs = ((26, 46, 34, 24), (66, 30, 40, 26), (102, 50, 32, 22),
+                   (18, 88, 38, 25), (58, 78, 40, 24), (98, 96, 32, 22),
+                   (24, 132, 34, 23), (64, 126, 36, 22), (96, 146, 26, 20),
+                   (14, 176, 30, 22), (48, 176, 32, 20),
+                   (6, 218, 26, 20), (40, 222, 24, 18))
+    for cx, cy, rx, ry in left_boughs:
+        _bough(d, cx, cy, rx, ry, c_dark, c_mid, c_hi)
+    right_boughs = ((588, 46, 34, 24), (558, 68, 30, 22), (606, 94, 28, 22),
+                    (570, 108, 32, 22), (602, 136, 26, 21), (580, 160, 30, 21),
+                    (604, 188, 26, 20), (578, 208, 24, 18))
+    for cx, cy, rx, ry in right_boughs:
+        _bough(d, cx, cy, rx, ry, c_dark, c_mid, c_hi)
+    for cx, cy, sr in ((70, 66, 3.0), (20, 104, 2.4), (88, 118, 2.2),
+                       (562, 132, 2.6), (594, 96, 2.2), (582, 182, 2.2)):
+        draw_sparkle4(d, cx, cy, sr, (255, 224, 150, 235))
+    for cx, cy in ((34, 152), (106, 168), (112, 106)):
+        oval(d, cx, cy, 4.2, 6.0, (168, 104, 54, 255), outline=(92, 54, 30, 255), width=0.8)
+        oval(d, cx - 0.8, cy - 1.2, 2.2, 3.0, (226, 156, 88, 255))
+
+    # 10) 顶部串灯（中心区域，弧线 + 8 颗暖/薄荷小灯泡）
+    pts = _quad_pts((120, 3), (286, 66), (452, 2), 28)
+    line(d, pts, (34, 50, 68, 255), width=1.3)
+    bulb_halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    bulb_core = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    hd, cd = ImageDraw.Draw(bulb_halo), ImageDraw.Draw(bulb_core)
+    bulb_cols = ((255, 206, 110), (128, 236, 210), (255, 244, 214), (255, 176, 96))
+    for i, t in enumerate((0.09, 0.21, 0.33, 0.45, 0.57, 0.69, 0.81, 0.93)):
+        bx = (1 - t) * (1 - t) * 120 + 2 * t * (1 - t) * 286 + t * t * 452
+        by = (1 - t) * (1 - t) * 3 + 2 * t * (1 - t) * 66 + t * t * 2
+        col = bulb_cols[i % len(bulb_cols)]
+        hd.ellipse(_b((bx - 7, by + 2 - 7, bx + 7, by + 2 + 7)), fill=col + (86,))
+        rrect(cd, bx - 2.2, by - 1.6, 4.4, 3.4, 1.2, (58, 68, 86, 255))
+        cd.ellipse(_b((bx - 2.6, by + 0.6, bx + 2.6, by + 5.8)), fill=col + (255,))
+    img.alpha_composite(bulb_halo.filter(ImageFilter.GaussianBlur(4.5 * S)))
+    img.alpha_composite(bulb_core)
+
+    # 11) 左侧挂灯（挂在左松枝下）
+    line(d, [(96, 58), (100, 84)], (36, 42, 52, 255), width=1.5)
+    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 100, 102, 42, 42, (255, 196, 96), 96, 14))
+    rrect(d, 92, 79, 16, 8, 3, (118, 76, 34, 255))
+    line(d, [(100, 77), (100, 71)], (50, 40, 32, 255), width=1.4)
+    rrect(d, 88, 86, 24, 30, 8, (255, 196, 100, 255), outline=(122, 78, 34, 255), width=1.4)
+    line(d, [(90, 92), (110, 92)], (176, 118, 52, 255), width=1.0)
+    line(d, [(90, 110), (110, 110)], (176, 118, 52, 255), width=1.0)
+    oval(d, 100, 101, 5, 8, (255, 240, 184, 255))
+    oval(d, 99, 99, 2, 4, (255, 252, 232, 255))
+
+    # 12) 左下松果篮 / 右下木路牌
+    rrect(d, 76, 244, 42, 26, 9, (118, 80, 46, 255), outline=(72, 46, 28, 255), width=1.3)
+    for yy in (251, 258, 265):
+        line(d, [(80, yy), (114, yy)], (86, 56, 34, 255), width=1.0)
+    for xx in (88, 100, 112):
+        line(d, [(xx, 246), (xx, 268)], (90, 60, 36, 255), width=1.0)
+    rrect(d, 72, 239, 50, 8, 4, (150, 104, 60, 255), outline=(72, 46, 28, 255), width=1.2)
+    oval(d, 90, 234, 7, 9, (190, 118, 56, 255), outline=(108, 62, 32, 255), width=0.8)
+    oval(d, 89, 232, 4, 5, (244, 176, 96, 255))
+    oval(d, 105, 235, 6, 8, (170, 102, 48, 255), outline=(108, 62, 32, 255), width=0.8)
+    oval(d, 104, 233, 3.5, 4.5, (238, 166, 88, 255))
+    rrect(d, 504, 232, 8, 62, 3, (88, 58, 36, 255), outline=(52, 34, 22, 255), width=1.0)
+    rrect(d, 478, 222, 58, 24, 6, (122, 82, 48, 255), outline=(64, 40, 24, 255), width=1.4)
+    rrect(d, 482, 225, 50, 18, 4, (140, 96, 56, 255))
+    oval(d, 498, 234, 4.2, 5.4, (240, 170, 88, 255))
+    oval(d, 497, 232.5, 2.4, 3, (255, 214, 140, 255))
+    poly(d, [(510, 230), (520, 234), (510, 238)], (248, 214, 140, 255))
+
+    # 13) 草地边缘草丛 / 野花 / 蘑菇 / 卵石
+    for i, x in enumerate(range(10, STAGE_W - 6, 16)):
+        if 200 < x < 412:
+            continue  # 中央留给宠物的光晕/脚边
+        ey = _ground_edge(x) + 3.5
+        hgt = 5.0 + (i % 3) * 1.6
+        col = (30, 82, 66, 255) if i % 2 == 0 else (25, 72, 60, 255)
+        line(d, [(x, ey), (x - 1.6, ey - hgt)], col, width=1.3)
+        line(d, [(x + 1.5, ey), (x + 2.2, ey - hgt * 0.8)], col, width=1.2)
+        line(d, [(x + 3.0, ey), (x + 5.0, ey - hgt * 0.55)], col, width=1.1)
+    for x in range(168, 452, 22):
+        ey = _ground_edge(x) + 9
+        line(d, [(x, ey), (x, ey - 7)], (30, 80, 64, 255), width=1.2)
+        fc = ((255, 214, 140), (244, 146, 176), (255, 244, 220))[(x // 22) % 3]
+        for ox, oy in ((0, -8.6), (-2.8, -6.2), (2.8, -6.2), (-1.6, -10.4), (1.6, -10.4)):
+            oval(d, x + ox, ey + oy, 1.6, 1.5, fc + (255,))
+        oval(d, x, ey - 8.0, 1.4, 1.4, (255, 190, 84, 255))
+
+    def _mushroom(cx, base_y, sc, cap):
+        rrect(d, cx - 2.6 * sc, base_y - 9 * sc, 5.2 * sc, 10 * sc, 2.4 * sc, (232, 216, 188, 255))
+        oval(d, cx, base_y - 10 * sc, 9 * sc, 6.5 * sc, cap + (255,))
+        oval(d, cx - 3.2 * sc, base_y - 12 * sc, 1.7 * sc, 1.2 * sc, (255, 238, 214, 255))
+        oval(d, cx + 2.4 * sc, base_y - 11 * sc, 1.4 * sc, 1.0 * sc, (255, 238, 214, 255))
+        oval(d, cx + 0.2 * sc, base_y - 8 * sc, 1.3 * sc, 1.0 * sc, (255, 238, 214, 255))
+
+    _mushroom(152, 258, 1.0, (236, 112, 82))
+    _mushroom(168, 262, 0.72, (244, 156, 84))
+    _mushroom(464, 258, 0.95, (236, 112, 82))
+    _mushroom(448, 263, 0.68, (244, 156, 84))
+    for cx, cy, rx, ry, col in ((126, 262, 6, 3, (66, 82, 82)), (486, 262, 7, 3, (62, 78, 78)),
+                                (200, 266, 5, 2.5, (58, 78, 74)), (424, 266, 5, 2.5, (58, 78, 74))):
+        oval(d, cx, cy, rx, ry, col + (255,))
+        oval(d, cx - rx * 0.2, cy - ry * 0.25, rx * 0.5, ry * 0.4, (104, 122, 112, 255))
+
+    # 14) 中央光环（形态主题色）+ 脚下能量环 + 接触阴影
+    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 148, 136, 104, th["glow"], 34, 30))
+    img.alpha_composite(soft_glow((STAGE_W, STAGE_H), 306, 156, 108, 86, th["tint"], 132, 30))
+    floor_y = SCENE_OY + 190   # 220：与精灵脚底对齐
+    ring_lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     rd = ImageDraw.Draw(ring_lay)
-    rd.ellipse(_b((72, floor_y - 19, 284, floor_y + 19)), outline=tuple(th["ring"]) + (64,), width=2 * S)
-    rd.ellipse(_b((96, floor_y - 12, 260, floor_y + 12)), outline=tuple(th["ring"]) + (34,), width=1 * S)
+    rd.ellipse(_b((306 - 106, floor_y - 19, 306 + 106, floor_y + 19)),
+               outline=tuple(th["ring"]) + (70,), width=2 * S)
+    rd.ellipse(_b((306 - 86, floor_y - 12, 306 + 86, floor_y + 12)),
+               outline=tuple(th["ring"]) + (38,), width=1 * S)
     img.alpha_composite(ring_lay.filter(ImageFilter.GaussianBlur(0.8 * S)))
-
-    shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shadow)
-    sd.ellipse(_b((118, floor_y - 9, 238, floor_y + 9)), fill=(4, 8, 16, 170))
+    shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd2 = ImageDraw.Draw(shadow)
+    sd2.ellipse(_b((306 - 60, floor_y - 9, 306 + 60, floor_y + 9)), fill=(4, 8, 16, 172))
     img.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(5 * S)))
+
+    # 15) 萤火虫（暖/薄荷小光点，柔光晕）
+    fly_halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    fly_core = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    fhd, fcd = ImageDraw.Draw(fly_halo), ImageDraw.Draw(fly_core)
+    flies = ((124, 116, 2.8, (255, 206, 120)), (150, 190, 2.2, (128, 236, 210)),
+             (476, 146, 2.8, (255, 206, 120)), (492, 206, 2.2, (128, 236, 210)),
+             (184, 92, 2.0, (255, 240, 190)), (428, 112, 2.0, (255, 206, 120)),
+             (96, 216, 2.0, (128, 236, 210)), (522, 186, 2.2, (255, 206, 120)),
+             (136, 246, 1.8, (255, 240, 190)), (480, 244, 1.8, (128, 236, 210)))
+    for fx, fy, fr, fcol in flies:
+        fhd.ellipse(_b((fx - fr * 3.2, fy - fr * 3.2, fx + fr * 3.2, fy + fr * 3.2)), fill=fcol + (64,))
+        fcd.ellipse(_b((fx - fr, fy - fr, fx + fr, fy + fr)), fill=fcol + (255,))
+    img.alpha_composite(fly_halo.filter(ImageFilter.GaussianBlur(4.0 * S)))
+    img.alpha_composite(fly_core)
     return img
 
 
@@ -623,11 +847,28 @@ def generate_all() -> dict:
     icon = make_app_icon()
     icon.convert("RGB").save(APP_DIR / "icon.png")
 
-    # 2. 64 张舞台精灵场景图（预合成 RGB JPEG）
+    # 2. 4 张全舞台背景（612×340，圆角+描边烘焙）+ 72 张舞台精灵图（从同一张 3x 母图裁切，像素对齐）
     total_bytes = 0
     count = 0
+    crop_box = (SCENE_OX * S, SCENE_OY * S, (SCENE_OX + SCENE_W) * S, (SCENE_OY + SCENE_H) * S)
     for form in (1, 2, 3, 4):
         bg = make_scene_bg(form)
+        # 舞台底图：3x 画圆角描边 → 圆角外置透明 → LANCZOS 降采样 → 贴到页面底色上（烘焙圆角，运行期免 alpha）
+        stage_rgba = bg.copy()
+        sdr = ImageDraw.Draw(stage_rgba)
+        sdr.rounded_rectangle((0, 0, STAGE_W * S - 1, STAGE_H * S - 1), radius=STAGE_RADIUS * S,
+                              outline=STAGE_BORDER_RGB + (255,), width=S)
+        mask = Image.new("L", (STAGE_W * S, STAGE_H * S), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, STAGE_W * S - 1, STAGE_H * S - 1),
+                                               radius=STAGE_RADIUS * S, fill=255)
+        stage_rgba.putalpha(mask)
+        stage_small = stage_rgba.resize((STAGE_W, STAGE_H), Image.Resampling.LANCZOS)
+        stage_out = Image.new("RGB", (STAGE_W, STAGE_H), STAGE_BG_RGB)
+        stage_out.paste(stage_small, (0, 0), stage_small)
+        st_path = ASSETS_DIR / f"stage_{form}.jpg"
+        stage_out.save(st_path, quality=90, subsampling=1, optimize=True)
+        total_bytes += st_path.stat().st_size
+
         # 缓存透明角色层（同 form 下表情/pose 组合各画一次）
         chars = {}
         for face in FACES:
@@ -638,9 +879,9 @@ def generate_all() -> dict:
             for pose in (0, 1):
                 scene = bg.copy()
                 layer = chars[(face, pose)]
-                scene.alpha_composite(layer)
-                # 关键：LANCZOS 降采样回目标视口尺寸 356×204（3倍超采样抗锯齿在此生效）
-                scene = scene.convert("RGB").resize((SCENE_W, SCENE_H), Image.Resampling.LANCZOS)
+                scene.alpha_composite(layer, (SCENE_OX * S, SCENE_OY * S))
+                # 只裁精灵视口区域，与 stage_<form>.jpg 的同一位置像素对齐；LANCZOS 降采样保留 3x 抗锯齿
+                scene = scene.crop(crop_box).convert("RGB").resize((SCENE_W, SCENE_H), Image.Resampling.LANCZOS)
                 out_path = ASSETS_DIR / f"s_{form}_{face}_{pose}.jpg"
                 scene.save(out_path, quality=88, subsampling=2, optimize=True)
                 total_bytes += out_path.stat().st_size

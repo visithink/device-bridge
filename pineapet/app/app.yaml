@@ -1,8 +1,8 @@
 id: pineapet
 name: PineaPet
 name[zh]: 松果灵宠
-version: 3.5.0
+version: 3.5.1
 icon: icon.png
 author: PineaCAM Pet
-desc: Growing desktop pet agent with built-in DeviceBridge (swipe-to-page 6 views with no bottom tab bar, large 340px stage with floating care dock, proactive life loop, diary, achievements, weekly report, AI call, scheduled tasks)
-desc[zh]: 会成长的桌面宠物 Agent（已合并设备桥）：3.5 起隐藏底部 Tab 栏改为左右滑动/箭头切页（底部圆点指示条），顶栏与状态条瘦身、舞台放大到 340px，喂食/玩耍/训练/睡觉收进舞台悬浮 Dock；沿用 3.4 的主动生活自省、深夜日记、成就图鉴、成长周报、AI 全链路自检与 3.4.1 的定时任务可靠性
+desc: Growing desktop pet agent with built-in DeviceBridge (swipe-to-page 6 views with no bottom tab bar, full-stage night forest glade scene, large 340px stage with floating care dock, proactive life loop, diary, achievements, weekly report, AI call, scheduled tasks)
+desc[zh]: 会成长的桌面宠物 Agent（已合并设备桥）：3.5 起隐藏底部 Tab 栏改为左右滑动/箭头切页，舞台放大到 340px 并换成铺满整块舞台的夜晚松果森林空地场景（星空弯月/松树暖灯/串灯草地/蘑菇野花/松果篮/木路牌/萤火虫，按成长形态切换光环主题），喂食/玩耍/训练/睡觉收进舞台悬浮 Dock；沿用 3.4 的主动生活自省、深夜日记、成就图鉴、成长周报、AI 全链路自检与 3.4.1 的定时任务可靠性

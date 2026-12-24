@@ -1745,5 +1745,215 @@ class TurnTraceAndClaimTests(PetEngineCase):
         self.assertEqual(r5.get("mode"), "agent", r5)
 
 
+class P1LoopAndContextTests(PetEngineCase):
+    """P1：多步规划预算 / 循环与无进展检测 / 失败换法 / 记忆与日记进上下文。"""
+
+    def setUp(self):
+        super().setUp()
+        self.eng.ai_enabled = True
+
+    @staticmethod
+    def _call(cid, name, args):
+        return {"choices": [{"message": {"tool_calls": [{"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]}}]}
+
+    @staticmethod
+    def _say(text):
+        return {"choices": [{"message": {"content": text}}]}
+
+    def _last_turn(self):
+        return self.eng.trace_tail(3)["turns"][-1]
+
+    def test_86_duplicate_call_is_skipped_and_stall_stops_loop(self):
+        # 模型反复发一模一样的失败调用：第二次直接跳过（不重复执行），连续两步无进展就收尾
+        seq = [
+            self._call("c1", "board_fs", {"op": "read", "path": "/root/nope"}),
+            self._call("c2", "board_fs", {"op": "read", "path": "/root/nope"}),
+            self._say("不该走到这一步"),
+        ]
+        seen = []
+
+        def fake_req(ai_cfg, key, messages, tools, **kw):
+            seen.append(messages)
+            return seq[min(len(seen) - 1, len(seq) - 1)]
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", return_value={"ok": False, "error": "No such file"}) as m_tool:
+            r = self.eng.chat_owner("帮我看下 /root/nope 这个文件", allow_reflex=False)
+        self.assertEqual(m_tool.call_count, 1, "重复的调用不能再执行一次")
+        self.assertEqual(r["mode"], "agent_steps_limit", r)
+        self.assertEqual(r["tools_used"], ["board_fs"])
+        self.assertEqual(len(seen), 2, "两步无进展就该停，不该请求第三次")
+        rec = self._last_turn()
+        self.assertEqual(rec["stop_reason"], "stalled")
+        self.assertEqual(rec["dup_skipped"], 1)
+        self.assertEqual(rec["recoveries"], 1)
+        self.assertEqual(len(rec["steps"]), 2)
+        self.assertTrue(rec["steps"][1]["tools"][0].get("dup"))
+        self.assertIn("重复调用已跳过", [t["summary"] for t in rec["tool_trace"]])
+        # 第一次失败后喂给模型的纠偏提示要求「换做法」
+        self.assertTrue(any("换一种做法" in str(m.get("content")) for m in seen[1]))
+
+    def test_87_failure_recovery_switches_tool_and_succeeds(self):
+        seq = [
+            self._call("c1", "board_fs", {"op": "read", "path": "/root/x"}),
+            self._call("c2", "board_shell", {"command": "ls /root/x"}),
+            self._say("目录里有 a.txt 和 b.txt。"),
+        ]
+        seen = []
+
+        def fake_req(ai_cfg, key, messages, tools, **kw):
+            seen.append(messages)
+            return seq[len(seen) - 1]
+
+        def fake_tool(name, args=None, origin=None):
+            if name == "board_fs":
+                return {"ok": False, "error": "No such file or directory"}
+            return {"ok": True, "text": "a.txt\nb.txt"}
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", side_effect=fake_tool):
+            r = self.eng.chat_owner("帮我看下 /root/x 目录里有什么", allow_reflex=False)
+        self.assertEqual(r["mode"], "agent", r)
+        self.assertEqual(r["tools_used"], ["board_fs", "board_shell"])
+        self.assertIn("a.txt", r["reply"])
+        rec = self._last_turn()
+        self.assertEqual(rec["stop_reason"], "reply")
+        self.assertEqual(rec["recoveries"], 1)
+        self.assertTrue(rec["work_ok"])
+        self.assertEqual([t["ok"] for t in rec["tool_trace"]], [False, True])
+        # 第二次请求里带上了失败原因 + 换法提示
+        hint = json.dumps(seen[1], ensure_ascii=False)
+        self.assertIn("No such file", hint)
+        self.assertIn("换一种做法", hint)
+
+    def test_88_last_step_gets_finalize_hint_and_no_new_tool(self):
+        self.eng.pet_cfg["max_steps"] = 2
+        seq = [
+            self._call("c1", "board_sys", {"op": "info"}),
+            self._say("板子温度 42.4℃，内存够用。"),
+        ]
+        seen = []
+
+        def fake_req(ai_cfg, key, messages, tools, **kw):
+            seen.append([dict(m) for m in messages])  # 快照：messages 会被后续轮次原地追加
+            return seq[len(seen) - 1]
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", return_value={"ok": True, "text": "temp 42.4"}):
+            r = self.eng.chat_owner("帮我看下板子整体情况", allow_reflex=False)
+        self.assertEqual(r["mode"], "agent", r)
+        self.assertEqual(len(seen), 2)
+        self.assertFalse(any("【预算提示】" in str(m.get("content")) for m in seen[0]))
+        self.assertTrue(any("【预算提示】" in str(m.get("content")) for m in seen[1]), "最后一步必须提示模型收尾")
+        rec = self._last_turn()
+        self.assertEqual(rec["budget_steps"], 2)
+        self.assertEqual(rec["stop_reason"], "reply")
+        self.assertIn("42.4", r["reply"])
+
+    def test_89_stall_counter_resets_after_progress(self):
+        self.eng.pet_cfg["max_steps"] = 4
+        seq = [
+            self._call("c1", "board_fs", {"op": "read", "path": "/root/a"}),
+            self._call("c2", "board_shell", {"command": "ls /root"}),
+            self._call("c3", "board_fs", {"op": "read", "path": "/root/b"}),
+            self._say("读不到那个文件，但目录能列出来。"),
+        ]
+        seen = []
+
+        def fake_req(ai_cfg, key, messages, tools, **kw):
+            seen.append(messages)
+            return seq[len(seen) - 1]
+
+        def fake_tool(name, args=None, origin=None):
+            if name == "board_fs":
+                return {"ok": False, "error": "No such file"}
+            return {"ok": True, "text": "a.txt"}
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", side_effect=fake_tool):
+            r = self.eng.chat_owner("帮我看下 /root/a 和 /root/b 两个文件", allow_reflex=False)
+        self.assertEqual(r["mode"], "agent", r)
+        self.assertEqual(len(seen), 4, "中途有一步成功，失败计数要清零，不能提前判 stalled")
+        rec = self._last_turn()
+        self.assertEqual(rec["recoveries"], 2)
+        self.assertEqual(rec["stop_reason"], "reply")
+        self.assertEqual(rec["budget_steps"], 4)
+
+    def test_90_context_window_expands_to_8_pairs_with_budget(self):
+        st = self.eng.state
+        for i in range(12):
+            st.record_turn(f"问{i}", f"答{i}")
+        msgs = self.eng._owner_prompt_history()
+        self.assertEqual(len(msgs), 16, "默认保留最近 8 轮")
+        self.assertEqual(msgs[0]["content"], "问4")
+        self.assertEqual(msgs[-1]["content"], "答11")
+        # 超长内容仍受字符预算约束：宁少勿爆
+        st.data["history"] = []
+        for i in range(4):
+            st.record_turn("长" * 700 + str(i), "也长" * 300)
+        msgs2 = self.eng._owner_prompt_history()
+        total = sum(len(m["content"]) for m in msgs2)
+        self.assertLessEqual(total, 4 * 800)
+        self.assertLess(len(msgs2), 8)
+
+    def test_91_diary_and_memory_are_in_owner_prompt_but_not_remote(self):
+        st = self.eng.state
+        st.data["diary"] = [
+            {"day": "2026-12-21", "text": "更早的一天：和主人一起修好了定时任务。"},
+            {"day": "2026-12-22", "text": "昨天主人夸我补光灯关得利索。"},
+            {"day": "2026-12-23", "text": "今天主人带我去看 Wi-Fi 信号。"},
+        ]
+        st.remember("eval 喜欢喝乌龙茶")
+        p_owner = pet_agent.build_system_prompt(self.eng, "owner")
+        self.assertIn("【最近日记", p_owner)
+        self.assertIn("主人夸我补光灯关得利索", p_owner)
+        self.assertNotIn("修好了定时任务", p_owner, "只注入最近 2 篇")
+        self.assertIn("eval 喜欢喝乌龙茶", p_owner)
+        p_remote = pet_agent.build_system_prompt(self.eng, "peer-b")
+        self.assertNotIn("主人夸我补光灯关得利索", p_remote)
+        self.assertNotIn("eval 喜欢喝乌龙茶", p_remote)
+
+    def test_92_file_read_requests_go_quick_lane(self):
+        # 真云 P1 评测暴露：模型会不调 board_fs 就回「文件不存在 / PRETTY_NAME 里带…」；带路径的读请求走确定性强读
+        calls: list[tuple[str, dict]] = []
+
+        def fake_tool(name, args=None, origin=None):
+            calls.append((name, dict(args or {})))
+            return {"ok": True, "text": "PRETTY_NAME=MaixCAM2", "content": "hostname-ok"}
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=AssertionError("读文件不该请求云端")), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", side_effect=fake_tool):
+            r1 = self.eng.chat_owner("读一下 /etc/os-release 这个文件")
+            r2 = self.eng.chat_owner("看看 /etc/os-release 和 /etc/hostname 里分别写了什么")
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", return_value=self._say("删文件需要你确认哦")), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe", side_effect=fake_tool):
+            r3 = self.eng.chat_owner("把 /root/x 文件删掉", allow_reflex=False)
+        self.assertEqual(r1.get("mode"), "reflex", r1)
+        self.assertEqual(r1.get("tools_used"), ["board_fs"])
+        self.assertEqual(calls[0], ("board_fs", {"op": "read", "path": "/etc/os-release", "max_bytes": 2048}))
+        self.assertEqual(r2.get("tools_used"), ["board_fs", "board_fs"])
+        self.assertEqual([c[1]["path"] for c in calls[1:3]], ["/etc/os-release", "/etc/hostname"])
+        self.assertEqual(r3.get("mode"), "agent", r3)
+        self.assertEqual(len(calls), 3, "带「删」等动作的文件请求不能被当成读文件快车道")
+
+    def test_93_claim_checked_without_tools_is_flagged(self):
+        # 「我检查了 /root/…，文件不存在」但一个工具都没调：同样算嘴上吹牛
+        lie = self._say("这个文件不存在哦～我检查了 /root/not_exist_dir_xyz/data.txt，路径不存在或没有该文件。")
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=[lie, lie]), \
+             mock.patch.object(self.eng, "_execute_local_tool_safe") as m_tool:
+            r = self.eng.chat_owner("读一下 /root/not_exist_dir_xyz/data.txt 这个文件", allow_reflex=False)
+            m_tool.assert_not_called()
+        self.assertTrue(r.get("claim_mismatch"), r)
+        self.assertIn("还没真的调用工具执行", r["reply"])
+        self.assertTrue(self._last_turn()["claim_mismatch"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

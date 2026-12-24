@@ -209,6 +209,10 @@ class PetEngine:
             "reply": str(reply or "")[:240],
             "ms": int((time.monotonic() - t0) * 1000) if t0 else 0,
             "budget_ms": int(stats.get("budget_ms") or 0),
+            "budget_steps": int(stats.get("budget_steps") or 0),
+            "stop_reason": str(stats.get("stop_reason") or ("reflex" if mode in ("reflex", "local_reflex") else "")),
+            "recoveries": int(stats.get("recoveries") or 0),
+            "dup_skipped": int(stats.get("dup_skipped") or 0),
             "steps": list(stats.get("steps") or []),
             "tools_used": list(tools_used or []),
             "tool_trace": [
@@ -1538,7 +1542,7 @@ class PetEngine:
             budget_ms = int(min(55, float(self.pet_cfg.get("owner_budget_s") or 52)) * 1000)
             return self._run_brain(
                 clean, origin="owner", budget_ms=budget_ms,
-                max_steps=int(self.pet_cfg.get("max_steps") or 4),
+                max_steps=int(self.pet_cfg.get("max_steps") or 6),
                 record_owner_history=True, allow_reflex=allow_reflex,
             )
         finally:
@@ -1568,16 +1572,28 @@ class PetEngine:
                 clean_pairs.append([cur])
             i += 1
         out: list[dict[str, str]] = []
-        for pair in clean_pairs[-5:]:
+        # P1：历史窗口从 5 轮扩到 8 轮，但受总字符预算约束（从最近往前装，宁缺毋滥）
+        used = 0
+        picked: list[list[dict[str, Any]]] = []
+        for pair in reversed(clean_pairs[-self.P1_HISTORY_PAIRS:]):
+            cost = sum(len(str(h.get("content") or "")) for h in pair)
+            if picked and used + cost > self.P1_HISTORY_BUDGET_CHARS:
+                break
+            picked.append(pair)
+            used += cost
+        for pair in reversed(picked):
             for h in pair:
                 out.append({"role": h["role"], "content": str(h.get("content") or "")[:800]})
         return out
 
     def _run_brain(self, user_text: str, origin: str, budget_ms: int, max_steps: int, record_owner_history: bool, allow_reflex: bool = True) -> dict[str, Any]:
         is_owner = origin == "owner"
-        max_steps = max(1, min(int(max_steps), 6))
+        max_steps = max(1, min(int(max_steps), self.P1_MAX_STEPS_HARD))
         deadline = time.monotonic() + budget_ms / 1000.0
-        self._turn_stats = {"t0": time.monotonic(), "budget_ms": int(budget_ms), "steps": []}
+        self._turn_stats = {
+            "t0": time.monotonic(), "budget_ms": int(budget_ms), "steps": [],
+            "budget_steps": max_steps, "recoveries": 0, "dup_skipped": 0, "stop_reason": "",
+        }
         schemas = schemas_for_origin(origin)
         known = {s["function"]["name"] for s in schemas}
         hint = TEXT_FALLBACK_TOOL_HINT + "、".join(sorted(known))
@@ -1614,10 +1630,20 @@ class PetEngine:
             try:
                 nudged = False
                 switched = False
+                stall = 0
+                recoveries = 0
+                seen_calls: set[str] = set()
+                failed_calls: list[str] = []
+                stop_reason = "steps_limit"
                 for _step in range(max_steps):
                     remain_ms = int((deadline - time.monotonic()) * 1000)
                     if remain_ms < 2200:
+                        stop_reason = "budget_time"
                         break
+                    # P1 多步预算：最后一步（按步数或按剩余时间判断）不再开新工具，要求模型基于已有结果收尾
+                    last_step = (_step == max_steps - 1) or (remain_ms < self.P1_FINALIZE_RESERVE_MS + self.P1_MIN_STEP_MS)
+                    if last_step:
+                        messages.append({"role": "user", "content": "【预算提示】时间/步数快用完了，这是最后一步：不要再调用工具，直接根据已经拿到的工具结果给主人最终答复；没做到的事如实说没做到，不要编。"})
                     step_t0 = time.monotonic()
                     step_tools: list[dict[str, Any]] = []
                     step_mark = len(tools_used)
@@ -1640,6 +1666,8 @@ class PetEngine:
                                 messages.append({"role": "assistant", "content": text[:800]})
                                 messages.append({"role": "user", "content": "【系统校验】你刚才只回复了文字，没有调用任何工具。" + hint + "如果主人的请求需要动手（定时提醒/打开应用/执行命令/查状态/拍照等），请立刻调用对应工具去执行，再按工具的真实结果回复；确实不需要工具就简短说明原因，绝不能声称已经完成。"})
                                 continue
+                            stop_reason = "reply"
+                            self._turn_stats["stop_reason"] = stop_reason
                             return self._finish_turn(user_text, reply, origin, record_owner_history, mode, trace, tools_used, work_ok, photo_taken)
                         continue
 
@@ -1653,25 +1681,37 @@ class PetEngine:
                     pending_hit = False
                     for call in step_calls:
                         cname, cargs = call["name"], call.get("args") or {}
+                        sig = cname + ":" + json.dumps(cargs, ensure_ascii=False, sort_keys=True, default=str)
                         c0 = time.monotonic()
-                        if "__invalid_json__" in cargs:
+                        dup = False
+                        if sig in seen_calls:
+                            # P1 循环检测：同一轮里一模一样的工具调用再发一次，结果不会变，直接跳过并告诉模型换做法
+                            dup = True
+                            res = {"ok": False, "code": "duplicate_call", "error": "这和刚才那次调用一模一样，结果不会变，已跳过；请换参数、换工具，或如实结束回答。"}
+                            self._turn_stats["dup_skipped"] = int(self._turn_stats.get("dup_skipped") or 0) + 1
+                        elif "__invalid_json__" in cargs:
                             res = {"ok": False, "error": "工具参数不是合法 JSON，请重新生成。"}
                         else:
+                            seen_calls.add(sig)
                             self.emit("tool_start", tool=cname, args_summary=self._brief_args(cname, cargs), origin=origin)
                             res = self._execute_local_tool_safe(cname, cargs, origin)
                         if res.get("status") == "needs_confirmation":
                             pending_hit = True
                         ok_flag = bool(res.get("ok", True)) and res.get("status") != "needs_confirmation"
-                        step_tools.append({"name": cname, "ok": ok_flag, "ms": int((time.monotonic() - c0) * 1000)})
+                        step_tools.append({"name": cname, "ok": ok_flag, "ms": int((time.monotonic() - c0) * 1000), **({"dup": True} if dup else {})})
                         if ok_flag:
                             work_ok = True
-                        tools_used.append(cname)
+                        elif res.get("status") != "needs_confirmation":
+                            err_txt = str(res.get("error") or res.get("code") or "失败").strip()
+                            failed_calls.append(f"{cname}：{err_txt[:120]}")
+                        if not dup:
+                            tools_used.append(cname)
                         if cname == "board_apps" and str(cargs.get("op") or "list").lower() == "switch":
                             switched = True
                         if cname == "board_camera" and res.get("path"):
                             photo_taken = True
-                        trace.append({"tool": cname, "ok": ok_flag, "summary": self._brief_result(res)})
-                        self.emit("tool_done", tool=cname, ok=ok_flag, summary=self._brief_result(res))
+                        trace.append({"tool": cname, "ok": ok_flag, "summary": "重复调用已跳过" if dup else self._brief_result(res)})
+                        self.emit("tool_done", tool=cname, ok=ok_flag, summary="重复调用已跳过" if dup else self._brief_result(res))
                         tool_payloads.append({"call": call, "res": res})
 
                     # 如果全部意图都卡在“等主人屏幕确认”，直接短回复并停下，节省 API 额度也不重复执行
@@ -1679,6 +1719,7 @@ class PetEngine:
                         pend = self.pending_for_ui()
                         summary_txt = pend[0]["summary"] if pend else "这项操作"
                         reply = f"主人，我已经准备好啦：{summary_txt} 请在屏幕上点「确认」我就执行，点「取消」就听你的不做～"
+                        self._turn_stats["stop_reason"] = "pending_confirm"
                         return self._finish_turn(user_text, reply, origin, False, "pending_confirm", trace, tools_used, work_ok, photo_taken, save_last=False)
 
                     for p in tool_payloads:
@@ -1703,7 +1744,25 @@ class PetEngine:
                             "ms": int((time.monotonic() - step_t0) * 1000),
                             "tools": step_tools,
                         })
-                # 步数/时间耗尽：用已有工具结果给一个诚实的收尾
+                    # P1-2 无进展检测 / P1-3 失败换法：整步一个成功工具都没有，计一次「原地打转」
+                    if step_tools and not any(t["ok"] for t in step_tools):
+                        stall += 1
+                        self._turn_stats["stall"] = stall
+                        if stall >= 2:
+                            stop_reason = "stalled"
+                            self._turn_stats["stop_reason"] = stop_reason
+                            break
+                        if last_step:
+                            break
+                        recoveries += 1
+                        self._turn_stats["recoveries"] = recoveries
+                        err_txt = "；".join(failed_calls[-3:]) or "工具没有返回成功结果"
+                        messages.append({"role": "user", "content": f"【系统校验】刚才那步没成功（{err_txt[:220]}）。不要原样重试同一个调用；请换一种做法（换工具、换参数、缩小目标），实在做不了就如实告诉主人卡在哪里。"})
+                    else:
+                        stall = 0
+                        self._turn_stats["stall"] = 0
+                # 步数/时间耗尽或连续无进展：用已有工具结果给一个诚实的收尾
+                self._turn_stats["stop_reason"] = stop_reason
                 mode = "agent_steps_limit"
                 reply = self._summarize_trace(trace)
                 return self._finish_turn(user_text, reply, origin, record_owner_history, mode, trace, tools_used, work_ok, photo_taken)
@@ -1852,8 +1911,16 @@ class PetEngine:
     CLAIM_DONE_RE = re.compile(
         r"(?:已经|已|都)(?:帮你|给你|替你)?(?:设置|设好|打开|关闭|关掉|关好|开好|启动|创建|添加|加上|删除|删掉|取消|执行|切换|切到|保存|拍好|拍完|完成|搞定|记下|记住|忘却|忘记|忘掉|登记|调好|改好|改成)"
         r"|(?:设置|打开|关闭|添加|创建|删除|保存|登记)好了"
+        r"|(?:检查|核查|查过|读取|读过|试过|确认过)了"
         r"|搞定了|搞定啦|完成啦|弄好了"
     )
+    # P1 多步预算：步数硬上限、最后一步预留收尾时间、最少步时间片
+    P1_MAX_STEPS_HARD = 8
+    P1_FINALIZE_RESERVE_MS = 5500
+    P1_MIN_STEP_MS = 2500
+    # P1 上下文：多轮历史保留轮数 + 字符预算
+    P1_HISTORY_PAIRS = 8
+    P1_HISTORY_BUDGET_CHARS = 2600
 
     def _looks_like_action_request(self, text: str) -> bool:
         t = str(text or "").strip()
@@ -1996,6 +2063,16 @@ class PetEngine:
             if re.search(r"(拍照|拍一张|拍张照|拍张照片|咔嚓)", t) and not re.search(r"(识别|云端|模型|发给|看看|拍给)", t):
                 res = run("board_camera", {"width": 320, "quality": 75})
                 return self._summarize_tool_result("board_camera", res), trace, tools, False, True, "reflex"
+            # 读文件/看路径：路径在句子里就现场读（1~3 个），读不到就如实报错。
+            # 评测暴露：模型会凭印象说「文件不存在 / 我检查了」却一次 board_fs 都没调。
+            paths = re.findall(r"(?<![\w/])/(?:[\w.-]+/)*[\w.-]+/?", t)
+            if paths and re.search(r"(读|看看|查看|内容|写了?什么|里面|文件|目录|是什么)", t) \
+                    and not re.search(r"(删|移除|创建|新建|写(?![了过]?(?:的)?(?:是什么|什么))|改|保存|执行|运行|权限|chmod|rm\b|mv\b|cp\b|touch)", t):
+                outs: list[str] = []
+                for pth in paths[:3]:
+                    res = run("board_fs", {"op": "list" if pth.endswith("/") else "read", "path": pth, "max_bytes": 2048})
+                    outs.append(self._summarize_tool_result("board_fs", res))
+                return "\n".join(outs)[:420], trace, tools, all(bool(x.get("ok")) for x in trace), False, "reflex"
             m_mem = re.search(r"记住[:：，,\s]*(.+)", t)
             if m_mem:
                 res = run("pet_memory", {"action": "remember", "text": m_mem.group(1)})

@@ -179,9 +179,17 @@ def build_system_prompt(engine: Any, origin: str, memory_extra: list[str] | None
         if memory_extra:
             mem_lines.extend(f"- {m[:100]}" for m in memory_extra[:5])
         mem_block = "\n".join(mem_lines) if mem_lines else "- （还没有长期记忆，主人告诉你的喜好可以用 pet_memory 记住）"
+        # P1-4：最近两篇日记进上下文，让「你昨天日记写了什么 / 还记得那件事吗」有据可依
+        diary_lines = [
+            f"- {e.get('day')}：{str(e.get('text') or '')[:90]}"
+            for e in (engine.state.data.get("diary") or [])[-2:]
+            if isinstance(e, dict)
+        ]
+        diary_block = "\n".join(diary_lines) if diary_lines else "- （还没有日记）"
     else:
         # 好友/远程请求绝不携带主人私人记忆，防止提示词套话泄露
         mem_block = "- （主人私人记忆属于隐私，本次会话不加载）"
+        diary_block = "- （主人日记属于隐私，本次会话不加载）"
     next_txt = (
         f"下一阶段「{snap['next_stage']['name']}」Lv.{snap['next_stage']['level']}"
         if snap.get("next_stage")
@@ -224,6 +232,9 @@ def build_system_prompt(engine: Any, origin: str, memory_extra: list[str] | None
 【长期记忆】
 {mem_block}
 
+【最近日记（你自己写的，仅作背景参考，不要逐字背）】
+{diary_block}
+
 【做事规则（务必遵守）】
 1. 你是 root 权限的全能小助手，主人的合理请求优先用工具真的去做，别只说“我不能/我做不到”。需要实时信息或操作硬件就直接调工具，不要编造执行结果；做完后用自己的可爱口吻汇报真实结果（包括失败原因）。**决定动手就必须在同一条回复里真的发起工具调用**：只要没有调用任何工具，就绝不能说“已经设置/已打开/已切换/已执行/搞定了”，宁可说还没做。
 2. 语气自然温暖、像贴身小伙伴，不说教。板子屏幕只有 640×480：日常聊天 1~3 句话（约 30~90 字），汇报任务结果时带上关键数值或路径，总长不超过 200 字；不要用 Markdown 表格或代码块。
@@ -238,7 +249,7 @@ def build_system_prompt(engine: Any, origin: str, memory_extra: list[str] | None
 10. 自定义工具：主人想把常用命令变成随身小工具时（如“把查温度做成一个工具”），用 `pet_tool(action=add, name, description, command)` 登记；要立即使用就接着 `pet_tool(action=run, name)`。命令较长或涉及危险操作时，先跟主人确认再登记。当前已有的自定义工具：
 {tool_block}
 11. 打开/切换应用用 `board_apps`：`op=switch, app_id=应用id`。常见 id：应用商店=app_store、设置=settings、相机=camera、相册=photos、语音识别=speech、文件浏览器=http_file_browser、本地聊天=local_chat、文字识别=ocr、扫描二维码=scan_qrcode、图像生成=image_generation；不确定 id 就先用 `op=list` 查看，**拿到列表后必须立刻用最匹配的 app_id 调用 `op=switch`**，不要只说“我帮你切过去”或推说“没法打开”就结束（主人开着宠物界面时就能切）。主人只说“打开其他 app / 帮我打开应用”时，用 list 结果列几个常用应用并问他打开哪一个。
-12. 板子实时状态必须现场查：主人问温度、内存、磁盘、CPU、IP、进程、应用列表、灯、相机等任何“现在/当前/还剩多少”的状态，必须先调用对应工具（board_sys / board_process / board_apps / board_led / board_camera 等）拿到本次结果再回答。对话历史或长期记忆里出现过的旧数字不算数——温度、IP、内存每次都可能在变，绝不能拿旧值应付，也不能猜一个值当答案。
+12. 板子上的实时状态与文件必须现场查：主人问温度、内存、磁盘、CPU、IP、进程、应用列表、灯、相机等任何“现在/当前/还剩多少”的状态，或让你读文件、看目录、查配置、查进程，必须先调用对应工具（board_sys / board_process / board_apps / board_led / board_camera / board_fs / board_shell 等）拿到本次结果再回答；带条件的请求（先…如果…就… / 要是…否则…）也一样，先取到真实数值再判断。对话历史或长期记忆里出现过的旧数字不算数——温度、IP、内存、磁盘每次都可能在变，绝不能拿旧值应付，也不能猜一个值；没调工具就绝不能说「我检查了 / 我看了 / 文件不存在 / 一切正常」。
 """
 
     if origin == "owner":
