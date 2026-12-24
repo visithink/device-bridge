@@ -77,6 +77,50 @@ SCENE_DAYPART_LABELS = {"morning": "晨光", "day": "白天", "dusk": "黄昏", 
 SCENE_THEME_LABELS = {f"{s}_{d}": f"{SCENE_SEASON_LABELS[s]}·{SCENE_DAYPART_LABELS[d]}"
                       for s in SCENE_SEASONS for d in SCENE_DAYPARTS}
 
+# 3.7 云端 AI 场景（V3）：场景导演 + 文生图生成的整幅场景，带每日配额与 TTL
+AI_SCENE_DAILY_CAP = 10
+AI_SCENE_AUTO_CAP = 3
+AI_SCENE_AUTO_GAP_S = 1800.0
+AI_SCENE_TTL_S = 5400.0
+AI_SCENE_KEEP_MAX = 6
+
+
+def default_scene_ai(now: float | None = None) -> dict[str, Any]:
+    now = time.time() if now is None else float(now)
+    return {
+        "id": "", "status": "idle", "path": "", "title": "", "caption": "",
+        "idea": "", "prompt": "", "source": "", "ts": 0.0, "expires_ts": 0.0,
+        "error": "", "day": time.strftime("%Y-%m-%d", time.localtime(now)),
+        "used_today": 0, "auto_used_today": 0, "last_ts": 0.0, "last_auto_ts": 0.0,
+        "total": 0, "last_title": "", "last_caption": "", "last_idea": "",
+    }
+
+
+def _clean_scene_ai(raw: Any, now: float) -> dict[str, Any]:
+    out = default_scene_ai(now)
+    if isinstance(raw, dict):
+        out.update(raw)
+    for k in ("id", "status", "path", "title", "caption", "idea", "prompt", "source", "error", "day",
+              "last_title", "last_caption", "last_idea"):
+        out[k] = str(out.get(k) or "")[:400 if k == "prompt" else 120]
+    for k in ("ts", "expires_ts", "last_ts", "last_auto_ts"):
+        try:
+            out[k] = float(out.get(k) or 0.0)
+        except (TypeError, ValueError):
+            out[k] = 0.0
+    for k in ("used_today", "auto_used_today", "total"):
+        try:
+            out[k] = max(0, int(out.get(k) or 0))
+        except (TypeError, ValueError):
+            out[k] = 0
+    if out["status"] not in ("idle", "generating", "ready", "error"):
+        out["status"] = "idle"
+    if out["status"] == "generating":
+        # 进程重启/断电后的遗留状态：不会再有结果回来，标为中断而不是一直转圈
+        out["status"] = "error"
+        out["error"] = out["error"] or "上次 AI 场景绘制中断了"
+    return out
+
 
 def scene_season_for_month(month: int) -> str:
     m = int(month or 1)
@@ -311,7 +355,8 @@ class PetState:
             "gift_day": {"day": 0, "received": 0},
             "care_xp_win": {"start": now, "xp": 0},
             "cooldowns": {},
-            "scene": {"theme_override": "", "snowman": 0.0, "last_event": "", "updated_ts": now},
+            "scene": {"theme_override": "", "snowman": 0.0, "last_event": "", "updated_ts": now,
+                      "ai": default_scene_ai(now)},
         }
 
     def load(self, now: float | None = None) -> None:
@@ -341,6 +386,7 @@ class PetState:
                         scene_default["snowman"] = float(scene_default.get("snowman") or 0.0)
                     except (TypeError, ValueError):
                         scene_default["snowman"] = 0.0
+                    scene_default["ai"] = _clean_scene_ai(scene_default.get("ai"), now)
                     base["scene"] = scene_default
                     self.data = base
             # 首次加载不扣“创建前”的时间
@@ -1533,14 +1579,68 @@ class PetState:
             card["ts"] = round(time.time(), 3)
             return card
 
-    def scene_snapshot(self, now: float | None = None) -> dict[str, Any]:
-        """3.6 动态场景快照：自动主题（真实时间）+ 手动覆盖 + 雪人状态。"""
+    def _ensure_ai_locked(self, now: float) -> tuple[dict[str, Any], dict[str, Any]]:
+        sc = self.data.get("scene")
+        if not isinstance(sc, dict):
+            sc = {"theme_override": "", "snowman": 0.0, "last_event": "", "updated_ts": now,
+                  "ai": default_scene_ai(now)}
+            self.data["scene"] = sc
+        ai = sc.get("ai")
+        if not isinstance(ai, dict):
+            ai = default_scene_ai(now)
+            sc["ai"] = ai
+        else:
+            for k, v in default_scene_ai(now).items():
+                if k not in ai:
+                    ai[k] = v
+        today = time.strftime("%Y-%m-%d", time.localtime(now))
+        if ai.get("day") != today:
+            ai["day"] = today
+            ai["used_today"] = 0
+            ai["auto_used_today"] = 0
+        return sc, ai
+
+    def _ai_snapshot_locked(self, now: float, caps: dict[str, Any] | None = None) -> dict[str, Any]:
+        _sc, ai = self._ensure_ai_locked(now)
+        caps = caps if isinstance(caps, dict) else {}
+        daily_cap = max(1, int(caps.get("daily_cap") or AI_SCENE_DAILY_CAP))
+        auto_cap = max(0, int(caps.get("auto_cap") if caps.get("auto_cap") is not None else AI_SCENE_AUTO_CAP))
+        status = str(ai.get("status") or "idle")
+        expires = float(ai.get("expires_ts") or 0.0)
+        path = str(ai.get("path") or "")
+        active = bool(status == "ready" and path and expires > now)
+        used = int(ai.get("used_today") or 0)
+        return {
+            "id": str(ai.get("id") or ""),
+            "status": status,
+            "active": active,
+            "path": path if active else "",
+            "title": str(ai.get("title") or ""),
+            "caption": str(ai.get("caption") or ""),
+            "idea": str(ai.get("idea") or ""),
+            "source": str(ai.get("source") or ""),
+            "ts": float(ai.get("ts") or 0.0),
+            "expires_ts": expires if active else 0.0,
+            "remaining_s": int(max(0.0, expires - now)) if active else 0,
+            "error": str(ai.get("error") or ""),
+            "used_today": used,
+            "auto_used_today": int(ai.get("auto_used_today") or 0),
+            "daily_cap": daily_cap,
+            "auto_cap": auto_cap,
+            "remaining": max(0, daily_cap - used),
+            "total": int(ai.get("total") or 0),
+            "auto_enabled": bool(caps.get("auto_enabled", False)),
+            "auto_gap_s": float(caps.get("auto_gap_s") or AI_SCENE_AUTO_GAP_S),
+            "last_title": str(ai.get("last_title") or ""),
+            "last_caption": str(ai.get("last_caption") or ""),
+            "last_idea": str(ai.get("last_idea") or ""),
+        }
+
+    def scene_snapshot(self, now: float | None = None, ai_caps: dict[str, Any] | None = None) -> dict[str, Any]:
+        """3.6 动态场景快照：自动主题（真实时间）+ 手动覆盖 + 雪人状态；3.7 附云端 AI 场景。"""
         with self.lock:
             now = time.time() if now is None else float(now)
-            sc = self.data.get("scene")
-            if not isinstance(sc, dict):
-                sc = {"theme_override": "", "snowman": 0.0, "last_event": "", "updated_ts": now}
-                self.data["scene"] = sc
+            sc, _ai = self._ensure_ai_locked(now)
             override = str(sc.get("theme_override") or "").strip().lower()
             if override not in SCENE_THEMES:
                 override = ""
@@ -1559,7 +1659,122 @@ class PetState:
                 "snowman_visible": bool(snowman > 0 and theme.startswith("winter_")),
                 "last_event": str(sc.get("last_event") or ""),
                 "updated_ts": float(sc.get("updated_ts") or 0),
+                "ai": self._ai_snapshot_locked(now, ai_caps),
             }
+
+    def can_generate_ai_scene(
+        self, now: float | None = None, *, auto: bool = False,
+        daily_cap: int = AI_SCENE_DAILY_CAP, auto_cap: int = AI_SCENE_AUTO_CAP,
+        auto_gap_s: float = AI_SCENE_AUTO_GAP_S, cooldown_s: float = 3.0,
+    ) -> tuple[bool, str]:
+        """检查 AI 场景配额/冷却；返回 (ok, reason)。"""
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            _sc, ai = self._ensure_ai_locked(now)
+            if ai.get("status") == "generating":
+                return False, "busy"
+            if int(ai.get("used_today") or 0) >= int(daily_cap):
+                return False, "quota"
+            last_ts = float(ai.get("last_ts") or 0.0)
+            if last_ts and now - last_ts < float(cooldown_s):
+                return False, "cooldown"
+            if auto:
+                if int(ai.get("auto_used_today") or 0) >= int(auto_cap):
+                    return False, "auto_quota"
+                last_auto = float(ai.get("last_auto_ts") or 0.0)
+                if last_auto and now - last_auto < float(auto_gap_s):
+                    return False, "auto_gap"
+            return True, ""
+
+    def begin_ai_scene(self, scene_id: str, idea: str, source: str, now: float | None = None,
+                       auto: bool = False) -> dict[str, Any]:
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            sc, ai = self._ensure_ai_locked(now)
+            ai["status"] = "generating"
+            ai["id"] = str(scene_id or "")
+            ai["idea"] = str(idea or "")[:160]
+            ai["source"] = str(source or "drawer")[:16]
+            ai["title"] = ""
+            ai["caption"] = ""
+            ai["prompt"] = ""
+            ai["path"] = ""
+            ai["error"] = ""
+            ai["ts"] = now
+            ai["expires_ts"] = 0.0
+            ai["used_today"] = int(ai.get("used_today") or 0) + 1
+            if auto:
+                ai["auto_used_today"] = int(ai.get("auto_used_today") or 0) + 1
+                ai["last_auto_ts"] = now
+            ai["last_ts"] = now
+            sc["last_event"] = "ai_generating"
+            sc["updated_ts"] = now
+            self.save()
+            return self._ai_snapshot_locked(now)
+
+    def finish_ai_scene(self, scene_id: str, path: str, title: str, caption: str, prompt: str = "",
+                        now: float | None = None, ttl_s: float = AI_SCENE_TTL_S) -> dict[str, Any] | None:
+        """写入生成成功的 AI 场景；若期间被清除/换了新 id，则忽略旧结果返回 None。"""
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            sc, ai = self._ensure_ai_locked(now)
+            if str(ai.get("id") or "") != str(scene_id or "") or ai.get("status") != "generating":
+                return None
+            ai["status"] = "ready"
+            ai["path"] = str(path or "")
+            ai["title"] = str(title or "")[:40]
+            ai["caption"] = str(caption or "")[:80]
+            ai["prompt"] = str(prompt or "")[:400]
+            ai["error"] = ""
+            ai["ts"] = now
+            ai["expires_ts"] = now + max(60.0, float(ttl_s or AI_SCENE_TTL_S))
+            ai["total"] = int(ai.get("total") or 0) + 1
+            ai["last_title"] = ai["title"]
+            ai["last_caption"] = ai["caption"]
+            ai["last_idea"] = str(ai.get("idea") or "")
+            ai["last_ts"] = now
+            sc["last_event"] = "ai_scene"
+            sc["updated_ts"] = now
+            self.save()
+            return self._ai_snapshot_locked(now)
+
+    def fail_ai_scene(self, scene_id: str, error: str, now: float | None = None) -> dict[str, Any]:
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            sc, ai = self._ensure_ai_locked(now)
+            if str(ai.get("id") or "") == str(scene_id or "") and ai.get("status") == "generating":
+                ai["status"] = "error"
+                ai["error"] = str(error or "AI 场景生成失败")[:120]
+                ai["path"] = ""
+                ai["expires_ts"] = 0.0
+                # 失败的尝试不占每日额度
+                if int(ai.get("used_today") or 0) > 0:
+                    ai["used_today"] = int(ai["used_today"]) - 1
+                if str(ai.get("source") or "") == "auto" and int(ai.get("auto_used_today") or 0) > 0:
+                    ai["auto_used_today"] = int(ai["auto_used_today"]) - 1
+                sc["last_event"] = "ai_scene_error"
+                sc["updated_ts"] = now
+                self.save()
+            return self._ai_snapshot_locked(now)
+
+    def clear_ai_scene(self, now: float | None = None) -> dict[str, Any]:
+        """关闭 AI 场景覆盖，回到本地季节主题；保留配额计数。"""
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            sc, ai = self._ensure_ai_locked(now)
+            ai["status"] = "idle"
+            ai["id"] = ""
+            ai["path"] = ""
+            ai["title"] = ""
+            ai["caption"] = ""
+            ai["prompt"] = ""
+            ai["error"] = ""
+            ai["expires_ts"] = 0.0
+            ai["ts"] = now
+            sc["last_event"] = "ai_scene_clear"
+            sc["updated_ts"] = now
+            self.save()
+            return self._ai_snapshot_locked(now)
 
     def set_scene_theme(self, theme: str, now: float | None = None) -> dict[str, Any] | None:
         """设置手动主题（auto/空 表示跟随真实时间）；非法值返回 None 且不改状态。"""
@@ -1638,7 +1853,7 @@ class PetState:
                 sc["updated_ts"] = now
                 self.save()
 
-    def ui_snapshot(self, board_device_id: str = "") -> dict[str, Any]:
+    def ui_snapshot(self, board_device_id: str = "", ai_caps: dict[str, Any] | None = None) -> dict[str, Any]:
         with self.lock:
             self.tick(time.time(), persist=False)
             d = self.data
@@ -1697,6 +1912,6 @@ class PetState:
                 "schedule_count": sum(1 for s in d.get("schedules", []) if s.get("enabled", True)),
                 "custom_tools": [self.public_tool(t) for t in d.get("custom_tools", [])],
                 "tool_count": len(d.get("custom_tools", [])),
-                "scene": self.scene_snapshot(),
+                "scene": self.scene_snapshot(ai_caps=ai_caps),
                 "board_device_id": str(board_device_id or ""),
             }

@@ -175,10 +175,17 @@ SHEET_HEADER_H, SHEET_PAD_BOTTOM = 72, 14
 SHEET_ROW_H, SHEET_ROW_GAP = 56, 8
 SHEET_TILE_H, SHEET_TILE_GAP = 58, 8
 SHEET_KINDS = ("feed", "play", "train", "sleep", "more", "social", "delegate", "inbox", "dossier", "ai", "remote",
-               "diary", "achv", "report")
+               "diary", "achv", "report", "aiscene")
 SHEET_ACCENTS = {
     "feed": "amber", "play": "green", "train": "purple", "sleep": "sky",
     "more": "mint", "social": "orange", "delegate": "sky", "inbox": "amber", "dossier": "mint", "ai": "mint", "remote": "sky",
+    "aiscene": "purple",
+}
+# 3.7 云端 AI 场景导演抽屉预设（标题, 给云端导演的画面描述）
+AI_SCENE_PRESETS = {
+    "aiscene_preset_snow": ("雪夜小木屋", "大雪后的松林里有一间亮着暖灯的小木屋，我裹着围巾在雪地里打滚"),
+    "aiscene_preset_spring": ("樱花树下野餐", "春天樱花树下铺着野餐垫，花瓣飘落，我抱着松果开心地野餐"),
+    "aiscene_preset_night": ("夏夜萤火虫", "清凉的夏夜小溪边，萤火虫一闪一闪，我追着光点跑"),
 }
 
 
@@ -213,7 +220,7 @@ MAX_SCHEDULES = 20
 MAX_CUSTOM_TOOLS = 16
 CAPTURE_DIR = "/root/devicebridge/pet/captures"
 BRIDGE_PREVIEW_PATH = "/tmp/pineapet_peer_preview.jpg"
-APP_VERSION = "3.6.0"
+APP_VERSION = "3.7.0"
 TOOL_FALLBACK_CHIPS = ("终端命令", "文件读写", "进程管理", "系统信息", "本机拍照", "云端识图", "语音朗读", "补光灯")
 
 PET_HIT_RECT = (142, 76, 356, 204)
@@ -224,8 +231,9 @@ CALL_RECT_HANG = (236, 380, 168, 58)
 CALL_RECT_MUTE = (56, 380, 152, 58)
 
 
-def describe_schedule_local(s: dict, now: float | None = None) -> str:
-    """与后台 describe_schedule 对齐的卡片副标题（紧凑版，适合 14px 单行）。"""
+def describe_schedule_local(s: dict, now: float | None = None, with_last: bool = True) -> str:
+    """与后台 describe_schedule 对齐的卡片副标题（紧凑版，适合 12px 单行）。
+    with_last=False 只返回计划/下次时间：任务页把「上次结果」单独画成第三行（小字可读）。"""
     now = time.time() if now is None else float(now)
     kind = str(s.get("kind") or "daily")
     nxt = float(s.get("next_ts") or 0)
@@ -242,6 +250,8 @@ def describe_schedule_local(s: dict, now: float | None = None) -> str:
             base = f"约 {left // 60} 分钟后一次 · {nxt_txt}"
     if not bool(s.get("enabled", True)):
         return "已暂停 · " + base
+    if not with_last:
+        return base
     last_ts = float(s.get("last_ts") or 0)
     last_ok = s.get("last_ok")
     if last_ts > 0:
@@ -1570,6 +1580,11 @@ class PetApp:
         # 3.6 动态场景互动特效（雪人堆建/打雪仗/追花瓣/扑萤火虫/扫落叶），与 care 粒子分开管理
         self.scene_fx = None
         self._pending_play_scene = ""
+        # 3.7 云端 AI 场景：整幅场景图缓存（按 path 切换，失败 4 秒后再试）
+        self._ai_scene_img = None
+        self._ai_scene_img_key = ""
+        self._ai_scene_img_tried_path = ""
+        self._ai_scene_img_tried_ts = 0.0
 
         # ---- 3.4 主动生活：宠物自己决定动作/说话，前台只负责演出来
         self.life = {"act": "", "face": "", "until": 0.0, "reason": ""}
@@ -1597,6 +1612,7 @@ class PetApp:
         self.tools_page = 0
         self.sched_page = 0
         self.builtin_tools = []
+        self.external_tools = []
         self.live_cam = None
         self.live_frame = None
         self.live_err = ""
@@ -1798,6 +1814,9 @@ class PetApp:
             return
         action = str(evt.get("action") or "")
         now = time.monotonic()
+        if action in ("ai_generating", "ai_scene", "ai_scene_error", "ai_scene_clear"):
+            self._handle_ai_scene_event(evt, action, now)
+            return
         if action == "theme":
             theme = str(evt.get("theme") or "").strip().lower()
             override = str(evt.get("override") if evt.get("override") is not None else theme)
@@ -1848,6 +1867,62 @@ class PetApp:
             text = str(evt.get("text") or "")
             if text:
                 self.set_dialog("场景互动", text, text[:40])
+
+    def _handle_ai_scene_event(self, evt, action, now):
+        """3.7 云端 AI 场景事件：绘制中 / 完成 / 失败回退 / 收起回本地季节主题。"""
+        if not isinstance(self.pet, dict):
+            return
+        full = evt.get("scene") if isinstance(evt.get("scene"), dict) else None
+        if full:
+            self.pet["scene"] = dict(full)
+            self._reset_ai_scene_cache()
+        if action == "ai_generating":
+            self._patch_scene_ai({
+                "status": "generating", "active": False, "id": str(evt.get("id") or ""),
+                "idea": str(evt.get("idea") or ""), "source": str(evt.get("source") or ""),
+                "title": "", "caption": "", "path": "", "error": "", "expires_ts": 0.0,
+            })
+            text = str(evt.get("text") or "正在用云端 AI 画新场景…")
+            self.set_dialog("AI 场景导演", text, "正在画新场景…")
+            self.bubble = "正在画新场景…"
+            self.bubble_until = now + 6.0
+        elif action == "ai_scene":
+            path = str(evt.get("path") or "")
+            title = str(evt.get("title") or "AI 场景")
+            caption = str(evt.get("caption") or "")
+            try:
+                ts = float(evt.get("ts") or time.time())
+            except (TypeError, ValueError):
+                ts = time.time()
+            try:
+                exp = float(evt.get("expires_ts") or (ts + 5400.0))
+            except (TypeError, ValueError):
+                exp = ts + 5400.0
+            if exp <= time.time():
+                exp = time.time() + 5400.0
+            self._patch_scene_ai({
+                "status": "ready", "active": True, "id": str(evt.get("id") or ""), "path": path,
+                "title": title, "caption": caption, "ts": ts, "expires_ts": exp, "error": "",
+                "source": str(evt.get("source") or ""), "director": str(evt.get("director") or "local"),
+            })
+            self._spawn_anim("star", 8)
+            text = caption or f"「{title}」画好啦！"
+            self.set_dialog(f"AI 场景 · {title}", text, caption[:40] if caption else title)
+            self.bubble = (caption or f"「{title}」画好啦！")[:46]
+            self.bubble_until = now + 5.5
+        elif action == "ai_scene_error":
+            err = str(evt.get("text") or "云端 AI 场景没画成")
+            self._patch_scene_ai({"status": "error", "active": False, "path": "", "error": err, "expires_ts": 0.0})
+            self._reset_ai_scene_cache()
+            self.set_dialog("AI 场景没画成", f"{err[:100]}\n已自动回到本地季节画面，可以再试一次～", "这次没画成呢…")
+            self.bubble = "这次没画成，先看本地季节场景吧～"
+            self.bubble_until = now + 4.5
+        elif action == "ai_scene_clear":
+            self._patch_scene_ai({"status": "idle", "active": False, "path": "", "title": "", "caption": "", "expires_ts": 0.0})
+            self._reset_ai_scene_cache()
+            if not evt.get("silent"):
+                text = str(evt.get("text") or "回到本地季节场景啦～")
+                self.set_dialog("场景切换", text, "回到本地季节画面")
 
     def _apply_effect(self, effect, reply_text=""):
         if not isinstance(effect, dict):
@@ -2168,8 +2243,8 @@ class PetApp:
             self._ai_setup = None
             if configured:
                 model_name = ai.get("model") or "AI 模型"
-                self.set_dialog("AI 助手已连接", f"已切换到「{model_name}」，现在可以自然对话、看图识物和调用工具啦。", "我变聪明啦！")
-                self._push_chat("pet", f"AI 助手已连接：{model_name}，保存后已立刻生效。", title="AI 设置")
+                self.set_dialog("云端模型已连接", f"已切换到「{model_name}」，现在可以自然对话、看图识物和调用工具啦。", "我变聪明啦！")
+                self._push_chat("pet", f"云端模型已连接：{model_name}，保存后已立刻生效。", title="AI 设置")
         elif et == "remote_changed":
             snap = evt.get("remote") if isinstance(evt.get("remote"), dict) else None
             if snap:
@@ -2220,8 +2295,9 @@ class PetApp:
                 self._play_pcm_async(str(pcm), int(audio.get("rate") or 48000), int(audio.get("channels") or 1))
             return
 
-        if result.get("pending"):
-            self.pending = result["pending"]
+        pend = result.get("pending")
+        if isinstance(pend, list):
+            self.pending = pend
         if label == "已读好友消息":
             if isinstance(result.get("pet"), dict):
                 self.pet = result["pet"]
@@ -2350,6 +2426,8 @@ class PetApp:
             self.builtin_tools = result["builtin"]
         if isinstance(result.get("tools"), list):
             self.pet["custom_tools"] = result["tools"]
+        if isinstance(result.get("external_tools"), list):
+            self.external_tools = result["external_tools"]
         if isinstance(result.get("schedules"), list):
             self.pet["schedules"] = result["schedules"]
 
@@ -2530,7 +2608,7 @@ class PetApp:
                 row("del_joke", "让对端讲个笑话", "对端灵宠讲一个简短的笑话", "play", "amber", "轻任务", "ok"),
                 row("del_cheer", "求一句鼓励", "让对端夸夸你，给今天加加油", "heart", "pink", "轻任务", "ok"),
             ]
-            sub = f"委派给对端 {peer} · 对端只读执行并向你汇报"
+            sub = f"委派给对端 {peer} · 仅白名单只读工具 · 写操作默认拒绝"
             return self._sheet_rows_model(kind, "委派对端", sub, specs)
 
         if kind == "more":
@@ -2538,7 +2616,7 @@ class PetApp:
             ai_ok = bool(ai.get("configured"))
             ai_setup = self._ai_setup if isinstance(self._ai_setup, dict) else None
             ai_active = bool(ai_setup and ai_setup.get("active") and float(ai_setup.get("deadline") or 0) > time.monotonic())
-            ai_tag = "待扫码" if ai_active else ("已连接" if ai_ok else "待配置")
+            ai_tag = "待扫码" if ai_active else ("云端已连" if ai_ok else "本地规则")
             remote = self.remote_info or {}
             remote_cfg = bool(remote.get("configured") or remote.get("server"))
             remote_online = bool(remote.get("online"))
@@ -2549,18 +2627,28 @@ class PetApp:
             remote_tag = "待扫码" if remote_active else ("已注册" if remote_online else ("重试中" if remote_cfg else "未配置"))
             rows = [
                 row("t_call", "AI 通话", "实时语音对话 · 能打断 · 边聊边动手", "call", "mint",
-                    "已配置" if ai_ok else "待配置", "ok" if ai_ok else "warn", primary=ai_ok),
-                row("t_ai", "AI 设置", "扫码配 API Key 与模型 · 即扫即用", "ai", "mint",
+                    "已配置" if ai_ok else "本地规则", "ok" if ai_ok else "warn", primary=ai_ok),
+                row("t_ai", "AI 设置", "云端模型 Key 扫码配对 · 仅存本板", "ai", "mint",
                     ai_tag, "ok" if ai_ok or ai_active else "warn", primary=not ai_ok),
                 row("t_remote", "远端配置", "远端域名/IP · 设备 ID 与名称服务器端唯一", "remote", "sky",
                     remote_tag, "ok" if remote_online or remote_active else "warn", primary=False),
             ]
+            scene_ai = self._scene_ai()
+            if self._ai_scene_active():
+                ai_scene_desc = "展示中 · 换一张"
+            elif str(scene_ai.get("status") or "") == "generating":
+                ai_scene_desc = "云端绘制中…"
+            elif str(scene_ai.get("status") or "") == "error":
+                ai_scene_desc = "上次失败 · 重试"
+            else:
+                ai_scene_desc = "云端导演画面"
             tiles = [
                 {"id": "t_photo", "title": "拍照", "desc": "本机拍一张", "icon": "photo", "accent": "sky"},
                 {"id": "t_vision", "title": "识图", "desc": "云端看图", "icon": "vision", "accent": "mint"},
                 {"id": "t_social", "title": "串门社交", "desc": "串门 · 送礼", "icon": "social", "accent": "orange"},
                 {"id": "t_inbox", "title": "好友来信", "desc": f"未读 {unread} 条" if unread > 0 else "暂无未读", "icon": "mail", "accent": "amber"},
                 {"id": "t_delegate", "title": "委派对端", "desc": "让对端帮忙", "icon": "delegate", "accent": "purple"},
+                {"id": "t_aiscene", "title": "AI 场景", "desc": ai_scene_desc, "icon": "ai", "accent": "purple"},
                 {"id": "t_speak", "title": "朗读", "desc": "念最近一句", "icon": "speak", "accent": "mint"},
                 {"id": "t_exit", "title": "退出应用", "desc": "回到桌面", "icon": "exit", "accent": "red"},
             ]
@@ -2574,7 +2662,60 @@ class PetApp:
             tile_start_y = panel[1] + SHEET_HEADER_H + rows_h
             for tile, rect in zip(tiles, sheet_tile_rects(tile_start_y - SHEET_HEADER_H, len(tiles), cols=tile_cols)):
                 tile["rect"] = rect
-            return self._sheet_base_model(kind, "更多操作", "AI 通话、远端配置、拍照、识图、社交、委派、来信和 AI 设置都在这里；退出应用也在这里", panel, rows=rows, tiles=tiles)
+            return self._sheet_base_model(kind, "更多操作", "AI 通话、AI 场景、远端配置、拍照、识图、社交、委派、来信和 AI 设置都在这里；退出应用也在这里", panel, rows=rows, tiles=tiles)
+
+        if kind == "aiscene":
+            ai_state = self._scene_ai()
+            ai = self.ai_info or {}
+            configured = bool(ai.get("configured"))
+            image_model = str(ai.get("image_model") or "")
+            ready = configured and bool(image_model)
+            status = str(ai_state.get("status") or "idle")
+            active = self._ai_scene_active()
+            try:
+                remaining = int(ai_state.get("remaining") if ai_state.get("remaining") is not None else 10)
+            except (TypeError, ValueError):
+                remaining = 10
+            try:
+                daily_cap = int(ai_state.get("daily_cap") or 10)
+            except (TypeError, ValueError):
+                daily_cap = 10
+            if not configured:
+                sub = "先在「AI 设置」配置个人 API Key，才能使用云端 AI 场景"
+            elif not image_model:
+                sub = "已连接对话模型，但还没填生图模型 · 去 AI 设置补上即可"
+            elif status == "generating":
+                sub = f"云端导演正在画「{str(ai_state.get('idea') or '新场景')[:12]}」… 今日剩余 {remaining} 次"
+            elif active:
+                mins = max(1, int(ai_state.get("remaining_s") or 0) // 60)
+                sub = f"展示中「{str(ai_state.get('title') or 'AI 场景')[:12]}」· 约 {mins} 分钟后回本地季节 · 还剩 {remaining} 次"
+            elif status == "error" and ai_state.get("error"):
+                sub = f"上次失败：{str(ai_state.get('error'))[:24]} · 今日还剩 {remaining}/{daily_cap} 次"
+            else:
+                sub = f"选个灵感或即兴一张 · 云端导演实时生成整幅场景 · 今日还剩 {remaining}/{daily_cap} 次"
+            specs = []
+            if not ready:
+                specs.append(row("aiscene_ai_settings", "去 AI 设置", "配置 API Key 与生图模型（如 seedream-3.0 / gpt-image-1）", "ai", "mint",
+                                 "未配置" if not configured else "缺生图模型", "warn", primary=True))
+                specs.append(row("aiscene_close", "先不用 AI 场景", "继续使用本地四季动态场景", "info", "sky", "返回", "dim"))
+            else:
+                if status == "generating":
+                    specs.append(row("aiscene_busy", "正在绘制…", "云端 AI 正在导演画面，稍等几秒会自动出现", "ai", "purple", "绘制中", "warn", primary=True))
+                else:
+                    specs.append(row("aiscene_random", "AI 即兴来一张", "按当前季节和我的心情，让云端导演自由发挥", "ai", "purple",
+                                     f"剩 {remaining} 次", "ok" if remaining > 0 else "warn", primary=True))
+                specs.append(row("aiscene_preset_snow", "雪夜小木屋", "大雪松林、暖灯木屋，我在雪地里打滚", "play", "sky", "冬夜", "ok"))
+                specs.append(row("aiscene_preset_spring", "樱花树下野餐", "春日花瓣雨，我抱着松果在树下野餐", "heart", "pink", "春日", "ok"))
+                specs.append(row("aiscene_preset_night", "夏夜萤火虫", "清凉夏夜，小溪边追着萤火虫跑", "vision", "green", "夏夜", "ok"))
+                specs.append(row("aiscene_clear", "收起 AI 场景" if (active or status == "generating") else "关闭",
+                                 "回到本地季节主题画面", "power", "red",
+                                 "展示中" if active else ("绘制中" if status == "generating" else "关闭"),
+                                 "warn" if (active or status == "generating") else "dim"))
+            rows_h = len(specs) * SHEET_ROW_H + max(0, len(specs) - 1) * SHEET_ROW_GAP
+            panel = sheet_panel_rect(SHEET_HEADER_H + rows_h + SHEET_PAD_BOTTOM)
+            for item, rect in zip(specs, sheet_row_rects(panel[1], len(specs))):
+                item["rect"] = rect
+            return self._sheet_base_model(kind, "AI 场景导演", sub, panel, rows=specs)
 
         if kind == "ai":
             panel = (SHEET_X, 60, SHEET_W, 414)
@@ -2584,21 +2725,22 @@ class PetApp:
             active = bool(ai_setup and ai_setup.get("active") and float(ai_setup.get("deadline") or 0) > time.monotonic())
             expired = bool(ai_setup and not active)
             model_name = str(ai.get("model") or "MiniCPM5-1B")[:22]
+            image_model = str(ai.get("image_model") or "")
             if active:
                 sub = "一次性二维码 · 5 分钟内有效 · 关闭抽屉即取消"
             elif configured:
-                sub = f"已连接 · {model_name} · 可重新生成二维码更换 Key"
+                sub = f"对话 {model_name} · 生图 {image_model[:14] if image_model else '未配'} · 可换 Key"
             elif expired:
                 sub = "二维码已过期 · 请重新生成"
             else:
-                sub = "手机扫码配置 API Key 与模型，保存后立即生效"
+                sub = "未配置 Key：仅本地规则模式（离线可用）· 扫码后切换云端模型"
             specs = [
                 row("ai_begin", "重新生成二维码" if (configured or active) else "生成配对二维码",
                     "更换 API Key 或模型 · 5 分钟内有效" if configured else "手机扫码填写 · 5 分钟内有效",
                     "qr", "mint",
-                    "已连接" if configured and not active else ("待扫码" if active else ("已过期" if expired else "未配置")),
+                    "云端已连" if configured and not active else ("待扫码" if active else ("已过期" if expired else "未配置")),
                     "ok" if configured or active else "warn", primary=not configured and not active),
-                row("ai_clear", "清除 API Key", "删除本机 Key · 对话回到本地模式" if configured else "当前未配置 API Key",
+                row("ai_clear", "清除 API Key", "删除本机 Key · 回到仅本地规则模式" if configured else "当前未配置 API Key",
                     "power", "red", "已配置" if configured else "无", "dim", primary=False),
             ]
             r1 = (SHEET_X + 16, panel[1] + 268, SHEET_W - 32, SHEET_ROW_H)
@@ -2773,7 +2915,7 @@ class PetApp:
             if isinstance(result.get("ai"), dict):
                 self.ai_info = dict(result["ai"])
             self._ai_setup = None
-            self.set_dialog("AI 设置", str(result.get("reply") or "已清除本机 AI Key。")[:140], "已回到本地模式")
+            self.set_dialog("AI 设置", str(result.get("reply") or "已清除本机 AI Key。")[:140], "仅本地规则模式")
 
     def _quiet_cancel_remote_setup(self, expected_code=""):
         try:
@@ -3065,6 +3207,32 @@ class PetApp:
         if rid == "inbox_read_all":
             self._close_sheet()
             self._read_inbox()
+            return
+        if rid == "t_aiscene":
+            self._leave_ai_sheet()
+            self._leave_remote_sheet()
+            self.sheet = {"kind": "aiscene"}
+            return
+        if rid == "aiscene_ai_settings":
+            self._open_ai_sheet()
+            return
+        if rid == "aiscene_close":
+            self._close_sheet()
+            return
+        if rid == "aiscene_busy":
+            return
+        if rid == "aiscene_random":
+            self._close_sheet()
+            self.execute_intent({"kind": "scene", "action": "ai_scene", "idea": "", "source": "drawer"})
+            return
+        if rid in AI_SCENE_PRESETS:
+            _title, idea = AI_SCENE_PRESETS[rid]
+            self._close_sheet()
+            self.execute_intent({"kind": "scene", "action": "ai_scene", "idea": idea, "source": "drawer"})
+            return
+        if rid == "aiscene_clear":
+            self._close_sheet()
+            self.execute_intent({"kind": "scene", "action": "clear_ai"})
             return
         self._close_sheet()
         if rid == "t_call":
@@ -3514,6 +3682,19 @@ class PetApp:
             def _job():
                 return self.client.pet_action(body, timeout=20.0)
             self._worker_call("跨板串门/社交", _job)
+            return
+
+        if kind == "scene":
+            action = str(intent.get("action") or "status")
+            body = {"op": "scene", "action": action, "ui_pid": os.getpid()}
+            if intent.get("idea"):
+                body["idea"] = str(intent.get("idea"))
+            if intent.get("source"):
+                body["source"] = str(intent.get("source"))
+
+            def _job():
+                return self.client.pet_action(body, timeout=12.0)
+            self._worker_call("场景控制", _job)
             return
 
         if kind == "delegate":
@@ -4280,6 +4461,79 @@ class PetApp:
         sc = self.pet.get("scene") if isinstance(self.pet, dict) else None
         return sc if isinstance(sc, dict) else {}
 
+    def _scene_ai(self):
+        ai = self._scene_state().get("ai")
+        return ai if isinstance(ai, dict) else {}
+
+    def _ai_scene_active(self):
+        """当前是否有可展示的云端 AI 场景（状态 ready + 路径 + 未过期）。"""
+        ai = self._scene_ai()
+        if str(ai.get("status") or "") != "ready":
+            return False
+        path = str(ai.get("path") or "")
+        if not path:
+            return False
+        try:
+            exp = float(ai.get("expires_ts") or 0)
+        except (TypeError, ValueError):
+            exp = 0.0
+        return not (exp > 0 and time.time() >= exp)
+
+    def _ai_scene_image(self):
+        """按 path 懒加载整幅 AI 场景图为 612×340；加载失败/过期返回 None（自动回退本地季节主题）。"""
+        if not self._ai_scene_active() or M_IMG is None:
+            return None
+        path = str(self._scene_ai().get("path") or "")
+        if not path:
+            return None
+        if self._ai_scene_img_key == path and self._ai_scene_img is not None:
+            return self._ai_scene_img
+        now = time.monotonic()
+        if self._ai_scene_img_tried_path == path and (now - self._ai_scene_img_tried_ts) < 4.0:
+            return None
+        self._ai_scene_img_tried_path = path
+        self._ai_scene_img_tried_ts = now
+        try:
+            img = M_IMG.load(path)
+            if img is None:
+                raise ValueError("load failed")
+            sw, sh = int(RECTS["stage"][2]), int(RECTS["stage"][3])
+            try:
+                img = img.resize(sw, sh)
+            except Exception:
+                pass
+            self._ai_scene_img = img
+            self._ai_scene_img_key = path
+            return img
+        except Exception:
+            self._ai_scene_img = None
+            self._ai_scene_img_key = ""
+            return None
+
+    def _reset_ai_scene_cache(self):
+        self._ai_scene_img = None
+        self._ai_scene_img_key = ""
+        self._ai_scene_img_tried_path = ""
+        self._ai_scene_img_tried_ts = 0.0
+
+    def _patch_scene_ai(self, patch):
+        """把 scene 事件里的 AI 场景字段写回本地快照（同时更新 scene 主题等）。"""
+        if not isinstance(self.pet, dict):
+            return
+        sc = self.pet.get("scene")
+        if not isinstance(sc, dict):
+            sc = {}
+            self.pet["scene"] = sc
+        ai = sc.get("ai")
+        if not isinstance(ai, dict):
+            ai = {}
+            sc["ai"] = ai
+        old_path = str(ai.get("path") or "")
+        ai.update(patch or {})
+        new_path = str(ai.get("path") or "")
+        if new_path != old_path:
+            self._reset_ai_scene_cache()
+
     def _scene_theme(self, ts=None):
         return resolve_scene_theme(self._scene_state().get("theme_override"), ts)
 
@@ -4348,6 +4602,8 @@ class PetApp:
             round(float(self.pet.get("xp_ratio") or 0), 4),
             bool(self.pet.get("resting")), int(self.pet.get("form") or 1),
             self._scene_theme(),
+            str(self._scene_ai().get("status") or ""), self._ai_scene_active(),
+            str(self._scene_ai().get("path") or ""),
             int(self.pet.get("friend_count") or 0), str(self.pet.get("top_skill")),
             str(self.pet.get("next_stage")), str(self.pet.get("mood_label")),
             bool(self.connected), bool(self.bridge.get("link_online")),
@@ -4523,16 +4779,18 @@ class PetApp:
         cx += 50
         draw_text(dst, cx, 15, stage_name, p["amber"], "pet14")
 
-        # 右侧：松果币 + 链路状态（右对齐，和左侧信息拉开呼吸感）
+        # 右侧：松果币 + 跨板链路状态（右对齐，和左侧信息拉开呼吸感）
+        # 这里只表示「跨板/对端链路」：在线=至少一个对端可达；单机=对端未配置或不可达；连接中=本机后台 Agent 尚未连上。
+        # 云端模型是否已配置由「更多 → AI 设置」单独显示（云端模型已连接 / 未配置走本地规则），两者不再混用同一个词。
         link_ok = bool(self.bridge.get("link_online"))
         if not self.connected:
             dot_c, link_s = p["amber"], "连接中"
         elif link_ok:
-            dot_c, link_s = p["green"], "在线"
+            dot_c, link_s = p["green"], "跨板在线"
         else:
-            dot_c, link_s = p["dim"], "单机"
-        lx = x + w - 10 - 68
-        draw_pill(dst, lx, 11, 68, 26, link_s, p["muted"], p["panel_dark"], p["border_soft"], dot_col=dot_c, font="pet12")
+            dot_c, link_s = p["dim"], "未连跨板"
+        lx = x + w - 10 - 78
+        draw_pill(dst, lx, 11, 78, 26, link_s, p["muted"], p["panel_dark"], p["border_soft"], dot_col=dot_c, font="pet12")
         nuts = int(self.pet.get("nuts") or 0)
         nx = lx - 8 - 76
         draw_pill(dst, nx, 11, 76, 26, str(nuts)[:6], p["cream"], p["panel_dark"], p["border_soft"], icon="feed", icon_col=p["amber"], font="pet12")
@@ -4555,6 +4813,13 @@ class PetApp:
         if stage_bg is not None:
             try:
                 dst.draw_image(sx, sy, stage_bg)
+            except Exception:
+                pass
+        # 3.7 云端 AI 场景：整幅图（含宠物与天气）覆盖舞台底图；加载失败/过期/收起时自动露出上面的本地季节底图
+        ai_img = self._ai_scene_image()
+        if ai_img is not None:
+            try:
+                dst.draw_image(sx, sy, ai_img)
             except Exception:
                 pass
         # 经验细线贴在舞台底缘内侧（3px 高），不再占状态条位置
@@ -4971,7 +5236,7 @@ class PetApp:
                 chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["mint"], 0.22))
                 dst.draw_circle(int(ccx), int(ccy), 34, chip, -1)
                 draw_icon(dst, "check", ccx, ccy, p["mint"], chip)
-                draw_center(dst, qx + qs // 2, qy + 122, "AI 已连接", p["mint"], "pet18")
+                draw_center(dst, qx + qs // 2, qy + 122, "云端模型已连接", p["mint"], "pet18")
                 draw_center(dst, qx + qs // 2, qy + 150, "可随时对话与调用工具", p["muted"], "pet12")
             elif expired:
                 chip = pal_color(mix_rgb(PALETTE_RGB["panel2"], PALETTE_RGB["amber"], 0.18))
@@ -4989,11 +5254,11 @@ class PetApp:
         if active:
             status_text, status_col, status_rgb = "等待扫码", p["mint"], PALETTE_RGB["mint"]
         elif configured:
-            status_text, status_col, status_rgb = "已连接", p["mint"], PALETTE_RGB["mint"]
+            status_text, status_col, status_rgb = "云端已连接", p["mint"], PALETTE_RGB["mint"]
         elif expired:
             status_text, status_col, status_rgb = "二维码已过期", p["amber"], PALETTE_RGB["amber"]
         else:
-            status_text, status_col, status_rgb = "未配置", p["amber"], PALETTE_RGB["amber"]
+            status_text, status_col, status_rgb = "仅本地规则", p["amber"], PALETTE_RGB["amber"]
         sw = max(72, int(text_width(status_text, "pet12")) + 34)
         draw_pill(dst, rx, qy + 2, sw, 28, status_text, status_col,
                   pal_color(mix_rgb(PALETTE_RGB["panel_dark"], status_rgb, 0.14)), status_col,
@@ -5015,7 +5280,7 @@ class PetApp:
             ]
         elif configured:
             lines = [
-                ("AI 助手已连接，可直接对话", p["mint"], "pet14"),
+                ("云端模型已连接，可直接对话", p["mint"], "pet14"),
                 ("支持自然语言、看图与调用工具", p["muted"], "pet12"),
                 ("换 Key 或模型点下方重新生成", p["muted"], "pet12"),
             ]
@@ -5028,8 +5293,8 @@ class PetApp:
         else:
             lines = [
                 ("点下方「生成配对二维码」", p["text"], "pet14"),
-                ("手机扫码填写 API Key 与模型", p["muted"], "pet12"),
-                ("保存前会先发一次真实请求验证", p["muted"], "pet12"),
+                ("未配置时：仅本地规则模式（离线可用）", p["muted"], "pet12"),
+                ("云端模型需扫码填 Key 后才启用", p["muted"], "pet12"),
             ]
         for idx, (txt, col, font) in enumerate(lines):
             draw_text(dst, rx, qy + 92 + idx * 22, wrap_lines(txt, rw, font=font, max_lines=1)[0], col, font)
@@ -5048,7 +5313,7 @@ class PetApp:
         elif expired:
             draw_text(dst, rx, qy + 158, "关闭抽屉再打开也会作废旧码", p["dim"], "pet12")
         else:
-            draw_text(dst, rx, qy + 158, "配对成功前，对话仍走本地反射", p["dim"], "pet12")
+            draw_text(dst, rx, qy + 158, "未配对时：仅本地规则模式（离线可用）", p["dim"], "pet12")
 
         pr = model.get("probe_rect")
         if pr:
@@ -5434,9 +5699,36 @@ class PetApp:
                 dst.draw_circle(xi + 2, yi - 1, 2, cols[(i + 1) % 4], -1)
                 dst.draw_line(xi - 2, yi + 1, xi + 3, yi + 1, pal_color((150, 92, 40)), 1)
 
+    def _render_float_particles(self, dst, p, now):
+        """动态粒子层（照顾/升级/场景互动产生的星星、松果、爱心），AI 场景覆盖时也保留。"""
+        for pt in self.particles:
+            age = (now - pt["born"]) / float(pt["life"])
+            if age < 0 or age > 1:
+                continue
+            px = int(pt["x"] + pt["vx"] * (now - pt["born"]))
+            py = int(pt["y"] + pt["vy"] * (now - pt["born"]) + 26.0 * (now - pt["born"]) ** 2)
+            sz = max(1, int(3 * (1.0 - age * 0.5)))
+            if pt["kind"] == "nut":
+                dst.draw_circle(px, py, sz + 1, p["amber"], -1)
+                dst.draw_circle(px - 1, py - 1, max(1, sz - 2), p["gold"], -1)
+            elif pt["kind"] == "star":
+                dst.draw_circle(px, py, sz, p["gold"], -1)
+                dst.draw_circle(px, py, max(1, sz - 2), p["cream"], -1)
+            elif pt["kind"] == "heart":
+                dst.draw_circle(px - 2, py - 1, sz + 1, p["pink"], -1)
+                dst.draw_circle(px + 2, py - 1, sz + 1, p["pink"], -1)
+            else:
+                dst.draw_circle(px, py, sz, p["mint"], -1)
+
     def _render_stage_live(self, dst, p, t):
-        """舞台动态层：按当前季节×时段主题取精灵插画 + 动态雪人 + 互动特效 + 季节粒子 + 生活动作。"""
+        """舞台动态层：按当前季节×时段主题取精灵插画 + 动态雪人 + 互动特效 + 季节粒子 + 生活动作。
+
+        3.7：云端 AI 场景激活时，整幅画面已在底板层绘制（含宠物与天气），这里只叠加动态粒子。
+        """
         now = time.monotonic()
+        if self._ai_scene_image() is not None:
+            self._render_float_particles(dst, p, now)
+            return
         form = max(1, min(4, int(self.pet.get("form") or 1)))
         theme = self._scene_theme()
         face = self._scene_face(t)
@@ -5472,24 +5764,7 @@ class PetApp:
             self._render_snowman(dst, t)
         self._render_scene_fx(dst, t)
         self._render_scene_weather(dst, p, t, theme)
-        for pt in self.particles:
-            age = (now - pt["born"]) / float(pt["life"])
-            if age < 0 or age > 1:
-                continue
-            px = int(pt["x"] + pt["vx"] * (now - pt["born"]))
-            py = int(pt["y"] + pt["vy"] * (now - pt["born"]) + 26.0 * (now - pt["born"]) ** 2)
-            sz = max(1, int(3 * (1.0 - age * 0.5)))
-            if pt["kind"] == "nut":
-                dst.draw_circle(px, py, sz + 1, p["amber"], -1)
-                dst.draw_circle(px - 1, py - 1, max(1, sz - 2), p["gold"], -1)
-            elif pt["kind"] == "star":
-                dst.draw_circle(px, py, sz, p["gold"], -1)
-                dst.draw_circle(px, py, max(1, sz - 2), p["cream"], -1)
-            elif pt["kind"] == "heart":
-                dst.draw_circle(px - 2, py - 1, sz + 1, p["pink"], -1)
-                dst.draw_circle(px + 2, py - 1, sz + 1, p["pink"], -1)
-            else:
-                dst.draw_circle(px, py, sz, p["mint"], -1)
+        self._render_float_particles(dst, p, now)
 
     def _render_stage_badges(self, dst, p, now):
         """舞台浮层：左上状态胶囊 + 对话气泡（动态，不进入静态缓存）。"""
@@ -5517,6 +5792,12 @@ class PetApp:
             dx, dy, dw, dh = [int(v) for v in RECTS["dossier_btn"]]
             draw_pill(dst, dx, dy, dw, dh, "档案", p["muted"], p["panel_dark"], p["border_soft"], icon="info", icon_col=p["mint"], font="pet12")
 
+        # 3.7 顶栏中部 AI 场景状态胶囊：绘制中 / 展示中（有气泡时气泡会临时盖住它）
+        ai_status = str(self._scene_ai().get("status") or "")
+        if self.preview_img is None and ai_status == "generating":
+            draw_pill(dst, 232, 56, 144, 28, "AI 绘制中…", p["purple"], p["panel_dark"], p["purple"], icon="ai", icon_col=p["purple"], font="pet12")
+        elif self.preview_img is None and self._ai_scene_active():
+            draw_pill(dst, 250, 56, 108, 28, "AI 场景", p["purple"], p["panel_dark"], p["purple"], icon="ai", icon_col=p["purple"], font="pet12")
         if self.bubble and now < self.bubble_until:
             bx, by, bw, bh = 146, 62, 252, 38
             draw_card(dst, bx, by, bw, bh, 11, p["cream"], p["amber"], 1)
@@ -5743,6 +6024,9 @@ class PetApp:
         pages = max(1, (total + TOOLS_PAGE_SIZE - 1) // TOOLS_PAGE_SIZE)
         self.tools_page = max(0, min(int(self.tools_page or 0), pages - 1))
         draw_text(dst, 18, 54, f"我的工具 ({total}/{MAX_CUSTOM_TOOLS})", p["text"], "pet16")
+        ext_n = len(self.external_tools or [])
+        if ext_n:
+            draw_text(dst, 214, 57, f"· 外部工具 {ext_n} 个", p["mint"], "pet12")
 
         start = self._page_start(total, TOOLS_PAGE_SIZE, self.tools_page)
         shown = tools[start:start + TOOLS_PAGE_SIZE]
@@ -5818,8 +6102,19 @@ class PetApp:
             cy = 80 + i * 72
             enabled = bool(s.get("enabled", True))
             draw_shadow_card(dst, 14, cy, 552, 66, 12, p["panel"], p["border"], shadow=True, shadow_dy=2)
-            draw_text(dst, 26, cy + 9, str(s.get("title") or "提醒")[:12], p["text"] if enabled else p["muted"], "pet18")
-            draw_text(dst, 26, cy + 36, describe_schedule_local(s, now)[:34], p["muted"] if enabled else p["dim"], "pet14")
+            draw_text(dst, 26, cy + 5, str(s.get("title") or "提醒")[:12], p["text"] if enabled else p["muted"], "pet18")
+            # 第二行：计划/下次时间；第三行：上次执行结果（任务记录，正常巡检不进对话也能在这里看到）
+            draw_text(dst, 26, cy + 27, wrap_lines(describe_schedule_local(s, now, with_last=False), 366, font="pet12", max_lines=1)[0], p["muted"] if enabled else p["dim"], "pet12")
+            last_ts = float(s.get("last_ts") or 0)
+            last_res = " ".join(str(s.get("last_result") or "").split())
+            if last_ts > 0:
+                last_ok = s.get("last_ok")
+                tag = "成功" if last_ok is True else ("失败" if last_ok is False else "已响")
+                rec = f"上次 {time.strftime('%H:%M', time.localtime(last_ts))} {tag}"
+                if last_res:
+                    rec += f" · {last_res}"
+                rec_col = (p["mint"] if last_ok is True else p["amber"]) if enabled else p["dim"]
+                draw_text(dst, 26, cy + 45, wrap_lines(rec, 366, font="pet12", max_lines=1)[0], rec_col, "pet12")
             tx, ty, tw, th = 398, cy + 11, 86, 44
             if enabled:
                 draw_card(dst, tx, ty, tw, th, 10, pal_color((16, 52, 46)), p["mint"], 1)
@@ -5839,7 +6134,7 @@ class PetApp:
             draw_card(dst, rx, ry, rw, rh, 12, p["panel2"], p["border"])
             draw_center(dst, rx + rw // 2, ry + (rh - 16) // 2 - 2, label, p["sky"], "pet16")
         draw_text(dst, 18, 382, "语音说：「每天8点提醒我喝水」「10分钟后提醒我收衣服」", p["dim"], "pet12")
-        draw_text(dst, 18, 402, "到点后：后台 Agent 执行，结果写入任务行与对话（可朗读）", p["dim"], "pet12")
+        draw_text(dst, 18, 402, "到点后：正常只记任务行不刷对话；异常或需确认才进对话并提醒", p["dim"], "pet12")
 
     def _render_live_view(self, dst, p, t):
         vx, vy, vw, vh = [int(v) for v in RECTS["viewfinder"]]

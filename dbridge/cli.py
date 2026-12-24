@@ -163,7 +163,7 @@ def _build_ai_config(raw: dict[str, Any], device_id: str, peers: list[str]) -> d
         temperature = float(raw_ai.get("temperature", 0.7))
     except (TypeError, ValueError):
         temperature = 0.7
-    return {
+    out_cfg = {
         "enabled": bool(raw_ai.get("enabled", True)),
         "endpoint": str(raw_ai.get("endpoint") or "https://api.modelbest.cn/v1"),
         "model": str(raw_ai.get("model") or "MiniCPM5-1B"),
@@ -173,6 +173,11 @@ def _build_ai_config(raw: dict[str, Any], device_id: str, peers: list[str]) -> d
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    for key in ("image_model", "image_endpoint", "image_size", "scene_auto", "scene_daily_cap",
+                "scene_auto_cap", "scene_auto_gap_s", "scene_ttl_s"):
+        if raw_ai.get(key) is not None:
+            out_cfg[key] = raw_ai[key]
+    return out_cfg
 
 
 def _build_pet_config(raw: dict[str, Any], device_id: str) -> dict[str, Any]:
@@ -194,7 +199,8 @@ def _build_pet_config(raw: dict[str, Any], device_id: str) -> dict[str, Any]:
         "ai_enabled": bool(merged.get("ai_enabled", True)),
         "max_steps": int(merged.get("max_steps") or 4),
     }
-    for key in ("model", "vision_model", "tts_model", "tts_voice", "endpoint", "api_key_file", "state_file", "owner_budget_s"):
+    for key in ("model", "vision_model", "tts_model", "tts_voice", "endpoint", "api_key_file", "state_file", "owner_budget_s", "external_tools_file",
+                "image_model", "image_endpoint", "image_size", "scene_auto", "scene_daily_cap", "scene_auto_cap", "scene_auto_gap_s", "scene_ttl_s"):
         if key in merged and merged[key] is not None:
             cfg[key] = merged[key]
     return cfg
@@ -500,6 +506,14 @@ _AI_CONFIG_PRESERVE_KEYS = (
     "enabled",
     "endpoint",
     "model",
+    "image_model",
+    "image_endpoint",
+    "image_size",
+    "scene_auto",
+    "scene_daily_cap",
+    "scene_auto_cap",
+    "scene_auto_gap_s",
+    "scene_ttl_s",
     "system_prompt",
     "timeout_ms",
     "max_tokens",
@@ -900,6 +914,84 @@ def cmd_set_ai_key(args: argparse.Namespace) -> int:
         return 1
     print("AI Key 已配置。打开「设备桥」，点「AI互聊」或按住麦克风说：问对端AI：你好。")
     return 0
+
+
+def _cmd_ext_tool_local(file_path: str | None, action: str, spec_json: str | None, name: str | None,
+                        enabled: str | None, args_json: str | None) -> int:
+    from .pet_ext import ExternalToolRegistry
+    from .pet_llm import BUILTIN_TOOL_NAMES
+
+    reg = ExternalToolRegistry(file_path or None)
+    if action in ("list", "ls"):
+        res = reg.snapshot()
+    elif action == "add":
+        if not spec_json:
+            print("ERROR: add 需要 --spec '<json>' 或 --spec @spec.json", file=sys.stderr)
+            return 2
+        try:
+            spec = json.loads(spec_json[1:] if spec_json.startswith("@") else spec_json)
+        except Exception as exc:  # noqa: BLE001
+            print(f"ERROR: spec 不是合法 JSON: {exc}", file=sys.stderr)
+            return 2
+        res = reg.add(spec, reserved_names=set(BUILTIN_TOOL_NAMES))
+    elif action == "remove":
+        res = reg.remove(name or "")
+    elif action == "toggle":
+        res = reg.toggle(name or "", None if enabled is None else (str(enabled).lower() in ("true", "on", "1")))
+    elif action == "run":
+        try:
+            call_args = json.loads(args_json or "{}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"ERROR: --args 不是合法 JSON: {exc}", file=sys.stderr)
+            return 2
+        res = reg.call(name or "", call_args if isinstance(call_args, dict) else {})
+    else:
+        print(f"ERROR: 未知 action: {action}", file=sys.stderr)
+        return 2
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_ext_tool(args: argparse.Namespace) -> int:
+    """管理外部 HTTP 工具（pet_tools.json）：本地 --file 直接操作，或经 --config+--device 到板端执行。"""
+    spec_json = None
+    if args.spec:
+        if args.spec.startswith("@"):
+            try:
+                spec_json = Path(args.spec[1:]).expanduser().read_text(encoding="utf-8")
+            except OSError as exc:
+                print(f"ERROR: 读取 spec 文件失败: {exc}", file=sys.stderr)
+                return 2
+        else:
+            spec_json = args.spec
+    if args.config:
+        raw, _ = _load_raw_config(args.config)
+        dev_id = args.device or "a"
+        ssh = _device_ssh(raw, dev_id)
+        host = str(ssh["host"])
+        user = str(ssh.get("user") or "root")
+        import shlex
+
+        remote_file = args.file or "/root/devicebridge/pet/pet_tools.json"
+        parts = ["python3", "-m", "dbridge.cli", "ext-tool", "--file", remote_file, "--action", args.action]
+        if spec_json:
+            parts += ["--spec", spec_json]
+        if args.name:
+            parts += ["--name", args.name]
+        if args.enabled is not None:
+            parts += ["--enabled", str(args.enabled)]
+        if args.args:
+            parts += ["--args", args.args]
+        remote_cmd = "cd /root/devicebridge && " + " ".join(shlex.quote(str(x)) for x in parts)
+        res = _ssh_run(host, user, remote_cmd, timeout=30)
+        out = res.stdout.decode("utf-8", "replace")
+        err = res.stderr.decode("utf-8", "replace")
+        if out:
+            print(out.rstrip())
+        if err:
+            print(err.rstrip(), file=sys.stderr)
+        return int(res.returncode or 0)
+    return _cmd_ext_tool_local(args.file, args.action, spec_json, args.name, args.enabled, args.args)
 
 
 def cmd_logs(args: argparse.Namespace) -> int:
@@ -1357,6 +1449,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config")
     p.add_argument("--device", choices=["a", "b"], default="a")
     p.set_defaults(func=cmd_pet_harness_config)
+
+    p = sub.add_parser("ext-tool", help="管理松果灵宠的外部 HTTP 工具（list/add/remove/toggle/run）")
+    p.add_argument("--config", help="经 SSH 到板端执行时使用（配合 --device）")
+    p.add_argument("--device", choices=["a", "b"], default=None)
+    p.add_argument("--file", help="pet_tools.json 路径（默认板端 /root/devicebridge/pet/pet_tools.json）")
+    p.add_argument("--action", choices=["list", "add", "remove", "toggle", "run"], required=True)
+    p.add_argument("--spec", help="add 用：工具 JSON 字符串，或 @文件路径")
+    p.add_argument("--name", help="remove/toggle/run 用：工具名")
+    p.add_argument("--enabled", choices=["true", "false"], default=None, help="toggle 用")
+    p.add_argument("--args", default=None, help="run 用：JSON 参数对象")
+    p.set_defaults(func=cmd_ext_tool)
 
     p = sub.add_parser("remote-config", help="配置设备远端服务器域名/IP、设备ID与名称（服务器端强制 ID 与名称唯一）")
     p.add_argument("--config", help="项目配置（配合 --device 定位 SSH 地址）")

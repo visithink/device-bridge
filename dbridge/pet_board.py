@@ -698,7 +698,7 @@ def read_api_key(cfg: dict[str, Any]) -> str:
 
 def endpoint_url(endpoint: str, suffix: str) -> str:
     ep = str(endpoint or "https://api.modelbest.cn/v1").strip().rstrip("/")
-    for tail in ("/chat/completions", "/audio/speech"):
+    for tail in ("/chat/completions", "/audio/speech", "/images/generations"):
         if ep.endswith(tail):
             ep = ep[: -len(tail)]
             break
@@ -752,6 +752,80 @@ def chat_completions(ai_cfg: dict[str, Any], key: str, payload: dict[str, Any], 
     if not isinstance(data, dict) or not isinstance(data.get("choices"), list) or not data["choices"]:
         raise BridgeError("ai_error", "AI 服务响应缺少 choices。")
     return data
+
+
+def image_generations(ai_cfg: dict[str, Any], key: str, payload: dict[str, Any], timeout_s: float = 75.0) -> dict[str, Any]:
+    """OpenAI 兼容文生图：POST {endpoint}/images/generations（返回 b64_json 或 url 均可，由调用方解析）。"""
+    base = str(ai_cfg.get("image_endpoint") or ai_cfg.get("endpoint") or "https://api.modelbest.cn/v1")
+    url = endpoint_url(base, "/images/generations")
+    try:
+        with _post_json(url, payload, key, timeout_s) as resp:
+            raw = resp.read(24 * 1024 * 1024)
+    except urllib.error.HTTPError as exc:
+        raise _http_error(exc) from None
+    except (socket.timeout, TimeoutError):
+        raise BridgeError("ai_timeout", "云端生图超时，请稍后重试。") from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+            raise BridgeError("ai_timeout", "云端生图连接超时，请检查网络/热点。") from None
+        raise BridgeError("ai_error", f"无法连接云端生图服务：{type(exc.reason).__name__}") from None
+    except OSError as exc:
+        raise BridgeError("ai_error", f"云端生图请求失败：{type(exc).__name__}") from None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise BridgeError("ai_error", "云端生图返回了非 JSON 内容。") from None
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list) or not data["data"]:
+        raise BridgeError("ai_error", "云端生图响应缺少 data 图片。")
+    return data
+
+
+def detect_image_ext(blob: bytes) -> str:
+    if blob[:2] == b"\xff\xd8":
+        return "jpg"
+    if blob[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    return ""
+
+
+def image_bytes_from_response(data: dict[str, Any], timeout_s: float = 30.0) -> tuple[bytes, str]:
+    """从 images/generations 响应里取第一张图，返回 (bytes, 'jpg'|'png')；支持 b64_json 与 url。"""
+    item = (data.get("data") or [{}])[0]
+    if not isinstance(item, dict):
+        raise BridgeError("ai_error", "云端生图响应格式不正确。")
+    blob = b""
+    b64 = item.get("b64_json")
+    if isinstance(b64, str) and b64.strip():
+        raw = b64.strip()
+        if raw.startswith("data:") and "," in raw:
+            raw = raw.split(",", 1)[1]
+        try:
+            blob = base64.b64decode(raw)
+        except Exception:
+            raise BridgeError("ai_error", "云端生图返回的 base64 无法解码。") from None
+    else:
+        url = str(item.get("url") or "").strip()
+        if not url.lower().startswith(("http://", "https://")):
+            raise BridgeError("ai_error", "云端生图响应里没有可用的图片数据。")
+        req = urllib.request.Request(url, headers={"User-Agent": "PineaPet/3.7"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=timeout_s) as resp:
+                blob = resp.read(12 * 1024 * 1024 + 1)
+        except urllib.error.HTTPError as exc:
+            raise BridgeError("ai_error", f"下载生成图片失败（HTTP {exc.code}）。") from None
+        except (socket.timeout, TimeoutError):
+            raise BridgeError("ai_timeout", "下载生成图片超时。") from None
+        except (urllib.error.URLError, OSError):
+            raise BridgeError("ai_error", "下载生成图片失败，请检查网络。") from None
+    if len(blob) < 128:
+        raise BridgeError("ai_error", "云端生图返回的图片为空或过小。")
+    if len(blob) > 12 * 1024 * 1024:
+        raise BridgeError("ai_error", "云端生图返回的图片过大（超过 12MB）。")
+    ext = detect_image_ext(blob)
+    if not ext:
+        raise BridgeError("ai_error", "云端生图返回的不是 JPEG/PNG 图片。")
+    return blob, ext
 
 
 def parse_stream_wav(wav: bytes) -> tuple[bytes, int, int]:

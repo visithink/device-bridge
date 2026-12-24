@@ -29,6 +29,7 @@ from .pet_board import (
     vision_describe,
 )
 from .pet_llm import (
+    BUILTIN_TOOL_NAMES,
     TEXT_FALLBACK_TOOL_HINT,
     assistant_message_for_history,
     build_system_prompt,
@@ -38,9 +39,12 @@ from .pet_llm import (
     schema_map_for_origin,
     schemas_for_origin,
 )
+from .pet_ext import ExternalToolRegistry
 from .pet_policy import classify_shell, redact_text, summarize_shell
 from .pet_realtime import RealtimeCall, wav16k_from_pcm
+from . import pet_scene_ai as scene_ai
 from .pet_state import (
+    AI_SCENE_KEEP_MAX,
     BUILTIN_TOOLS,
     SCENE_THEME_LABELS,
     SCENE_THEMES,
@@ -132,6 +136,9 @@ class PetEngine:
 
         state_file = self.pet_cfg.get("state_file") or str(_root_dir() / f"state_{self.device_id}.json")
         self.state = PetState(state_file, name=str(self.pet_cfg.get("name") or "果仔"))
+        # P3 外部工具注册表：默认与 state 同目录（板端 /root/devicebridge/pet/pet_tools.json）
+        ext_file = self.pet_cfg.get("external_tools_file") or None
+        self.ext_registry = ExternalToolRegistry(ext_file)
 
         self._lock = threading.RLock()
         self.chat_lock = threading.Lock()
@@ -150,6 +157,7 @@ class PetEngine:
         self._life_lock = threading.Lock()
         self._life_llm_ts = 0.0
         self._life_llm_day = {"day": "", "n": 0}
+        self._ai_scene_lock = threading.Lock()
         self._ticker = threading.Thread(target=self._tick_loop, name=f"pet-tick-{self.device_id}", daemon=True)
         self._ticker.start()
 
@@ -277,6 +285,8 @@ class PetEngine:
         cached = getattr(self, "_cached_key_value", "")
         if cached:
             vals.append(str(cached))
+        with contextlib.suppress(Exception):
+            vals.extend(self.ext_registry.secret_values())
         return vals
 
     def _load_key(self) -> tuple[str, str]:
@@ -316,17 +326,21 @@ class PetEngine:
             "simulated": bool(ui.get("simulated", False)),
         }
         key, ai_note = self._load_key() if self.ai_enabled else ("", "本地模式")
+        scfg = self._ai_scene_cfg()
         ai = {
             "configured": bool(key),
             "enabled": self.ai_enabled,
             "model": self.model,
             "endpoint": str(self.ai_cfg.get("endpoint") or "https://api.modelbest.cn/v1"),
             "note": ai_note,
+            "image_model": str(scfg.get("image_model") or ""),
+            "image_ready": bool(key and scfg.get("image_model")),
+            "scene_auto": bool(scfg.get("auto_enabled")),
         }
         pending = self.pending_for_ui()
         return {
             "ok": True,
-            "pet": self.state.ui_snapshot(self.device_id),
+            "pet": self.state.ui_snapshot(self.device_id, ai_caps=scene_ai.caps_for_state(scfg)),
             "bridge": bridge,
             "ai": ai,
             "remote": self._remote_snapshot(),
@@ -524,8 +538,125 @@ class PetEngine:
             self.emit("scene", action=action, theme=self.state.scene_snapshot()["theme"])
         return base_reply
 
+    def _ai_scene_cfg(self) -> dict[str, Any]:
+        return scene_ai.scene_cfg(self.ai_cfg, self.pet_cfg)
+
+    def _scene_snap(self) -> dict[str, Any]:
+        return self.state.scene_snapshot(ai_caps=scene_ai.caps_for_state(self._ai_scene_cfg()))
+
+    def start_ai_scene(self, idea: str = "", source: str = "drawer", auto: bool = False) -> dict[str, Any]:
+        """3.7 发起一次云端 AI 场景：校验 Key/生图模型/配额 → 占生成中状态 → 后台线程导演+生图。"""
+        if self._ai_scene_lock.locked():
+            return {"ok": False, "code": "busy", "reply": "我正在画另一幅场景，稍等几秒再试～"}
+        cfg = self._ai_scene_cfg()
+        key, note = self._load_key()
+        if not key:
+            return {"ok": False, "code": "ai_config",
+                    "reply": note or "还没配置云端 AI Key，先在「更多 → AI 设置」配好再来～"}
+        if not cfg.get("image_model"):
+            return {"ok": False, "code": "ai_config",
+                    "reply": "还没配置生图模型：请在「AI 设置」里填写生图模型（如 seedream-3.0 / gpt-image-1），或在 agent.json 的 ai.image_model 里设置。"}
+        now = time.time()
+        ok, reason = self.state.can_generate_ai_scene(
+            now, auto=auto, daily_cap=int(cfg["daily_cap"]), auto_cap=int(cfg["auto_cap"]),
+            auto_gap_s=float(cfg["auto_gap_s"]),
+        )
+        if not ok:
+            msgs = {
+                "busy": "我正在画另一幅场景，稍等一下～",
+                "quota": f"今天的 AI 场景额度用完啦（{cfg['daily_cap']} 张），明天再画吧～",
+                "cooldown": "刚画完一张，歇一小会儿再画下一张～",
+                "auto_quota": "今天自动导演的次数用完啦。",
+                "auto_gap": "还没到下次自动导演的时间。",
+            }
+            return {"ok": False, "code": reason, "reply": msgs.get(reason, "现在不方便画画。")}
+        if not self._ai_scene_lock.acquire(blocking=False):
+            return {"ok": False, "code": "busy", "reply": "我正在画另一幅场景，稍等几秒再试～"}
+        try:
+            scene_id = uuid.uuid4().hex[:10]
+            idea_text = " ".join(str(idea or "").split())[:160]
+            if not idea_text:
+                idea_text = scene_ai.auto_idea(self._scene_snap().get("theme") or "winter_day", now)
+            self.state.begin_ai_scene(scene_id, idea_text, source, now=now, auto=auto)
+            snap = self._scene_snap()
+            if source == "auto":
+                text = f"我忽然有点灵感：{idea_text[:14]}…让我画出来～"
+            else:
+                text = f"好，我来当场景导演，正在用云端 AI 画「{idea_text[:14]}」…稍等几秒～"
+            self.emit("scene", action="ai_generating", id=scene_id, idea=idea_text, source=source, text=text)
+            th = threading.Thread(
+                target=self._ai_scene_worker,
+                args=(scene_id, key, idea_text, source, auto, cfg),
+                name=f"pet-scene-{scene_id}", daemon=True,
+            )
+            th.start()
+            self._last_reply, self._last_message_id = text, uuid.uuid4().hex[:10]
+            return {"ok": True, "action": "ai_scene", "pending_ai": True, "reply": text,
+                    "message_id": self._last_message_id, "scene": snap}
+        except Exception:
+            with contextlib.suppress(RuntimeError):
+                self._ai_scene_lock.release()
+            raise
+
+    def _ai_scene_worker(self, scene_id: str, key: str, idea: str, source: str, auto: bool, cfg: dict[str, Any]) -> None:
+        """后台线程：LLM 导演 → 云端生图 → 落盘 → 写状态 → 广播 scene 事件；任何失败都回退本地季节场景。"""
+        try:
+            full = self.state.ui_snapshot(self.device_id, ai_caps=scene_ai.caps_for_state(cfg))
+            theme = self._scene_snap().get("theme") or "winter_day"
+            out = scene_ai.produce_scene(self, key, idea, theme, full, cfg)
+            directory = scene_ai.scenes_dir(self.state)
+            path = scene_ai.save_scene_image(directory, scene_id, out["blob"], out["ext"])
+            ai = self.state.finish_ai_scene(
+                scene_id, str(path), str(out.get("title") or ""), str(out.get("caption") or ""),
+                str(out.get("prompt") or ""), ttl_s=float(cfg.get("ttl_s") or 5400.0),
+            )
+            if ai is None:
+                return  # 生成期间被清除/替换，丢弃旧结果
+            scene_ai.cleanup_scenes(directory, keep_path=str(path), max_keep=AI_SCENE_KEEP_MAX)
+            snap = self._scene_snap()
+            title = str(out.get("title") or "AI 场景")
+            caption = str(out.get("caption") or "")
+            text = f"「{title}」画好啦！{caption}".strip()
+            self._last_reply, self._last_message_id = caption or text, uuid.uuid4().hex[:10]
+            self.emit("scene", action="ai_scene", id=scene_id, path=str(path), title=title, caption=caption,
+                      director=str(out.get("director") or "local"), source=source, text=text, scene=snap)
+        except BridgeError as exc:
+            err = str(exc.message or "AI 场景生成失败")
+            self.state.fail_ai_scene(scene_id, err)
+            self.emit("scene", action="ai_scene_error", id=scene_id, text=err, scene=self._scene_snap())
+        except Exception as exc:  # noqa: BLE001
+            err = f"AI 场景生成失败：{type(exc).__name__}"
+            self.state.fail_ai_scene(scene_id, err)
+            self.emit("scene", action="ai_scene_error", id=scene_id, text=err, scene=self._scene_snap())
+        finally:
+            with contextlib.suppress(RuntimeError):
+                self._ai_scene_lock.release()
+
+    def _maybe_auto_scene(self, now: float | None = None) -> bool:
+        """低频自动导演：仅当配置 scene_auto 开启、前台在用、非静音时段且配额/间隔都允许时触发。"""
+        cfg = self._ai_scene_cfg()
+        if not cfg.get("auto_enabled") or not self._ui_active():
+            return False
+        if self.chat_lock.locked() or self._ai_scene_lock.locked():
+            return False
+        now = time.time() if now is None else float(now)
+        if self._is_quiet_hour(now):
+            return False
+        snap = self._scene_snap()
+        ai = snap.get("ai") or {}
+        if ai.get("status") == "generating" or ai.get("active"):
+            return False
+        ok, _reason = self.state.can_generate_ai_scene(
+            now, auto=True, daily_cap=int(cfg["daily_cap"]), auto_cap=int(cfg["auto_cap"]),
+            auto_gap_s=float(cfg["auto_gap_s"]),
+        )
+        if not ok:
+            return False
+        res = self.start_ai_scene(scene_ai.auto_idea(snap.get("theme") or "winter_day", now), source="auto", auto=True)
+        return bool(res.get("ok"))
+
     def _handle_scene_action(self, body: dict[str, Any]) -> dict[str, Any]:
-        """3.6 场景控制：换主题/季节/时段、回自动、堆雪人/清雪人、打雪仗、季节玩耍。
+        """3.6/3.7 场景控制：换主题/季节/时段、回自动、堆雪人/清雪人、打雪仗、季节玩耍、云端 AI 场景导演。
 
         可被 UI、实时通话与 Agent 本地工具调用；结果通过 scene 事件广播给前台。
         """
@@ -539,7 +670,7 @@ class PetEngine:
                 action = "status"
 
         def _fail(reply: str) -> dict[str, Any]:
-            snap = self.state.scene_snapshot()
+            snap = self._scene_snap()
             self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
             return {"ok": False, "action": action, "reply": reply, "message_id": self._last_message_id,
                     "scene": snap, "pending": self.pending_for_ui()}
@@ -551,9 +682,37 @@ class PetEngine:
             res.update(extra)
             return res
 
+        def _drop_ai() -> None:
+            """本地主题/雪人等互动生效时，收起 AI 场景覆盖，让本地季节舞台与互动可见。"""
+            cur = (self.state.scene_snapshot().get("ai") or {}).get("status")
+            if cur in ("ready", "generating"):
+                self.state.clear_ai_scene()
+                self.emit("scene", action="ai_scene_clear", silent=True)
+
+        if action in ("ai_scene", "ai_generate", "director", "generate", "ai_direct"):
+            idea = str(body.get("idea") or body.get("text") or body.get("prompt") or "").strip()
+            src = str(body.get("source") or "drawer").strip().lower() or "drawer"
+            res = self.start_ai_scene(idea, source=src, auto=False)
+            if res.get("ok"):
+                return _ok(str(res.get("reply") or ""), res.get("scene") or self._scene_snap(),
+                           ai_pending=True, ai={"pending": True})
+            return _fail(str(res.get("reply") or "现在画不了 AI 场景。"))
+
+        if action in ("clear_ai", "ai_clear", "ai_off", "ai_scene_clear"):
+            self.state.clear_ai_scene()
+            snap = self._scene_snap()
+            text = "收起云端 AI 场景，回到本地季节画面啦～"
+            self.emit("scene", action="ai_scene_clear", text=text, scene=snap)
+            return _ok(text, snap)
+
         if action in ("status", "get"):
-            snap = self.state.scene_snapshot()
+            snap = self._scene_snap()
             extra = "，还有一个雪人" if snap.get("snowman_visible") else ""
+            ai = snap.get("ai") or {}
+            if ai.get("active"):
+                extra += f"，正展示云端 AI 场景「{ai.get('title') or 'AI 场景'}」"
+            elif ai.get("status") == "generating":
+                extra += "，云端 AI 正在画新场景"
             reply = f"现在是「{snap['label']}」场景{extra}。"
             return _ok(reply, snap)
 
@@ -565,6 +724,8 @@ class PetEngine:
             snap = self.state.set_scene_theme(mapped)
             if snap is None:
                 return _fail("这个场景设置没生效，再说一次试试～")
+            _drop_ai()
+            snap = self._scene_snap()
             if mapped == "auto":
                 text = f"场景回到自动啦，现在是「{snap['label']}」。"
             else:
@@ -585,13 +746,17 @@ class PetEngine:
             snap = self.state.set_scene_season(season_raw, day_raw)
             if snap is None:
                 return _fail("季节或时段没认出来，支持春/夏/秋/冬与晨光/白天/黄昏/夜晚。")
+            _drop_ai()
+            snap = self._scene_snap()
             text = f"场景换成「{snap['label']}」啦～"
             self.emit("scene", action="theme", theme=snap["theme"], override=snap["theme_override"], text=text)
             return _ok(text, snap)
 
         if action in ("snowman", "build_snowman"):
-            before = self.state.scene_snapshot()["theme"]
+            before = self._scene_snap()["theme"]
             snap = self.state.build_snowman()
+            _drop_ai()
+            snap = self._scene_snap()
             switched = not before.startswith("winter_")
             text = ("我把场景切到冬天，滚了两个雪球堆了个雪人！" if switched else "滚呀滚，雪人堆好啦！")
             text += "它就在小路牌旁边，冬天期间会一直陪着我～"
@@ -620,7 +785,7 @@ class PetEngine:
                 text = f"朝 {who} 扔出一个雪球：来打雪仗！"
             else:
                 text = "对端小伙伴暂时没上线，我先对着雪人练练投雪球～"
-            snap = self.state.scene_snapshot()
+            snap = self._scene_snap()
             self.state.touch_scene_event("snowball")
             self.emit("scene", action="snowball", text=text, peer=peer or "", sent=sent)
             return _ok(text, snap, sent=sent, social=res)
@@ -628,7 +793,8 @@ class PetEngine:
         if action in ("petals", "fireflies", "leaves", "butterflies", "play"):
             labels = {"petals": "追花瓣", "fireflies": "扑萤火虫", "leaves": "扫落叶", "butterflies": "追蝴蝶", "play": "玩耍"}
             self.state.touch_scene_event(action)
-            snap = self.state.scene_snapshot()
+            _drop_ai()
+            snap = self._scene_snap()
             text = f"看我来{labels.get(action, '玩耍')}！"
             self.emit("scene", action=action, theme=snap["theme"], text=text)
             return _ok(text, snap)
@@ -642,6 +808,7 @@ class PetEngine:
             "说话要短、口语化、自然，一次别超过两句；主人打断你时立刻停下听。"
             "你还能操作这块板子：看屏幕、拍照片、查系统、设定时提醒，需要时先用一句话说明再做。"
             "你还能改变身边的季节场景（春天/夏天/秋天/冬天、白天/夜晚、回自动）、堆雪人、和对端小伙伴打雪仗，主人说这些时直接行动。"
+            "主人想要特别画面（“用 AI 画一个…场景”“把背景换成太空小屋”）时，可以调用场景工具 action=ai_scene 并带 idea，或关掉 AI 场景用 action=clear_ai。"
         )
 
     def handle_action(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -705,7 +872,7 @@ class PetEngine:
                 reply = self._apply_play_scene(scene_action, reply)
             self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
             return {"ok": bool(res.get("ok")), "reply": reply, "message_id": self._last_message_id,
-                    "care": res, "scene": self.state.scene_snapshot(), "pending": self.pending_for_ui()}
+                    "care": res, "scene": self._scene_snap(), "pending": self.pending_for_ui()}
 
         if op == "chat":
             text = str(body.get("text") or "").strip()
@@ -864,8 +1031,11 @@ class PetEngine:
             return dict(res, reply=res.get("text") or res.get("error") or "", pending=self.pending_for_ui())
 
         if op in ("tool_list", "tool_add", "tool_remove", "tool_run"):
+            ext_snap = self.external_tools_snapshot()
             if op == "tool_list":
-                return {"ok": True, "tools": self.state.public_custom_tools(), "builtin": BUILTIN_TOOLS, "reply": self._tools_text()}
+                return {"ok": True, "tools": self.state.public_custom_tools(), "builtin": BUILTIN_TOOLS,
+                        "external_tools": ext_snap.get("tools") or [], "external_count": ext_snap.get("count", 0),
+                        "reply": self._tools_text()}
             if op == "tool_add":
                 res = self.state.add_custom_tool(str(body.get("name") or ""), str(body.get("description") or ""), str(body.get("command") or ""))
                 if res.get("ok"):
@@ -886,6 +1056,47 @@ class PetEngine:
                 self._last_reply, self._last_message_id = reply, uuid.uuid4().hex[:10]
                 self.emit("reply", message_id=self._last_message_id, reply=reply, role="pet")
                 res = dict(res, reply=reply, message_id=self._last_message_id)
+            return dict(res, pending=self.pending_for_ui())
+
+        if op in ("ext_tools", "ext_tool_list", "ext_tool_add", "ext_tool_remove", "ext_tool_toggle", "ext_tool_run"):
+            if op in ("ext_tools", "ext_tool_list"):
+                snap = self.external_tools_snapshot()
+                count = int(snap.get("count") or 0)
+                errs = snap.get("errors") or []
+                reply = f"现在登记了 {count} 个外部工具。" + ("；配置有告警：" + "；".join(errs[:2]) if errs else "")
+                return dict(snap, reply=reply)
+            if op == "ext_tool_add":
+                spec = body.get("spec") if isinstance(body.get("spec"), dict) else {
+                    k: v for k, v in body.items()
+                    if k in ("name", "description", "method", "url", "params", "required", "param_in", "timeout_s",
+                             "risk", "max_response_chars", "headers", "auth", "enabled")
+                }
+                res = self.add_external_tool(spec)
+                reply = (f"外部工具「{res['tool']['name']}」已{'更新' if res.get('updated') else '登记'}，共 {res.get('count', 0)} 个。"
+                         if res.get("ok") else str(res.get("error") or "登记失败"))
+                return dict(res, reply=reply, pending=self.pending_for_ui())
+            if op == "ext_tool_remove":
+                res = self.remove_external_tool(str(body.get("name") or body.get("id") or ""))
+                reply = (f"已删除外部工具「{res.get('removed')}」。" if res.get("ok") else str(res.get("error") or "删除失败"))
+                return dict(res, reply=reply, pending=self.pending_for_ui())
+            if op == "ext_tool_toggle":
+                enabled = body.get("enabled")
+                res = self.toggle_external_tool(str(body.get("name") or body.get("id") or ""), None if enabled is None else bool(enabled))
+                reply = (f"外部工具「{res['tool']['name']}」已{'启用' if res['tool']['enabled'] else '停用'}。"
+                         if res.get("ok") else str(res.get("error") or "切换失败"))
+                return dict(res, reply=reply, pending=self.pending_for_ui())
+            name = str(body.get("name") or body.get("id") or "")
+            run_args = body.get("args") if isinstance(body.get("args"), dict) else {}
+            if name not in BUILTIN_TOOL_NAMES and self.ext_registry.get(name) is None:
+                return {"ok": False, "code": "not_found", "error": f"没有找到外部工具「{name}」。", "reply": f"没有找到外部工具「{name}」。", "pending": self.pending_for_ui()}
+            if name in BUILTIN_TOOL_NAMES:
+                return {"ok": False, "code": "invalid_args", "error": "ext_tool_run 只能运行外部工具。", "reply": "ext_tool_run 只能运行外部工具。", "pending": self.pending_for_ui()}
+            res = self._execute_local_tool_safe(name, run_args, "owner")
+            reply = self._summarize_tool_result(name, res)
+            if res.get("status") != "needs_confirmation":
+                self._last_reply, self._last_message_id = self._clean_reply(reply), uuid.uuid4().hex[:10]
+                self.emit("reply", message_id=self._last_message_id, reply=self._last_reply, role="pet")
+                res = dict(res, reply=self._last_reply, message_id=self._last_message_id)
             return dict(res, pending=self.pending_for_ui())
 
         if op in ("diary_list", "diary_write", "growth_report", "achievements", "export", "ai_probe", "turns", "memory"):
@@ -1093,7 +1304,7 @@ class PetEngine:
     # ----------------------------------------------------------- tool dispatch
     def _execute_local_tool_safe(self, name: str, args: dict[str, Any], origin: str) -> dict[str, Any]:
         try:
-            schemas = schema_map_for_origin(origin)
+            schemas = schema_map_for_origin(origin, self)
             if name not in schemas:
                 return {"ok": False, "error": f"工具 {name} 在当前身份（{origin}）下不可用。"}
             validate_args(schemas[name], args)
@@ -1117,6 +1328,28 @@ class PetEngine:
         internal = internal or {}
         is_owner = origin == "owner"
         params = (args or {})
+
+        # P3 外部工具：只对本机主人开放；write/dangerous 需主人在屏幕点确认（复用 HITL pending）
+        if name not in BUILTIN_TOOL_NAMES:
+            ext_tool = self.ext_registry.get(name)
+            if ext_tool is not None:
+                if not is_owner:
+                    return {"ok": False, "code": "forbidden", "error": "外部工具只对本机主人开放，对端会话不可用。"}
+                if not ext_tool.get("enabled", True):
+                    return {"ok": False, "code": "disabled", "error": f"外部工具「{name}」已停用。"}
+                if ext_tool.get("risk") in ("write", "dangerous") and not approved:
+                    arg_preview = json.dumps(params, ensure_ascii=False, default=str)[:140]
+                    return self._register_pending(
+                        name, params, origin,
+                        title=f"确认调用外部工具「{name}」",
+                        summary=f"{str(ext_tool.get('description') or '')[:80]}；参数 {arg_preview}",
+                        risk="high",
+                    )
+                timeout_s = None
+                ctx = current_context()
+                if ctx is not None:
+                    timeout_s = max(0.5, min(float(ext_tool.get("timeout_s") or 8.0), (ctx.remaining_ms() - 300) / 1000.0))
+                return self.ext_registry.call(name, params, timeout_s=timeout_s)
 
         if name == "pet_care":
             res = self.state.care(str(params["action"]), food=str(params.get("food") or "nut"))
@@ -1454,10 +1687,49 @@ class PetEngine:
 
     def _tools_text(self) -> str:
         tools = self.state.public_custom_tools()
+        ext = self.ext_registry.snapshot()
+        ext_note = f"外部工具 {ext.get('count', 0)} 个" if ext.get("count") else "还没有外部工具"
         if not tools:
-            return f"还没有自定义工具。内建能力有 {len(BUILTIN_TOOLS)} 项；可以说「添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp」加一个小工具。"
+            return f"还没有自定义工具。内建能力有 {len(BUILTIN_TOOLS)} 项；{ext_note}。可以说「添加工具 查温度 = cat /sys/class/thermal/thermal_zone0/temp」加一个小工具。"
         names = "、".join(str(t.get("name")) for t in tools)
-        return f"我的自定义工具：{names}（共 {len(tools)} 个）。说「运行工具 名字」就能用。"
+        return f"我的自定义工具：{names}（共 {len(tools)} 个）；{ext_note}。说「运行工具 名字」就能用。"
+
+    # ------------------------------------------------------- P3 外部工具
+    def external_tools_snapshot(self) -> dict[str, Any]:
+        return self.ext_registry.snapshot()
+
+    def external_tool_schemas(self) -> list[dict[str, Any]]:
+        return self.ext_registry.schemas()
+
+    def add_external_tool(self, spec: dict[str, Any]) -> dict[str, Any]:
+        res = self.ext_registry.add(spec, reserved_names=set(BUILTIN_TOOL_NAMES))
+        if res.get("ok"):
+            self.emit("tool_changed")
+        return res
+
+    def remove_external_tool(self, name: str) -> dict[str, Any]:
+        res = self.ext_registry.remove(name)
+        if res.get("ok"):
+            self.emit("tool_changed")
+        return res
+
+    def toggle_external_tool(self, name: str, enabled: bool | None = None) -> dict[str, Any]:
+        res = self.ext_registry.toggle(name, enabled)
+        if res.get("ok"):
+            self.emit("tool_changed")
+        return res
+
+    def _external_tool_mentioned(self, text: str) -> list[str]:
+        t = str(text or "").strip().lower()
+        if not t:
+            return []
+        hits: list[str] = []
+        with contextlib.suppress(Exception):
+            for tool in self.ext_registry.tools():
+                name = str(tool.get("name") or "").lower()
+                if len(name) >= 3 and name in t:
+                    hits.append(name)
+        return hits
 
     # ------------------------------------------------------- 成长沉淀快照
     def diary_payload(self, limit: int = 7) -> dict[str, Any]:
@@ -1563,12 +1835,17 @@ class PetEngine:
         return result
 
     def tools_snapshot(self) -> dict[str, Any]:
-        """供前台工具页读取：内建能力清单 + 已添加的自定义工具。"""
+        """供前台工具页读取：内建能力清单 + 已添加的自定义工具 + 外部工具。"""
+        ext_snap = self.external_tools_snapshot()
+        ext_tools = ext_snap.get("tools") or []
         return {
             "ok": True,
             "builtin": [dict(t) for t in BUILTIN_TOOLS],
             "tools": self.state.public_custom_tools(),
-            "count": len(BUILTIN_TOOLS) + len(self.state.public_custom_tools()),
+            "external_tools": ext_tools,
+            "external_count": len(ext_tools),
+            "external_errors": ext_snap.get("errors") or [],
+            "count": len(BUILTIN_TOOLS) + len(self.state.public_custom_tools()) + len(ext_tools),
         }
 
     def tasks_snapshot(self) -> dict[str, Any]:
@@ -1601,7 +1878,12 @@ class PetEngine:
             self.emit("bubble", text=reply[:60])
 
     def _run_schedule_task(self, sched: dict[str, Any]) -> None:
-        """执行一条任务型定时任务：prompt 交给 Agent，tool 走只读工具。"""
+        """执行一条任务型定时任务：prompt 交给 Agent，tool 走只读工具。
+
+        留痕分级（按评审意见：「定时巡检不要重复刷对话」）：
+        - 正常完成：只写任务行（last_result / last_ok / run_count）与 task_done 事件，不进对话流、不弹气泡、不更新朗读文本；
+        - 失败、云端不可用、需要主人确认：才进入对话流并弹出提醒（可朗读）。
+        """
         title = str(sched.get("title") or "定时任务")
         ok = False
         text = ""
@@ -1619,15 +1901,19 @@ class PetEngine:
                 if not prompt:
                     text = "任务没有配置执行内容。"
                 else:
-                    # 定时任务用「排队 20 秒 + 禁用 shell 反射」执行：不会和主人正在进行的对话硬碰；
-                    # 也不会把提示词当命令跑（此前无网时出现过 /bin/sh 执行中文提示词）。
-                    res = self.chat_owner(prompt[:800], wait_s=20.0, allow_reflex=False)
+                    # 定时任务用「排队 20 秒 + 禁用 shell 反射 + 静默模式」执行：不会和主人正在进行的对话硬碰；
+                    # 也不会把提示词当命令跑（此前无网时出现过 /bin/sh 执行中文提示词）；正常结果不写对话历史。
+                    res = self.chat_owner(prompt[:800], wait_s=20.0, allow_reflex=False, scheduled=True)
                     if res.get("busy"):
                         ok = False
                         text = "这会儿正忙着上一件事，这次先跳过，下一次照常提醒。"
                     elif res.get("degraded"):
                         ok = False
                         text = f"云端暂不可用，只送到提醒：{title}"
+                    elif res.get("pending"):
+                        # 需要主人决策：不记成功，转入对话流，屏幕上的确认卡片由主人处理
+                        ok = False
+                        text = "需要你确认：" + (str(res.get("reply") or "有一步高危操作在等你确认。")[:160])
                     else:
                         ok = bool(res.get("ok", True))
                         text = str(res.get("reply") or "")
@@ -1636,12 +1922,15 @@ class PetEngine:
         text = " ".join(str(text or "").split())[:300]
         with contextlib.suppress(Exception):
             self.state.mark_schedule_result(str(sched.get("id") or ""), ok, text)
+        if ok:
+            self.emit("task_done", id=sched.get("id"), title=title, ok=True, reply=text, message_id="", silent=True)
+            return
         reply = f"⏰ {title}：{text or '已完成'}"
         self._last_reply = reply
         self._last_message_id = uuid.uuid4().hex[:10]
         with contextlib.suppress(Exception):
-            self.state.record_turn("[定时任务]", reply)
-        self.emit("task_done", id=sched.get("id"), title=title, ok=ok, reply=reply, message_id=self._last_message_id)
+            self.state.record_turn("[定时任务·异常]", reply)
+        self.emit("task_done", id=sched.get("id"), title=title, ok=False, reply=reply, message_id=self._last_message_id)
         self.emit("bubble", text=reply[:60])
 
     def _start_vision_consent(self, question: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1674,7 +1963,8 @@ class PetEngine:
         )
 
     # ------------------------------------------------------------ brain / LLM
-    def chat_owner(self, text: str, wait_s: float = 0.0, allow_reflex: bool = True) -> dict[str, Any]:
+    def chat_owner(self, text: str, wait_s: float = 0.0, allow_reflex: bool = True, scheduled: bool = False) -> dict[str, Any]:
+        """主人对话入口。scheduled=True 表示由定时任务触发：不写对话历史、不推 reply 事件（结果只回给调用方留痕）。"""
         clean = " ".join(str(text or "").split())[:800]
         if not clean:
             return {"ok": False, "reply": "你想对我说什么呀？"}
@@ -1690,11 +1980,16 @@ class PetEngine:
         try:
             self.state.tick()
             budget_ms = int(min(55, float(self.pet_cfg.get("owner_budget_s") or 52)) * 1000)
-            return self._run_brain(
-                clean, origin="owner", budget_ms=budget_ms,
-                max_steps=int(self.pet_cfg.get("max_steps") or 6),
-                record_owner_history=True, allow_reflex=allow_reflex,
-            )
+            prev_scheduled = getattr(self, "_scheduled_turn", False)
+            self._scheduled_turn = bool(scheduled)
+            try:
+                return self._run_brain(
+                    clean, origin="owner", budget_ms=budget_ms,
+                    max_steps=int(self.pet_cfg.get("max_steps") or 6),
+                    record_owner_history=not scheduled, allow_reflex=allow_reflex,
+                )
+            finally:
+                self._scheduled_turn = prev_scheduled
         finally:
             self.chat_lock.release()
 
@@ -1744,7 +2039,7 @@ class PetEngine:
             "t0": time.monotonic(), "budget_ms": int(budget_ms), "steps": [],
             "budget_steps": max_steps, "recoveries": 0, "dup_skipped": 0, "stop_reason": "",
         }
-        schemas = schemas_for_origin(origin)
+        schemas = schemas_for_origin(origin, self)
         known = {s["function"]["name"] for s in schemas}
         hint = TEXT_FALLBACK_TOOL_HINT + "、".join(sorted(known))
         system_prompt = build_system_prompt(self, origin) + hint
@@ -1997,9 +2292,13 @@ class PetEngine:
                 self.state.earn_task(self._skill_for_tool(non_care_used[-1]), ok=True, note="主人任务", photo=False)
         self._drain_milestones()
         level_after = int(self.state.data["level"])
-        self._last_reply = reply
+        silent = bool(getattr(self, "_scheduled_turn", False))
+        if not silent:
+            # 定时任务触发的轮次不推 reply 事件：正常结果由 _run_schedule_task 只写任务行，避免同一次巡检刷两条对话
+            self._last_reply = reply
         self._last_message_id = uuid.uuid4().hex[:10]
-        self.emit("reply", message_id=self._last_message_id, reply=reply, role="pet", mode=mode, tools=tools_used[-4:])
+        if not silent:
+            self.emit("reply", message_id=self._last_message_id, reply=reply, role="pet", mode=mode, tools=tools_used[-4:])
         out = {
             "ok": True,
             "reply": reply,
@@ -2149,7 +2448,7 @@ class PetEngine:
             label = {"board_led": "补光灯", "board_camera": "拍照", "pet_schedule": "定时提醒", "pet_scene": "场景互动"}.get(gap_tool, gap_tool)
             example = {"board_led": "（例如 on=true/on=false，或 blink=3）", "board_camera": "（例如 width=320, quality=75）",
                        "pet_schedule": "（例如 action=add, kind=daily, time=07:00, text=提醒内容）",
-                       "pet_scene": "（例如 action=snowman 堆雪人，或 action=season, season=spring 换春天，或 action=snowball 打雪仗）"}.get(gap_tool, "")
+                       "pet_scene": "（例如 action=snowman 堆雪人，action=season, season=spring 换春天，action=snowball 打雪仗，或 action=ai_scene, idea=画面描述 用云端 AI 画场景）"}.get(gap_tool, "")
             return (f"你的回复里说已经操作了{label}，但这一轮没有调用 {gap_tool}，不能声称已经做了。",
                     f"请立刻调用 {gap_tool} {example} 真正执行，再按工具返回的真实结果回复；如果做不到，就如实说不做。")
         if tools_used:
@@ -2160,11 +2459,13 @@ class PetEngine:
             return ("你刚才在回复里说已经做了/检查过了，但这一轮一个工具都没调用。", common)
         if self._looks_like_promise_only(reply):
             return ("你刚才只说了“马上去查/去做”，但这一轮没有调用任何工具，光用文字承诺没有用。", common)
-        if self._needs_live_tool(user_text):
-            return ("主人的请求需要板子上的实时数据或文件（温度、内存、磁盘、IP、进程、文件等），"
+        ext_hits = self._external_tool_mentioned(user_text)
+        if self._needs_live_tool(user_text) or ext_hits:
+            ext_note = f"（或直接调用外部工具 {', '.join(ext_hits)}）" if ext_hits else ""
+            return ("主人的请求需要板子上的实时数据、文件或外部工具结果，"
                     "但你还没调用任何工具，不能凭印象给数字或结论。",
                     "请先调用对应工具（board_sys / board_shell / board_process / board_fs / board_led / board_camera 等）"
-                    "拿到本次真实结果，再根据结果回答；如果做不了，就如实说没做到。")
+                    f"{ext_note}拿到本次真实结果，再根据结果回答；如果做不了，就如实说没做到。")
         if self._looks_like_action_request(user_text):
             return ("你刚才只回复了文字，没有调用任何工具。", common)
         return ("", "")
@@ -2193,6 +2494,9 @@ class PetEngine:
         t = text.strip()
         trace: list[dict[str, Any]] = []
         tools: list[str] = []
+        # P3：主人点名了外部工具时，跳过所有确定性快车道（否则「用 weather_board 查北京天气温度」会被板载 board_sys 温度快车道抢走）
+        if origin == "owner" and self._external_tool_mentioned(t):
+            return None
 
         def run(tool_name: str, tool_args: dict[str, Any]) -> dict[str, Any]:
             tools.append(tool_name)
@@ -2298,6 +2602,36 @@ class PetEngine:
             # 询问/教学类句子交给大模型解释，不直接执行
             if re.search(r"(怎么|如何|为什么|为啥|教程|步骤|教我|什么意思|啥意思|吗[？?]?$)", low):
                 return None
+            # 3.7 云端 AI 场景：关掉 AI 场景 / 回到本地场景（放在换主题前，避免“回本地场景”被当回自动）
+            if re.search(r"(关掉|关闭|收起|退出|取消|清除|清掉|撤掉).{0,6}(ai|云端)?\s*(场景|画面|背景|图)|回(到|去)?(本地|原来的|普通|季节)(的)?(场景|画面|背景)", low):
+                res = _scene_call("clear_ai")
+                return res.get("reply") or "", trace, tools, False, False, "reflex"
+            # 3.7 云端 AI 场景：AI 画/生成/导演 新场景（保留主人原话要点作为 idea）
+            ai_cue = bool(re.search(r"(?<![a-z])(ai|云端|智能|实时)(?![a-z])", low))
+            theme_word_hit = any(w in low for w in ("春", "夏", "秋", "冬", "清晨", "早晨", "早上", "上午", "中午", "下午", "白天", "黄昏", "傍晚", "夜晚", "晚上", "深夜", "星空", "黎明"))
+            ai_gen = bool(
+                (ai_cue and re.search(r"(画|生成|导演|换一张|换张|换一幅|来一张|来张|来一幅|做个|做一个|整一个|整个|改一下|变一下)", low)
+                 and not re.search(r"(设置|配置|key|api|通话|聊天|语音)", low))
+                or re.search(r"(画|生成|导演)\s*(一个|一张|一幅|个|张|幅|出)?.{0,16}(场景|画面|背景|世界|图)", low)
+                or re.search(r"(场景|画面|背景|世界)\s*(导演|生成|重画|换新)", low)
+                or (not theme_word_hit and re.search(r"(场景|背景|画面).{0,3}(换成|变成|改成|切换成).{1,20}", low))
+            )
+            if ai_gen:
+                idea = t.strip()
+                idea = re.sub(r"^(?:请|麻烦)?(?:你)?(?:帮我|给我|帮忙)?", "", idea)
+                idea = re.sub(r"(?:用|让|通过)?\s*(?:ai|云端|实时|智能)(?:场景导演|场景|画画|画图|生图|画|生成|导演)?", "", idea, flags=re.I)
+                idea = re.sub(
+                    r"^(?:场景导演|场景生成|生成场景|画场景|换个?场景|换一张|换一幅|换张|来一张|来一幅|来张|"
+                    r"画一个|画一张|画一幅|生成一个|生成一张|生成一幅|生成|画|做个|做一个|整一个|整个|"
+                    r"把场景换成|把背景换成|把画面换成|场景换成|背景换成|画面换成|场景变成|背景变成|画面变成)+",
+                    "", idea,
+                )
+                idea = re.sub(r"(?:吧|呀|啊|嘛|一下|一张|一幅|一个)+$", "", idea.strip())
+                idea = idea.strip(" ：:，,。.!！?？~～「」\"'")
+                if len(idea) > 60:
+                    idea = idea[:60]
+                res = _scene_call("ai_scene", idea=idea, source="voice")
+                return res.get("reply") or "", trace, tools, False, False, "reflex"
             # 收起雪人（先于堆雪人判断，避免「拆雪人」被当成堆雪人）
             if re.search(r"(收|清|拆|移除|弄走|毁掉|搬走).{0,4}雪人", low):
                 res = _scene_call("clear_snowman")
@@ -2700,6 +3034,7 @@ class PetEngine:
                     last_save = time.monotonic()
                     self.state.save()
                 self._maybe_life()
+                self._maybe_auto_scene()
             except Exception:
                 # 后台心跳绝不能因任何意外崩掉
                 continue
@@ -2921,7 +3256,7 @@ class PetEngine:
             return "待主人屏幕确认"
         if not res.get("ok", True):
             return str(res.get("error") or res.get("text") or "未成功")[:90]
-        for key in ("reply", "text", "description", "stdout", "note"):
+        for key in ("reply", "text", "summary", "description", "stdout", "note"):
             v = res.get(key)
             if isinstance(v, str) and v.strip():
                 return v.strip()[:90]

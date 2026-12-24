@@ -1367,6 +1367,12 @@ class SmallScreenAgentUITests(unittest.TestCase):
         self.ui.advance()
         self.assertEqual([t["name"] for t in self.ui.pet["custom_tools"]], ["查温度", "看看磁盘"])
         self.assertTrue(any(m["text"] == "已删除" for m in self.ui.chat_messages))
+        # P3：外部工具数量随 tool_list 回填并在工具页标题旁展示
+        self.ui._inbox.put(("result", "刷新工具", {"ok": True, "tools": tools[:2], "external_tools": [{"name": "weather_now"}], "external_count": 1}, None))
+        self.ui.advance()
+        self.assertEqual(len(self.ui.external_tools), 1)
+        self.assertEqual(self.ui.external_tools[0]["name"], "weather_now")
+        self.ui.render(preview_mock.MockImageModule.Image(640, 480))
 
     def test_53_schedule_view_hits_quick_add_and_describe(self):
         now = time.mktime((2026, 12, 23, 7, 30, 0, 0, 0, -1))
@@ -1827,7 +1833,7 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in self.ui._sheet_model("sleep")["rows"]], ["sleep_go", "wake_up"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("more")["rows"]], ["t_call", "t_ai", "t_remote"])
         self.assertEqual([t["id"] for t in self.ui._sheet_model("more")["tiles"]],
-                         ["t_photo", "t_vision", "t_social", "t_inbox", "t_delegate", "t_speak", "t_exit"])
+                         ["t_photo", "t_vision", "t_social", "t_inbox", "t_delegate", "t_aiscene", "t_speak", "t_exit"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("ai")["rows"]], ["ai_begin", "ai_clear"])
         self.assertEqual([r["id"] for r in self.ui._sheet_model("remote")["rows"]], ["remote_begin", "remote_clear"])
         # 训练抽屉附带本领熟练度横条；睡觉抽屉按状态切换 primary 高亮
@@ -2037,6 +2043,7 @@ class HomeDrawerSheetTests(unittest.TestCase):
             "diary": ["今日与我", "写今天的日记"],
             "achv": ["成就图鉴", "刷新进度"],
             "report": ["成长周报", "导出成长档案"],
+            "aiscene": ["AI 场景导演", "AI 场景", "本地"],
         }
         for kind in pet_main.SHEET_KINDS:
             texts.clear()
@@ -2165,14 +2172,14 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self._flush()
         self.assertEqual(self.calls, [])
         joined = self._render_texts()
-        for want in ("AI 设置", "已连接", "AI 助手已连接，可直接对话", "重新生成二维码", "清除 API Key",
+        for want in ("AI 设置", "云端已连接", "云端模型已连接，可直接对话", "重新生成二维码", "清除 API Key",
                      "gpt-4o-mini", "api.openai.com/v1", "权限 0600"):
             self.assertIn(want, joined)
         self.assertNotIn("配对码", joined)
 
-        # 清除 API Key：结果回填 ai_info，抽屉内状态变为未配置
+        # 清除 API Key：结果回填 ai_info，抽屉内状态变为未配置（仅本地规则模式）
         self.stub_response = {
-            "ok": True, "cleared": True, "reply": "已清除本机 AI Key，对话会回到本地模式。",
+            "ok": True, "cleared": True, "reply": "已清除本机 AI Key：未配置 Key 时仅走本地规则模式（离线可用）。",
             "ai": {"configured": False, "enabled": True, "model": "gpt-4o-mini",
                    "endpoint": "https://api.openai.com/v1", "note": "尚未配置个人 API Key"},
         }
@@ -2182,7 +2189,7 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertFalse(self.ui.ai_info.get("configured"))
         self.assertIsNone(self.ui._ai_setup)
         joined = self._render_texts()
-        for want in ("未配置", "等待生成二维码", "生成配对二维码", "当前未配置 API Key"):
+        for want in ("仅本地规则", "等待生成二维码", "生成配对二维码", "当前未配置 API Key"):
             self.assertIn(want, joined)
 
         # 再点生成二维码 → 收到 ai_config_changed 事件后立刻切回已连接态
@@ -2195,9 +2202,9 @@ class HomeDrawerSheetTests(unittest.TestCase):
         self.assertIsNone(self.ui._ai_setup)
         self.assertTrue(self.ui.ai_info.get("configured"))
         self.assertEqual(self.ui.ai_info.get("model"), "deepseek-chat")
-        self.assertTrue(self.ui.chat_messages and "AI 助手已连接" in self.ui.chat_messages[-1]["text"])
+        self.assertTrue(self.ui.chat_messages and "云端模型已连接" in self.ui.chat_messages[-1]["text"])
         joined = self._render_texts()
-        self.assertIn("AI 已连接", joined)
+        self.assertIn("云端模型已连接", joined)
         self.assertIn("deepseek-chat", joined)
         self.assertIn("api.deepseek.com/v1", joined)
 
@@ -2867,14 +2874,18 @@ class ScheduleUITests(unittest.TestCase):
         now = time.time()
         self.ui.pet["schedules"] = [
             {"id": "sch_a", "title": "闹钟响啦", "kind": "daily", "time": "07:00", "enabled": True,
-             "next_ts": now + 3600, "last_ts": now - 600, "last_ok": True, "run_count": 1},
+             "next_ts": now + 3600, "last_ts": now - 600, "last_ok": True, "run_count": 1, "last_result": ""},
             {"id": "sch_b", "title": "定时巡检", "kind": "interval", "every_min": 30, "enabled": True,
-             "next_ts": now + 60, "last_ts": now - 60, "last_ok": False, "run_count": 2},
+             "next_ts": now + 60, "last_ts": now - 60, "last_ok": False, "run_count": 2,
+             "last_result": "云端暂不可用，只送到提醒：定时巡检"},
         ]
         self.ui.view = "sched"
         joined = "\n".join(self._render_texts())
         self.assertIn("闹钟响啦", joined)
         self.assertIn("上次", joined)
+        # 任务记录第三行：上次结果摘要要直接显示在任务卡片上（正常巡检不进对话也能看到）
+        self.assertIn("云端暂不可用", joined)
+        self.assertIn("正常只记任务行", joined)
         self.assertNotIn("后台 Agent 未运行", joined, "在线时不该报警")
 
         self.ui.connected = False
@@ -3335,3 +3346,255 @@ class SceneThemeV36Tests(unittest.TestCase):
         self.assertEqual(self.ui._scene_face(now + 0.2), "tired")
         self.ui.scene_fx = {"kind": "snowball_throw", "start": now, "dur": 1.1}
         self.assertEqual(self.ui._scene_face(now + 0.2), "excited")
+
+
+class AiSceneV37Tests(unittest.TestCase):
+    """3.7 云端 AI 场景导演：抽屉入口/状态、场景意图、事件处理、全幅覆盖渲染、排队与过期回退。"""
+
+    def setUp(self):
+        self.ui = pet_main.PetApp()
+        self.ui.pet = {
+            "name": "果仔", "level": 3, "xp": 20, "xp_need": 80, "xp_ratio": 0.25,
+            "satiety": 70, "mood": 80, "energy": 60, "affection": 50, "nuts": 12,
+            "mood_face": "happy", "mood_label": "开心", "resting": False, "form": 2,
+            "stage_name": "松果精灵", "top_skill": "社交 Lv.2", "next_stage": {"level": 5, "name": "松果精灵"},
+            "unread": 0, "friend_count": 1, "memory_count": 4, "badges": ["初次贴贴"],
+            "skills": {"shell": {"label": "命令", "lv": 3}, "social": {"label": "社交", "lv": 2}},
+            "inbox": [],
+            "scene": {"theme_override": "winter_day", "snowman": 0, "last_event": "", "updated_ts": 0},
+        }
+        self.ui.bridge = {"peers": ["b"], "link_online": True, "mode": "direct"}
+        self.ui.target_peer = "b"
+        self.ui.connected = True
+        self.ui.ai_info = {"configured": True, "model": "MiniCPM5-1B", "image_model": "seedream-3.0"}
+        self.calls = []
+        self.stub_response = {
+            "ok": True, "reply": "好呀，正在用云端 AI 画新场景…", "message_id": "m-ai-scene",
+            "pending": [], "ai": {"pending": True},
+            "scene": {"theme_override": "winter_day", "snowman": 0, "auto_theme": "winter_day",
+                      "theme": "winter_day", "label": "冬·白天", "snowman_visible": False,
+                      "ai": {"status": "generating", "active": False, "id": "s1", "idea": "雪夜", "remaining": 9, "daily_cap": 10}},
+        }
+
+        def fake_action(body, timeout=15.0):
+            self.calls.append(dict(body))
+            return self.stub_response
+
+        self.ui.client.pet_action = fake_action
+        self.ui.client.pet_get = lambda path, timeout=3.0: {"ok": True}
+        self.ui.client.ensure_agent = lambda timeout=10.0: True
+
+    def _flush(self, timeout=2.5):
+        t0 = time.monotonic()
+        while self.ui.busy_op is not None and time.monotonic() - t0 < timeout:
+            self.ui.advance()
+            time.sleep(0.01)
+        self.ui.advance()
+
+    def _tap(self, xy):
+        x, y = xy
+        self.ui.handle_touch(x, y, False, True, False)
+        self.ui.handle_touch(x, y, False, False, True)
+
+    def _model_center(self, model, rid):
+        for bucket in ("rows", "tiles"):
+            for item in (model.get(bucket) or []):
+                if item.get("id") == rid:
+                    return center(item["rect"])
+        raise AssertionError(f"找不到控件 {rid}")
+
+    def _render(self):
+        dst = preview_mock.MockImageModule.Image(640, 480, preview_mock.MockImageModule.Format.FMT_RGB888)
+        self.ui.render(dst)
+        return dst
+
+    def _make_png(self, directory):
+        from PIL import Image
+        path = os.path.join(directory, "ai_scene_test.png")
+        Image.new("RGB", (64, 36), (120, 170, 220)).save(path)
+        return path
+
+    def test_108_more_entry_and_aiscene_sheet_states(self):
+        # 「更多」抽屉新增 AI 场景磁贴，且仍保持 4 列 2 行不增高
+        self.ui.sheet = {"kind": "more"}
+        model = self.ui._sheet_model("more")
+        ids = [t["id"] for t in model["tiles"]]
+        self.assertIn("t_aiscene", ids)
+        self.assertEqual(len(model["tiles"]), 8)
+        # 点击磁贴进入 AI 场景导演抽屉
+        self._tap(self._model_center(model, "t_aiscene"))
+        self.assertEqual(self.ui.sheet.get("kind"), "aiscene")
+
+        # 未配置 Key：引导去 AI 设置
+        self.ui.ai_info = {"configured": False}
+        model = self.ui._sheet_model("aiscene")
+        self.assertEqual([r["id"] for r in model["rows"]], ["aiscene_ai_settings", "aiscene_close"])
+        self.assertIn("AI 设置", model["subtitle"])
+        self._tap(self._model_center(model, "aiscene_ai_settings"))
+        self.assertEqual(self.ui.sheet.get("kind"), "ai")
+
+        # 已配置对话模型但缺生图模型：同样引导去设置
+        self.ui.ai_info = {"configured": True, "model": "m", "image_model": ""}
+        self.ui.sheet = {"kind": "aiscene"}
+        model = self.ui._sheet_model("aiscene")
+        self.assertEqual([r["id"] for r in model["rows"]], ["aiscene_ai_settings", "aiscene_close"])
+        self.assertIn("生图模型", model["subtitle"])
+
+        # 已就绪且空闲：即兴 + 3 个预设 + 关闭
+        self.ui.ai_info = {"configured": True, "model": "m", "image_model": "seedream-3.0"}
+        self.ui.pet["scene"]["ai"] = {"status": "idle", "active": False, "remaining": 8, "daily_cap": 10}
+        model = self.ui._sheet_model("aiscene")
+        self.assertEqual([r["id"] for r in model["rows"]],
+                         ["aiscene_random", "aiscene_preset_snow", "aiscene_preset_spring", "aiscene_preset_night", "aiscene_clear"])
+        self.assertIn("8/10", model["subtitle"])
+        self._render()
+
+        # 绘制中：显示进行中卡片，不再重复触发
+        self.ui.pet["scene"]["ai"] = {"status": "generating", "active": False, "idea": "雪夜小木屋", "remaining": 9, "daily_cap": 10}
+        model = self.ui._sheet_model("aiscene")
+        self.assertEqual(model["rows"][0]["id"], "aiscene_busy")
+        self.assertIn("正在画", model["subtitle"])
+        self._render()
+
+        # 展示中：描述与按钮文案变化
+        self.ui.pet["scene"]["ai"] = {"status": "ready", "active": True, "path": "/tmp/none.png", "title": "雪夜小木屋",
+                                      "remaining_s": 3600, "remaining": 9, "daily_cap": 10}
+        model = self.ui._sheet_model("aiscene")
+        self.assertIn("展示中", model["subtitle"])
+        self.assertIn("收起 AI 场景", [r["title"] for r in model["rows"]])
+        self._render()
+
+    def test_109_aiscene_rows_dispatch_scene_intent(self):
+        self.ui.sheet = {"kind": "aiscene"}
+        self.ui.pet["scene"]["ai"] = {"status": "idle", "active": False, "remaining": 8, "daily_cap": 10}
+        # 即兴一张
+        self._tap(self._model_center(self.ui._sheet_model("aiscene"), "aiscene_random"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "scene")
+        self.assertEqual(self.calls[-1]["action"], "ai_scene")
+        self.assertEqual(self.calls[-1].get("idea", ""), "")
+        self.assertEqual(self.calls[-1]["source"], "drawer")
+        self.assertIsNone(self.ui.sheet)
+        # 预设灵感：带画面描述
+        self.ui.sheet = {"kind": "aiscene"}
+        self._tap(self._model_center(self.ui._sheet_model("aiscene"), "aiscene_preset_snow"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["action"], "ai_scene")
+        self.assertIn("雪", self.calls[-1]["idea"])
+        # 收起 AI 场景
+        self.ui.pet["scene"]["ai"] = {"status": "ready", "active": True, "path": "/tmp/none.png", "remaining": 8, "daily_cap": 10}
+        self.ui.sheet = {"kind": "aiscene"}
+        self._tap(self._model_center(self.ui._sheet_model("aiscene"), "aiscene_clear"))
+        self._flush()
+        self.assertEqual(self.calls[-1]["action"], "clear_ai")
+        # 未配置时点「先不用」仅关闭抽屉，不发请求
+        self.ui.ai_info = {"configured": False}
+        self.ui.sheet = {"kind": "aiscene"}
+        before = len(self.calls)
+        self._tap(self._model_center(self.ui._sheet_model("aiscene"), "aiscene_close"))
+        self._flush()
+        self.assertEqual(len(self.calls), before)
+
+    def test_110_ai_scene_events_render_image_and_pill(self):
+        texted = []
+        orig_text = pet_main.draw_text
+
+        def spy_text(dst, x, y, text, color, font="pet16"):
+            texted.append(str(text))
+            return orig_text(dst, x, y, text, color, font)
+
+        tmp = tempfile.mkdtemp(prefix="ai_scene_ui_")
+        try:
+            path = self._make_png(tmp)
+            # 1) 生成中事件：状态切 generating，气泡提示
+            self.ui._handle_scene_event({"action": "ai_generating", "id": "s1", "idea": "雪夜小木屋", "source": "drawer",
+                                         "text": "正在用云端 AI 画「雪夜小木屋」…"})
+            self.assertEqual(self.ui.pet["scene"]["ai"]["status"], "generating")
+            self.assertIn("正在画", self.ui.bubble)
+            self.assertFalse(self.ui._ai_scene_active())
+            texted.clear()
+            with mock.patch.object(pet_main, "draw_text", side_effect=spy_text):
+                self._render()
+            self.assertIn("AI 绘制中…", "\n".join(texted))
+
+            # 2) 完成事件：ready + active，写回 pid，清缓存
+            now_ts = time.time()
+            self.ui._handle_scene_event({
+                "action": "ai_scene", "id": "s1", "path": path, "title": "雪夜小木屋", "caption": "炉火暖暖的，我在雪地里打滚",
+                "director": "cloud", "source": "drawer", "ts": now_ts, "expires_ts": now_ts + 3600,
+                "scene": {"theme_override": "winter_day", "snowman": 0, "ai": {"status": "ready", "active": True, "id": "s1",
+                          "path": path, "title": "雪夜小木屋", "remaining_s": 3600, "remaining": 9, "daily_cap": 10}},
+            })
+            self.assertTrue(self.ui._ai_scene_active())
+            self.assertEqual(self.ui.pet["scene"]["ai"]["title"], "雪夜小木屋")
+            self.assertIn("炉火", self.ui.bubble)
+            self.assertEqual(self.ui.title, "AI 场景 · 雪夜小木屋")
+            img = self.ui._ai_scene_image()
+            self.assertIsNotNone(img)
+            self.assertEqual(self.ui._ai_scene_img_key, path)
+            # 渲染时绘整幅 AI 图 + 「AI 场景」胶囊，且跳过本地天气/精灵动态层
+            texted.clear()
+            with mock.patch.object(pet_main, "draw_text", side_effect=spy_text), \
+                 mock.patch.object(self.ui, "_render_scene_weather", wraps=self.ui._render_scene_weather) as m_weather, \
+                 mock.patch.object(pet_main, "_asset_scene", wraps=pet_main._asset_scene) as m_sprite:
+                self._render()
+                self.assertGreaterEqual(m_weather.call_count, 0)
+                self.assertEqual(m_weather.call_count, 0)
+                self.assertEqual(m_sprite.call_count, 0)
+            joined = "\n".join(texted)
+            self.assertIn("AI 场景", joined)
+            self.assertIn("炉火暖暖的", joined)
+
+            # 3) 过期：自动回退本地场景（active=False，取图返回 None）
+            self.ui.pet["scene"]["ai"]["expires_ts"] = time.time() - 5
+            self.assertFalse(self.ui._ai_scene_active())
+            self.assertIsNone(self.ui._ai_scene_image())
+            with mock.patch.object(self.ui, "_render_scene_weather", wraps=self.ui._render_scene_weather) as m_weather:
+                self._render()
+                self.assertGreaterEqual(m_weather.call_count, 1)
+
+            # 4) 失败事件：清路径回退本地并给出提示
+            self.ui._handle_scene_event({"action": "ai_scene_error", "id": "s1", "text": "HTTP 404 image model not found"})
+            ai = self.ui._scene_ai()
+            self.assertEqual(ai["status"], "error")
+            self.assertFalse(ai["active"])
+            self.assertEqual(ai["path"], "")
+            self.assertIn("没画成", self.ui.title)
+            self.assertIn("本地季节", self.ui.reply)
+
+            # 5) 本地主题切换时后端静默清理事件：静默回本地不覆盖对话
+            self.ui.pet["scene"]["ai"] = {"status": "ready", "active": True, "path": path, "expires_ts": time.time() + 3600, "title": "x"}
+            self.ui.title = "保持不动"
+            self.ui._handle_scene_event({"action": "ai_scene_clear", "silent": True,
+                                         "scene": {"theme_override": "spring_day", "ai": {"status": "idle", "active": False, "path": ""}}})
+            self.assertEqual(self.ui._scene_ai()["status"], "idle")
+            self.assertEqual(self.ui.title, "保持不动")
+            self.assertEqual(self.ui.pet["scene"]["theme_override"], "spring_day")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_111_ai_scene_image_load_failure_falls_back_locally(self):
+        bad = os.path.join(tempfile.gettempdir(), "not_exist_ai_scene_9f8e7d.png")
+        self.ui.pet["scene"]["ai"] = {"status": "ready", "active": True, "path": bad, "expires_ts": time.time() + 3600}
+        self.assertIsNone(self.ui._ai_scene_image())
+        # 失败后在冷却窗口内不反复尝试加载
+        self.assertEqual(self.ui._ai_scene_img_tried_path, bad)
+        # 本地新图路径写入后缓存重置
+        self.ui._patch_scene_ai({"path": bad + "2"})
+        self.assertEqual(self.ui._ai_scene_img_tried_path, "")
+        # 渲染仍能回退本地季节场景不报错
+        with mock.patch.object(self.ui, "_render_scene_weather", wraps=self.ui._render_scene_weather) as m_weather:
+            self._render()
+            self.assertGreaterEqual(m_weather.call_count, 1)
+
+    def test_112_scene_tool_driven_home_and_voice_intent_execute_scene(self):
+        # execute_intent(kind="scene") 走 scene 协议（AI 语音工具 / 经 LLM 工具调用回来也走这条）
+        self.ui.execute_intent({"kind": "scene", "action": "ai_scene", "idea": "樱花树下野餐", "source": "voice"})
+        self._flush()
+        self.assertEqual(self.calls[-1]["op"], "scene")
+        self.assertEqual(self.calls[-1]["action"], "ai_scene")
+        self.assertEqual(self.calls[-1]["idea"], "樱花树下野餐")
+        self.assertEqual(self.calls[-1]["source"], "voice")
+        self.ui.execute_intent({"kind": "scene", "action": "clear_ai"})
+        self._flush()
+        self.assertEqual(self.calls[-1]["action"], "clear_ai")

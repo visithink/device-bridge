@@ -132,6 +132,45 @@ def build(out_dir: Path):
     ui = make_ui("winter_morning", time.time() - 60)
     fx.append(("winter_morning_9am", shot(ui, pdir / "fx_winter_morning_9am.png")))
     grid(fx, out_dir / "scene_interactions.jpg", cols=3)
+
+    # 3.7 云端 AI 场景导演：整幅覆盖舞台 + AI 场景抽屉四种状态
+    demo = HERE / "previews" / "ai_scene_demo.jpg"
+    if demo.is_file():
+        ai_items = []
+        now_ts = time.time()
+        ui = make_ui("winter_night", 0.0)
+        ui.ai_info = {"configured": True, "enabled": True, "model": "MiniCPM5-1B", "image_model": "seedream-3.0"}
+        ui.pet["scene"]["ai"] = {
+            "status": "ready", "active": True, "path": str(demo), "title": "雪夜小木屋",
+            "caption": "炉火暖暖的，我在雪地里打滚", "remaining_s": 3600, "remaining": 8, "daily_cap": 10,
+            "expires_ts": now_ts + 3600, "ts": now_ts,
+        }
+        ui._reset_ai_scene_cache()
+        ui.bubble = "炉火暖暖的，我在雪地里打滚"
+        ui.bubble_until = time.monotonic() + 20
+        ai_items.append(("ai_scene_stage_cover", shot(ui, pdir / "ai_stage_cover.png")))
+        ui.sheet = {"kind": "aiscene"}
+        ai_items.append(("aiscene_sheet_active", shot(ui, pdir / "ai_sheet_active.png")))
+        ui2 = make_ui("winter_night", 0.0)
+        ui2.ai_info = {"configured": True, "enabled": True, "model": "MiniCPM5-1B", "image_model": "seedream-3.0"}
+        ui2.pet["scene"]["ai"] = {"status": "idle", "active": False, "remaining": 8, "daily_cap": 10}
+        ui2.sheet = {"kind": "aiscene"}
+        ai_items.append(("aiscene_sheet_idle", shot(ui2, pdir / "ai_sheet_idle.png")))
+        ui3 = make_ui("winter_night", 0.0)
+        ui3.ai_info = {"configured": True, "enabled": True, "model": "MiniCPM5-1B", "image_model": ""}
+        ui3.sheet = {"kind": "aiscene"}
+        ai_items.append(("aiscene_sheet_need_setup", shot(ui3, pdir / "ai_sheet_need_setup.png")))
+        ui4 = make_ui("winter_night", 0.0)
+        ui4.ai_info = {"configured": True, "enabled": True, "model": "MiniCPM5-1B", "image_model": "seedream-3.0"}
+        ui4.pet["scene"]["ai"] = {"status": "generating", "active": False, "idea": "雪夜小木屋", "remaining": 9, "daily_cap": 10}
+        ui4.sheet = {"kind": "aiscene"}
+        ai_items.append(("aiscene_sheet_generating", shot(ui4, pdir / "ai_sheet_generating.png")))
+        ui5 = make_ui("spring_day", 0.0)
+        ui5.ai_info = {"configured": True, "enabled": True, "model": "MiniCPM5-1B", "image_model": "seedream-3.0"}
+        ui5.pet["scene"]["ai"] = {"status": "idle", "active": False, "remaining": 8, "daily_cap": 10}
+        ui5.sheet = {"kind": "more"}
+        ai_items.append(("more_sheet_with_ai_scene_tile", shot(ui5, pdir / "ai_more_sheet.png")))
+        grid(ai_items, out_dir / "ai_scene_v37.jpg", cols=2)
     return out_dir
 
 

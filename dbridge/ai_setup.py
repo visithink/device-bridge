@@ -184,6 +184,16 @@ def _validate_key(value: Any) -> str:
     return text
 
 
+def _validate_image_model(value: Any) -> str:
+    """生图模型可选：留空表示不启用云端 AI 场景；填写时须为不含空格的 ASCII 名称。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if len(text) > 80 or any(not (33 <= ord(ch) <= 126) for ch in text):
+        raise ValueError("生图模型格式无效（应为不含空格的 ASCII 字符，可留空）")
+    return text
+
+
 def _parse_form(payload: dict[str, Any]) -> tuple[str, str, str]:
     provider = str(payload.get("provider") or "").strip()[:24]
     endpoint = _validate_endpoint(payload.get("endpoint"))
@@ -311,6 +321,7 @@ class AiSetupManager:
             "configured": configured,
             "enabled": enabled,
             "model": model,
+            "image_model": str(cfg.get("image_model") or ""),
             "endpoint": endpoint,
             "note": note,
         }
@@ -460,7 +471,7 @@ class AiSetupManager:
             "ok": True,
             "cleared": existed,
             "ai": snap,
-            "reply": "已清除本机 AI Key，对话会回到本地模式。" if existed else "本机还没有配置 AI Key。",
+            "reply": "已清除本机 AI Key：未配置 Key 时仅走本地规则模式（离线可用）。" if existed else "本机还没有配置 AI Key。",
         }
 
     # ------------------------------------------------------- HTTP API impl
@@ -505,6 +516,7 @@ class AiSetupManager:
             return status, {"ok": False, "error": msg}
         try:
             endpoint, model, key = _parse_form(payload)
+            image_model = _validate_image_model(payload.get("image_model"))
         except ValueError as exc:
             return 400, {"ok": False, "error": str(exc)}
         allowed, limit_msg = self._consume_probe_slot()
@@ -516,6 +528,7 @@ class AiSetupManager:
         return 200, {
             "ok": True,
             "model": model,
+            "image_model": image_model,
             "endpoint": endpoint,
             "latency_ms": int(res.get("latency_ms") or 0),
             "reply": str(res.get("reply") or ""),
@@ -528,6 +541,7 @@ class AiSetupManager:
             return status, {"ok": False, "error": msg}
         try:
             endpoint, model, key = _parse_form(payload)
+            image_model = _validate_image_model(payload.get("image_model"))
         except ValueError as exc:
             return 400, {"ok": False, "error": str(exc)}
         allowed, limit_msg = self._consume_probe_slot()
@@ -543,7 +557,7 @@ class AiSetupManager:
             if self._session is not sess_ref or self._session is None or self._session.get("used"):
                 return 410, {"ok": False, "error": "配对已失效，请在板子上重新生成二维码。"}
             try:
-                self._persist(endpoint, model, key)
+                self._persist(endpoint, model, key, image_model=image_model)
             except BridgeError as exc:
                 return 500, {"ok": False, "error": str(exc.message or "保存失败")[:180]}
             self._session["used"] = True
@@ -556,6 +570,7 @@ class AiSetupManager:
             "ok": True,
             "message": "已保存并立刻生效",
             "model": model,
+            "image_model": image_model,
             "endpoint": endpoint,
             "latency_ms": int(res.get("latency_ms") or 0),
             "reply": str(res.get("reply") or ""),
@@ -567,7 +582,7 @@ class AiSetupManager:
         path = getattr(self.agent.config, "config_path", None) or getattr(self.agent, "config_path", None)
         return str(path) if path else None
 
-    def _persist(self, endpoint: str, model: str, key: str) -> None:
+    def _persist(self, endpoint: str, model: str, key: str, image_model: str = "") -> None:
         key_path = self._key_path()
         key_existed = key_path.exists()
         old_key: bytes | None = None
@@ -602,6 +617,10 @@ class AiSetupManager:
             raw["ai"]["endpoint"] = endpoint
             raw["ai"]["model"] = model
             raw["ai"]["enabled"] = True
+            if image_model:
+                raw["ai"]["image_model"] = image_model
+            else:
+                raw["ai"].pop("image_model", None)
             try:
                 mode = 0o600
                 p = Path(cfg_path)
@@ -618,6 +637,10 @@ class AiSetupManager:
         cfg["endpoint"] = endpoint
         cfg["model"] = model
         cfg["enabled"] = True
+        if image_model:
+            cfg["image_model"] = image_model
+        else:
+            cfg.pop("image_model", None)
         if not cfg.get("api_key_file"):
             cfg["api_key_file"] = str(key_path)
         eng = getattr(self.agent, "_pet_engine", None)
@@ -626,10 +649,14 @@ class AiSetupManager:
                 eng.ai_cfg["endpoint"] = endpoint
                 eng.ai_cfg["model"] = model
                 eng.ai_cfg["enabled"] = True
+                if image_model:
+                    eng.ai_cfg["image_model"] = image_model
+                else:
+                    eng.ai_cfg.pop("image_model", None)
                 eng.ai_enabled = True
                 eng.model = model
                 eng._cached_key_value = key
-                eng.emit("ai_config_changed", configured=True, model=model, endpoint=endpoint)
+                eng.emit("ai_config_changed", configured=True, model=model, endpoint=endpoint, image_model=image_model)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -887,6 +914,11 @@ input::placeholder{color:#5f757c}
         <div class="input-wrap"><input id="model" name="model" type="text" spellcheck="false" autocapitalize="off" placeholder="例如 MiniCPM5-1B"></div>
       </div>
       <div class="field">
+        <label for="imageModel">生图模型（可选 · 用于云端 AI 场景）</label>
+        <div class="input-wrap"><input id="imageModel" name="image_model" type="text" spellcheck="false" autocapitalize="off" placeholder="例如 seedream-3.0 / gpt-image-1，留空则关闭"></div>
+        <div class="hint">与对话共用上面的服务地址和 Key，需要服务商支持 OpenAI 兼容的 /images/generations；留空时宠物仍可使用本地四季场景。</div>
+      </div>
+      <div class="field">
         <label for="apiKey">个人 API Key</label>
         <div class="input-wrap">
           <input id="apiKey" name="api_key" class="key-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="粘贴你的 API Key">
@@ -927,7 +959,7 @@ input::placeholder{color:#5f757c}
   var code = new URLSearchParams(location.search).get('code') || '';
   var state = { providers: [], expiresAt: 0, timer: null, busy: false, current: null };
   var $ = function (id) { return document.getElementById(id); };
-  var inputs = { endpoint: $('endpoint'), model: $('model'), key: $('apiKey') };
+  var inputs = { endpoint: $('endpoint'), model: $('model'), imageModel: $('imageModel'), key: $('apiKey') };
   var resultBox = $('result');
 
   function setResult(kind, title, detail) {
@@ -989,6 +1021,7 @@ input::placeholder{color:#5f757c}
       box.appendChild(b);
     });
     var ep = (ai && ai.endpoint) || ''; var md = (ai && ai.model) || '';
+    inputs.imageModel.value = (ai && ai.image_model) || '';
     var matched = '';
     state.providers.forEach(function (p) { if (p.endpoint && (p.endpoint.replace(/\/+$/, '') === ep.replace(/\/+$/, ''))) { matched = p.id; } });
     if (!matched) { matched = 'custom'; }
@@ -1019,6 +1052,7 @@ input::placeholder{color:#5f757c}
       provider: state.current || 'custom',
       endpoint: inputs.endpoint.value.trim(),
       model: inputs.model.value.trim(),
+      image_model: inputs.imageModel.value.trim(),
       api_key: inputs.key.value.trim()
     };
   }
@@ -1027,6 +1061,7 @@ input::placeholder{color:#5f757c}
     if (!p.endpoint) { return '请填写服务地址'; }
     if (!/^https?:\/\//i.test(p.endpoint)) { return '服务地址需以 http:// 或 https:// 开头'; }
     if (!p.model) { return '请填写模型名称'; }
+    if (p.image_model && !/^[\x21-\x7e]{1,80}$/.test(p.image_model)) { return '生图模型应为不含空格和中文的英文/数字名称，可留空'; }
     if (!p.api_key) { return '请填写 API Key'; }
     return '';
   }
@@ -1068,6 +1103,7 @@ input::placeholder{color:#5f757c}
       d.appendChild(document.createTextNode(v || '—')); meta.appendChild(d);
     }
     line('模型', data.model);
+    line('生图模型', data.image_model || '未配置（云端 AI 场景不可用）');
     line('服务地址', data.endpoint);
     line('验证耗时', data.latency_ms ? data.latency_ms + ' ms' : '已通过');
     if (data.reply) { line('模型回复', data.reply); }

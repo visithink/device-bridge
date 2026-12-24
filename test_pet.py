@@ -1555,6 +1555,64 @@ class ScheduleReliabilityTests(PetEngineCase):
             self.eng.chat_lock.release()
         self.assertTrue(r.get("busy"), r)
 
+    def test_75_schedule_success_only_records_task_row(self):
+        # 评审回归：正常完成的巡检只写任务行，不进对话历史、不推 reply/bubble 事件，
+        # 避免同一次巡检在对话流里留下「普通回复 + ⏰ 巡检结果」两条近似消息
+        sid = self._due()
+        st = self.eng.state
+        hist_before = [dict(h) for h in (st.data.get("history") or [])]
+        ev_before = int(self.eng.events_after(0).get("last_seq") or 0)
+        with mock.patch.object(self.eng, "_run_brain", return_value={"ok": True, "reply": "温度 45.4℃，内存充足，一切正常。"}) as m_brain:
+            sched = [s for s in st.public_schedules() if s["id"] == sid][0]
+            self.eng._run_schedule_task(sched)
+            self.assertTrue(m_brain.called)
+            self.assertFalse(m_brain.call_args.kwargs.get("record_owner_history", True), "定时任务轮次不得写对话历史")
+            self.assertFalse(m_brain.call_args.kwargs.get("allow_reflex", True), "定时任务不得走 shell 反射")
+        self.assertFalse(getattr(self.eng, "_scheduled_turn", False), "静默标记必须在轮次结束后复位")
+        pub = [s for s in st.public_schedules() if s["id"] == sid][0]
+        self.assertTrue(pub["last_ok"], pub)
+        self.assertIn("45.4", pub["last_result"])
+        self.assertGreater(pub["last_ts"], 0)
+        self.assertEqual([dict(h) for h in (st.data.get("history") or [])], hist_before, "正常巡检不应写入对话历史")
+        evs = self.eng.events_after(ev_before).get("events") or []
+        types = [e.get("type") for e in evs]
+        self.assertNotIn("reply", types)
+        self.assertNotIn("bubble", types)
+        self.assertIn("task_done", types)
+
+    def test_76_schedule_failure_enters_chat_flow(self):
+        # 失败 / 云端不可用 / 需要主人决策时才进对话流并弹提醒
+        sid = self._due()
+        st = self.eng.state
+        ev_before = int(self.eng.events_after(0).get("last_seq") or 0)
+        with mock.patch.object(self.eng, "_run_brain", return_value={"ok": False, "degraded": True, "reply": ""}):
+            sched = [s for s in st.public_schedules() if s["id"] == sid][0]
+            self.eng._run_schedule_task(sched)
+        pub = [s for s in st.public_schedules() if s["id"] == sid][0]
+        self.assertFalse(pub["last_ok"])
+        self.assertIn("云端暂不可用", pub["last_result"])
+        hist = st.data.get("history") or []
+        self.assertEqual(hist[-2].get("content"), "[定时任务·异常]")
+        self.assertIn("⏰", hist[-1].get("content"))
+        types = [e.get("type") for e in (self.eng.events_after(ev_before).get("events") or [])]
+        self.assertIn("bubble", types)
+        self.assertIn("task_done", types)
+
+    def test_77_schedule_pending_confirm_is_a_decision_point(self):
+        # 定时任务若触发高危确认（需要主人决策）：不记成功，转入对话流，由确认卡片交给主人处理
+        sid = self._due()
+        st = self.eng.state
+        with mock.patch.object(self.eng, "_run_brain", return_value={"ok": True, "mode": "pending_confirm",
+                                                                    "reply": "需要你确认后才会执行。",
+                                                                    "pending": [{"confirm_id": "c1"}]}):
+            sched = [s for s in st.public_schedules() if s["id"] == sid][0]
+            self.eng._run_schedule_task(sched)
+        pub = [s for s in st.public_schedules() if s["id"] == sid][0]
+        self.assertFalse(pub["last_ok"])
+        self.assertIn("需要你确认", pub["last_result"])
+        hist = st.data.get("history") or []
+        self.assertEqual(hist[-2].get("content"), "[定时任务·异常]")
+
 
 class TurnTraceAndClaimTests(PetEngineCase):
     """P0-1 每轮轨迹 turns.jsonl + P0-3 「声称已做却没调任何工具」一致性校验。"""
@@ -2331,3 +2389,891 @@ class SceneV36Tests(PetEngineCase):
         self.assertIn("动态场景", prompt)
         self.assertIn("pet_scene", prompt)
         self.assertIn("雪人", prompt)
+
+
+class SceneAiV37Tests(PetEngineCase):
+    """3.7 云端实时生图 / 场景导演：状态配额 TTL、导演兜底、生图参数重试、后台工作线程、语音/工具入口。"""
+
+    PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"x" * 300
+    JPG_BYTES = b"\xff\xd8\xff\xe0" + b"x" * 300
+
+    def _wait_ready(self, timeout=4.0, not_status="generating"):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            st = self.eng.state.scene_snapshot()["ai"]["status"]
+            if st != not_status and not self.eng._ai_scene_lock.locked():
+                return st
+            time.sleep(0.02)
+        return self.eng.state.scene_snapshot()["ai"]["status"]
+
+    def test_206_scene_ai_state_quota_ttl_reset_clean_and_caps(self):
+        from dbridge import pet_scene_ai as sai
+        now = time.mktime((2026, 12, 24, 10, 0, 0, 0, 0, -1))
+        snap = self.eng.state.scene_snapshot(now=now)["ai"]
+        self.assertEqual(snap["status"], "idle")
+        self.assertFalse(snap["active"])
+        self.assertEqual((snap["used_today"], snap["daily_cap"], snap["remaining"]), (0, 10, 10))
+        self.assertFalse(snap["auto_enabled"])
+        ai_caps = {"daily_cap": 3, "auto_cap": 1, "auto_enabled": True, "auto_gap_s": 600}
+        snap = self.eng.state.scene_snapshot(now=now, ai_caps=ai_caps)["ai"]
+        self.assertEqual((snap["daily_cap"], snap["auto_cap"], snap["remaining"]), (3, 1, 3))
+        self.assertTrue(snap["auto_enabled"])
+        self.assertEqual(snap["auto_gap_s"], 600.0)
+        # ui_snapshot 透传 ai_caps
+        ui_snap = self.eng.state.ui_snapshot("board_a", ai_caps=ai_caps)["scene"]["ai"]
+        self.assertEqual(ui_snap["daily_cap"], 3)
+        self.assertEqual(self.eng.state.ui_snapshot("board_a")["scene"]["ai"]["daily_cap"], 10)
+
+        # 配额检查：初始可生成 → 生成中 busy → 冷却 cooldown
+        self.assertEqual(self.eng.state.can_generate_ai_scene(now), (True, ""))
+        began = self.eng.state.begin_ai_scene("s1", "雪夜小木屋", "drawer", now=now)
+        self.assertEqual(began["status"], "generating")
+        self.assertEqual(began["used_today"], 1)
+        self.assertEqual(began["remaining"], 9)
+        self.assertEqual(self.eng.state.can_generate_ai_scene(now + 1), (False, "busy"))
+        # id 不匹配的完成结果被丢弃
+        self.assertIsNone(self.eng.state.finish_ai_scene("other", "/tmp/x.jpg", "t", "c", now=now + 2))
+        done = self.eng.state.finish_ai_scene("s1", "/tmp/ai_scene_s1.png", "雪夜小木屋", "炉火暖暖的", "prompt", now=now + 2, ttl_s=120)
+        self.assertEqual(done["status"], "ready")
+        self.assertTrue(done["active"])
+        self.assertEqual(done["path"], "/tmp/ai_scene_s1.png")
+        self.assertEqual(done["title"], "雪夜小木屋")
+        self.assertEqual(done["total"], 1)
+        self.assertEqual(done["last_title"], "雪夜小木屋")
+        self.assertEqual(done["last_idea"], "雪夜小木屋")
+        self.assertEqual(done["remaining_s"], 120)
+        self.assertEqual(self.eng.state.can_generate_ai_scene(now + 4, cooldown_s=3.0), (False, "cooldown"))
+        self.assertEqual(self.eng.state.can_generate_ai_scene(now + 5.5, cooldown_s=3.0), (True, ""))
+        # 每日额度上限
+        self.assertEqual(self.eng.state.can_generate_ai_scene(now + 5.5, daily_cap=1), (False, "quota"))
+        # 过期后 active=False 且不再暴露 path/expires
+        exp = self.eng.state.scene_snapshot(now=now + 200)["ai"]
+        self.assertFalse(exp["active"])
+        self.assertEqual(exp["path"], "")
+        self.assertEqual(exp["expires_ts"], 0.0)
+        self.assertEqual(exp["remaining_s"], 0)
+
+        # 自动导演：配额/间隔与失败退额度
+        self.assertEqual(self.eng.state.can_generate_ai_scene(now + 10, auto=True, auto_cap=1), (True, ""))
+        self.eng.state.begin_ai_scene("s2", "自动想法", "auto", now=now + 10, auto=True)
+        failed = self.eng.state.fail_ai_scene("s2", "HTTP 500 boom", now=now + 12)
+        self.assertEqual(failed["status"], "error")
+        self.assertIn("HTTP 500", failed["error"])
+        self.assertEqual(failed["used_today"], 1, "失败不占每日额度")
+        self.assertEqual(failed["auto_used_today"], 0, "失败不占自动额度")
+        # 自动成功一次后：auto_quota 与 auto_gap
+        self.eng.state.begin_ai_scene("s3", "自动想法2", "auto", now=now + 20, auto=True)
+        self.eng.state.finish_ai_scene("s3", "/tmp/ai_scene_s3.jpg", "自动", "旁白", now=now + 21)
+        self.assertEqual(self.eng.state.can_generate_ai_scene(now + 100, auto=True, auto_cap=1), (False, "auto_quota"))
+        self.assertEqual(self.eng.state.can_generate_ai_scene(now + 100, auto=True, auto_cap=5, auto_gap_s=1800), (False, "auto_gap"))
+        self.assertEqual(self.eng.state.can_generate_ai_scene(now + 2000, auto=True, auto_cap=5, auto_gap_s=1800), (True, ""))
+
+        # 清除：回到 idle、保留配额
+        cleared = self.eng.state.clear_ai_scene(now=now + 30)
+        self.assertEqual(cleared["status"], "idle")
+        self.assertEqual(cleared["path"], "")
+        self.assertEqual(cleared["title"], "")
+        self.assertEqual(cleared["used_today"], 2)
+        # 跨天自动重置计数
+        with self.eng.state.lock:
+            self.eng.state.data["scene"]["ai"]["day"] = "2000-01-01"
+        fresh = self.eng.state.scene_snapshot(now=now + 90000)["ai"]
+        self.assertEqual((fresh["used_today"], fresh["auto_used_today"], fresh["remaining"]), (0, 0, 10))
+
+        # 遗留 generating 加载时标为中断错误；非法状态归 idle
+        stale = pet_state._clean_scene_ai({"status": "generating", "used_today": 4}, now)
+        self.assertEqual(stale["status"], "error")
+        self.assertIn("中断", stale["error"])
+        self.assertEqual(stale["used_today"], 4)
+        self.assertEqual(pet_state._clean_scene_ai({"status": "weird"}, now)["status"], "idle")
+        self.assertEqual(pet_state._clean_scene_ai(None, now)["status"], "idle")
+        # 旧存档没有 scene.ai：load 自动补齐
+        self.eng.state.save()
+        raw = json.loads((self.tmp / "state_a.json").read_text(encoding="utf-8"))
+        raw["scene"].pop("ai", None)
+        old_path = self.tmp / "state_old_ai.json"
+        old_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        old = pet_state.PetState(old_path, name="果仔")
+        old_ai = old.scene_snapshot()["ai"]
+        self.assertEqual(old_ai["status"], "idle")
+        self.assertEqual(old_ai["daily_cap"], 10)
+
+    def test_207_scene_cfg_and_board_image_client(self):
+        from dbridge import pet_scene_ai as sai
+        cfg = sai.scene_cfg(
+            {"endpoint": "https://api.example/v1", "image_model": "ai-model", "scene_auto": "no", "scene_daily_cap": "4"},
+            {"image_model": "pet-model", "image_endpoint": "https://img.example/v1/images/generations",
+             "image_size": "1024x576", "scene_auto": "yes", "scene_daily_cap": "6", "scene_auto_cap": "2",
+             "scene_auto_gap_s": "30", "scene_ttl_s": "10"},
+        )
+        self.assertEqual(cfg["image_model"], "pet-model")
+        self.assertEqual(cfg["image_endpoint"], "https://img.example/v1/images/generations")
+        self.assertEqual(cfg["daily_cap"], 6)
+        self.assertEqual(cfg["auto_cap"], 2)
+        self.assertEqual(cfg["auto_gap_s"], 300.0, "自动间隔下限 300s")
+        self.assertEqual(cfg["ttl_s"], 120.0, "TTL 下限 120s")
+        self.assertTrue(cfg["auto_enabled"])
+        default_cfg = sai.scene_cfg({}, {})
+        self.assertEqual(default_cfg["image_model"], "")
+        self.assertFalse(default_cfg["auto_enabled"])
+        self.assertEqual(default_cfg["image_size"], "1024x576")
+        self.assertEqual(sai.caps_for_state(cfg), {"daily_cap": 6, "auto_cap": 2, "auto_enabled": True, "auto_gap_s": 300.0})
+        # endpoint 兼容用户把 /images/generations 写进 endpoint
+        self.assertEqual(pet_board.endpoint_url("https://api.example/v1/images/generations", ""), "https://api.example/v1")
+        self.assertEqual(pet_board.endpoint_url("https://api.example/v1/", "/images/generations"), "https://api.example/v1/images/generations")
+
+        # 响应解析：b64_json（含 data: 前缀）与 url 下载
+        import base64
+        data = {"data": [{"b64_json": "data:image/png;base64," + base64.b64encode(self.PNG_BYTES).decode()}]}
+        blob, ext = pet_board.image_bytes_from_response(data)
+        self.assertEqual((blob, ext), (self.PNG_BYTES, "png"))
+        blob2, ext2 = pet_board.image_bytes_from_response({"data": [{"b64_json": base64.b64encode(self.JPG_BYTES).decode()}]})
+        self.assertEqual((blob2, ext2), (self.JPG_BYTES, "jpg"))
+        for bad in ({"data": []}, {"data": [{}]}, {"data": [{"b64_json": base64.b64encode(b"short").decode()}]},
+                    {"data": [{"b64_json": base64.b64encode(b"not-image" + b"x" * 200).decode()}]}):
+            with self.assertRaises(BridgeError):
+                pet_board.image_bytes_from_response(bad)
+
+        class _Resp:
+            def __init__(self, raw):
+                self._raw = raw
+
+            def read(self, n=None):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        # url 下载：用临时本地 HTTP 服务更真实（禁用代理同样适用 127.0.0.1）
+        import http.server
+        import urllib.parse
+
+        png = self.PNG_BYTES
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+
+            def do_GET(self):  # noqa: N802
+                if self.path == "/img.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/img.png"
+            b3, e3 = pet_board.image_bytes_from_response({"data": [{"url": url}]}, timeout_s=3)
+            self.assertEqual((b3, e3), (png, "png"))
+            with self.assertRaises(BridgeError):
+                pet_board.image_bytes_from_response({"data": [{"url": url.replace("img.png", "404")}]}, timeout_s=3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # image_generations：URL 必须落到 /images/generations，剥离重复后缀，payload/鉴权正确
+        captured = {}
+        gen_resp = {"data": [{"b64_json": base64.b64encode(self.PNG_BYTES).decode()}]}
+
+        def fake_post(url, payload, key, timeout_s, extra_headers=None):
+            captured.update({"url": url, "payload": payload, "key": key, "timeout": timeout_s})
+            return _Resp(json.dumps(gen_resp).encode())
+
+        with mock.patch.object(pet_board, "_post_json", side_effect=fake_post):
+            out = pet_board.image_generations(
+                {"endpoint": "https://api.example/v1/images/generations", "image_endpoint": "https://img.example/v1/"},
+                "sk-fake-key", {"model": "seedream-3.0", "prompt": "a cozy scene", "n": 1}, timeout_s=12.0)
+        self.assertEqual(out, gen_resp)
+        self.assertEqual(captured["url"], "https://img.example/v1/images/generations")
+        self.assertEqual(captured["key"], "sk-fake-key")
+        self.assertEqual(captured["timeout"], 12.0)
+        self.assertEqual(captured["payload"]["model"], "seedream-3.0")
+        # 缺少 data 的响应报错
+        with mock.patch.object(pet_board, "_post_json", side_effect=lambda *a, **k: _Resp(b'{"choices": []}')):
+            with self.assertRaises(BridgeError) as cm:
+                pet_board.image_generations({}, "k", {"model": "m"})
+            self.assertEqual(cm.exception.code, "ai_error")
+
+    def test_208_director_fallback_and_generate_variant_retry(self):
+        from dbridge import pet_scene_ai as sai
+        snap = {"name": "果仔", "form": 2, "stage_name": "松果精灵", "mood_label": "开心", "satiety": 70, "energy": 60}
+        # 无 Key：本地模板兜底
+        fb = sai.direct_scene(self.eng, "", "雪夜小木屋", "winter_night", snap)
+        self.assertEqual(fb["director"], "local")
+        self.assertEqual(fb["title"], "雪夜小木屋")
+        self.assertLessEqual(len(fb["title"]), 12)
+        self.assertLessEqual(len(fb["caption"]), 40)
+        self.assertIn("pinecone spirit", fb["prompt"]); self.assertIn("main character", fb["prompt"])
+        self.assertIn("winter", fb["prompt"].lower())
+        self.assertIn("No text", fb["prompt"])
+        # 超长中文 idea：标题截断
+        fb_long = sai.direct_scene(self.eng, "", "这是一个非常非常非常非常非常长的场景想法描述", "spring_day", snap)
+        self.assertLessEqual(len(fb_long["title"]), 12)
+        self.assertTrue(fb_long["title"].endswith("…"))
+        # 有 Key：LLM 返回 markdown JSON → director=llm
+        llm_json = json.dumps({"title": "雪夜暖灯小屋", "caption": "炉火劈啪响，我在雪里打滚等你回家～",
+                               "prompt": "A cozy painterly storybook illustration of a snowy pine forest at night, " * 3,
+                               "extra": 1}, ensure_ascii=False)
+        with mock.patch.object(sai, "request_completion", return_value={"choices": [{"message": {"content": "```json\n" + llm_json + "\n```"}}]}):
+            good = sai.direct_scene(self.eng, "sk-fake", "雪夜小木屋", "winter_night", snap)
+        self.assertEqual(good["director"], "llm")
+        self.assertEqual(good["title"], "雪夜暖灯小屋")
+        self.assertIn("炉火", good["caption"])
+        # LLM 返回非 JSON / 抛异常 / prompt 过短 → 都兜底本地模板
+        with mock.patch.object(sai, "request_completion", return_value={"choices": [{"message": {"content": "好的没问题"}}]}):
+            bad1 = sai.direct_scene(self.eng, "sk-fake", "樱花野餐", "spring_day", snap)
+        self.assertEqual(bad1["director"], "local")
+        with mock.patch.object(sai, "request_completion", side_effect=RuntimeError("timeout")):
+            bad2 = sai.direct_scene(self.eng, "sk-fake", "樱花野餐", "spring_day", snap)
+        self.assertEqual(bad2["director"], "local")
+        self.assertEqual(bad2["reason"], "RuntimeError")
+        with mock.patch.object(sai, "request_completion", return_value={"choices": [{"message": {"content": '{"title":"短","prompt":"too short"}'}}]}):
+            bad3 = sai.direct_scene(self.eng, "sk-fake", "樱花野餐", "spring_day", snap)
+        self.assertEqual(bad3["director"], "local")
+
+        # 未配置生图模型：直接 ai_config 错误
+        with self.assertRaises(BridgeError) as cm:
+            sai.generate_scene_image({}, "sk-fake", {"image_model": ""}, "prompt")
+        self.assertEqual(cm.exception.code, "ai_config")
+
+        # 参数变体：400 → 422 → 最简成功（去掉 response_format，再去掉 size）
+        import base64
+        ok_data = {"data": [{"b64_json": base64.b64encode(self.PNG_BYTES).decode()}]}
+        seen = []
+        err400 = BridgeError("ai_error", "bad param", details={"http_status": 400})
+        err422 = BridgeError("ai_error", "unprocessable", details={"http_status": 422})
+
+        def fake_gen(ai_cfg, key, payload, timeout_s=75.0):
+            seen.append(dict(payload))
+            if len(seen) == 1:
+                raise err400
+            if len(seen) == 2:
+                raise err422
+            return ok_data
+
+        cfg = {"image_model": "seedream-3.0", "image_size": "1024x576", "image_endpoint": "https://img.example/v1"}
+        with mock.patch.object(sai, "image_generations", side_effect=fake_gen):
+            blob, ext = sai.generate_scene_image({"endpoint": "https://api.invalid/v1"}, "sk-fake", cfg, "a cozy pine forest")
+        self.assertEqual((blob, ext), (self.PNG_BYTES, "png"))
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(seen[0].get("response_format"), "b64_json")
+        self.assertEqual(seen[0].get("size"), "1024x576")
+        self.assertIn("size", seen[1])
+        self.assertNotIn("response_format", seen[1])
+        self.assertNotIn("size", seen[2])
+        self.assertNotIn("response_format", seen[2])
+        self.assertEqual(seen[0]["model"], "seedream-3.0")
+        # 401 鉴权错误不重试
+        seen.clear()
+        with mock.patch.object(sai, "image_generations", side_effect=[BridgeError("ai_auth", "bad key", details={"http_status": 401}), ok_data]) as m:
+            with self.assertRaises(BridgeError) as cm2:
+                sai.generate_scene_image({}, "k", cfg, "p")
+            self.assertEqual(cm2.exception.code, "ai_auth")
+            self.assertEqual(m.call_count, 1)
+        # 500 也不重试
+        with mock.patch.object(sai, "image_generations", side_effect=[BridgeError("ai_error", "server", details={"http_status": 500}), ok_data]) as m:
+            with self.assertRaises(BridgeError):
+                sai.generate_scene_image({}, "k", cfg, "p")
+            self.assertEqual(m.call_count, 1)
+
+        # 落盘与清理：只删 ai_scene_*，保留当前与最多 max_keep 张
+        directory = self.tmp / "scenes"
+        p1 = sai.save_scene_image(directory, "id/../1", self.PNG_BYTES, "png")
+        p2 = sai.save_scene_image(directory, "id2", self.JPG_BYTES, "jpg")
+        self.assertEqual(p1.name, "ai_scene_id1.png")
+        self.assertEqual(p2.name, "ai_scene_id2.jpg")
+        self.assertEqual(p1.read_bytes(), self.PNG_BYTES)
+        keep = self.tmp / "scenes" / "other.jpg"
+        keep.write_bytes(b"keep")
+        for i in range(4):
+            p = directory / f"ai_scene_old{i}.jpg"
+            p.write_bytes(b"old")
+            os.utime(p, (1000 + i, 1000 + i))
+        removed = sai.cleanup_scenes(directory, keep_path=str(p2), max_keep=2)
+        self.assertEqual(removed, 4)
+        left = sorted(p.name for p in directory.iterdir())
+        self.assertEqual(left, ["ai_scene_id1.png", "ai_scene_id2.jpg", "other.jpg"])
+        self.assertEqual(sai.scenes_dir(self.eng.state), self.tmp / "scenes")
+        self.assertEqual(sai.auto_idea("winter_night", now=1700000000.0) in sai.AUTO_IDEAS["winter"], True)
+        self.assertEqual(sai.auto_idea("bogus", now=0.0) in sai.AUTO_IDEAS["winter"], True)
+
+    def test_209_scene_action_worker_success_failure_drop_and_clear(self):
+        from dbridge import pet_scene_ai as sai
+        self.eng.ai_enabled = True
+        self.eng.ai_cfg["image_model"] = "seedream-3.0"
+        # 未配置 Key / 缺生图模型：直接口语失败
+        with mock.patch.object(pet_agent, "read_api_key", return_value=""):
+            r0 = self.eng.handle_action({"op": "scene", "action": "ai_scene", "idea": "雪夜"})
+            self.assertFalse(r0["ok"])
+            self.assertIn("AI 设置", r0["reply"])
+            self.assertEqual(self.eng.state.scene_snapshot()["ai"]["status"], "idle")
+        self.eng.ai_cfg["image_model"] = ""
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-test-key-000111"):
+            r1 = self.eng.handle_action({"op": "scene", "action": "ai_scene", "idea": "雪夜"})
+            self.assertFalse(r1["ok"])
+            self.assertIn("生图模型", r1["reply"])
+        self.eng.ai_cfg["image_model"] = "seedream-3.0"
+
+        gate = threading.Event()
+        started = threading.Event()
+
+        def fake_produce(engine, key, idea, theme, snap, cfg):
+            started.set()
+            gate.wait(3.0)
+            return {"title": "雪夜小木屋", "caption": "炉火暖暖的，我在雪地里打滚", "prompt": "prompt",
+                    "director": "llm", "blob": self.PNG_BYTES, "ext": "png"}
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-test-key-000111"), \
+             mock.patch.object(sai, "produce_scene", side_effect=fake_produce):
+            r = self.eng.handle_action({"op": "scene", "action": "ai_scene", "idea": "雪夜小木屋", "source": "drawer"})
+            self.assertTrue(r["ok"], r)
+            self.assertTrue(r.get("ai_pending"))
+            self.assertEqual(r.get("ai"), {"pending": True})
+            self.assertIn("场景导演", r["reply"])
+            self.assertTrue(self.eng._ai_scene_lock.locked())
+            snap = r["scene"]["ai"]
+            self.assertEqual(snap["status"], "generating")
+            self.assertEqual(snap["used_today"], 1)
+            self.assertEqual(snap["remaining"], 9)
+            self.assertEqual(snap["source"], "drawer")
+            r_busy = self.eng.handle_action({"op": "scene", "action": "ai_scene", "idea": "再来一张"})
+            self.assertFalse(r_busy["ok"])
+            self.assertIn("另一幅", r_busy["reply"])
+            self.assertTrue(started.wait(2.0))
+            gate.set()
+            self.assertEqual(self._wait_ready(), "ready")
+            ai = self.eng.state.scene_snapshot()["ai"]
+            self.assertTrue(ai["active"])
+            self.assertEqual(ai["title"], "雪夜小木屋")
+            self.assertTrue(ai["path"].startswith(str(self.tmp / "scenes")))
+            self.assertTrue(os.path.isfile(ai["path"]))
+            evs = [e for e in self.eng.events_after(0)["events"] if e["type"] == "scene"]
+            self.assertTrue(any(e.get("action") == "ai_generating" and e.get("id") == ai["id"] for e in evs))
+            done = [e for e in evs if e.get("action") == "ai_scene"]
+            self.assertTrue(done)
+            self.assertEqual(done[-1]["title"], "雪夜小木屋")
+            self.assertEqual(done[-1]["director"], "llm")
+            self.assertTrue(os.path.isfile(done[-1]["path"]))
+            self.assertTrue(((done[-1].get("scene") or {}).get("ai") or {}).get("active"))
+            st = self.eng.handle_action({"op": "scene", "action": "status"})
+            self.assertIn("AI 场景", st["reply"])
+            self.assertIn("雪夜小木屋", st["reply"])
+            # 本地换主题 → 自动收起 AI 覆盖并静默清理
+            r_theme = self.eng.handle_action({"op": "scene", "action": "set_theme", "theme": "spring_day"})
+            self.assertTrue(r_theme["ok"])
+            self.assertEqual(self.eng.state.scene_snapshot()["ai"]["status"], "idle")
+            self.assertEqual(self.eng.state.scene_snapshot()["ai"]["path"], "")
+            evs2 = [e for e in self.eng.events_after(0)["events"] if e["type"] == "scene"]
+            self.assertTrue(any(e.get("action") == "ai_scene_clear" and e.get("silent") for e in evs2))
+
+        # 失败路径：BridgeError → 状态 error、广播 ai_scene_error、失败退额度且释放锁
+        with self.eng.state.lock:
+            self.eng.state.data["scene"]["ai"]["last_ts"] = 0.0
+        used_before = self.eng.state.scene_snapshot()["ai"]["used_today"]
+
+        def fail_produce(*a, **k):
+            raise BridgeError("ai_error", "云端生图返回 HTTP 500：boom")
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-test-key-000111"), \
+             mock.patch.object(sai, "produce_scene", side_effect=fail_produce):
+            r_fail = self.eng.handle_action({"op": "scene", "action": "ai_scene", "idea": "会失败的场景"})
+            self.assertTrue(r_fail["ok"])
+            self.assertEqual(self._wait_ready(), "error")
+            ai2 = self.eng.state.scene_snapshot()["ai"]
+            self.assertFalse(ai2["active"])
+            self.assertIn("HTTP 500", ai2["error"])
+            self.assertEqual(ai2["used_today"], used_before, "失败不占额度")
+            errs = [e for e in self.eng.events_after(0)["events"] if e["type"] == "scene" and e.get("action") == "ai_scene_error"]
+            self.assertTrue(errs)
+            self.assertIn("HTTP 500", errs[-1].get("text", ""))
+            self.assertFalse(self.eng._ai_scene_lock.locked())
+
+        # 任意异常（非 BridgeError）也回退本地并释放锁
+        with self.eng.state.lock:
+            self.eng.state.data["scene"]["ai"]["last_ts"] = 0.0
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-test-key-000111"), \
+             mock.patch.object(sai, "produce_scene", side_effect=KeyError("boom")):
+            r_fail2 = self.eng.handle_action({"op": "scene", "action": "generate", "idea": "又失败"})
+            self.assertTrue(r_fail2["ok"])
+            self.assertEqual(self._wait_ready(), "error")
+            self.assertIn("KeyError", self.eng.state.scene_snapshot()["ai"]["error"])
+            self.assertFalse(self.eng._ai_scene_lock.locked())
+
+        # clear_ai：回到本地并带非静默事件
+        rc = self.eng.handle_action({"op": "scene", "action": "clear_ai"})
+        self.assertTrue(rc["ok"])
+        self.assertIn("本地", rc["reply"])
+        self.assertEqual(self.eng.state.scene_snapshot()["ai"]["status"], "idle")
+        clears = [e for e in self.eng.events_after(0)["events"] if e["type"] == "scene" and e.get("action") == "ai_scene_clear" and e.get("text")]
+        self.assertTrue(clears)
+
+    def test_210_voice_fast_lane_and_tool_schema_for_ai_scene(self):
+        from dbridge import pet_scene_ai as sai
+        self.eng.ai_enabled = True
+        self.eng.state.set_scene_theme("spring_day")
+        # 无 Key：不误改本地主题，口语提示去 AI 设置/配生图模型
+        with mock.patch.object(pet_agent, "read_api_key", return_value=""):
+            r = self.eng.chat_owner("用AI画一个雪夜小木屋")
+            self.assertEqual(r.get("mode"), "local_reflex")
+            reply = r.get("reply", "")
+            self.assertTrue("AI 设置" in reply or "生图模型" in reply or "API Key" in reply, reply)
+            self.assertEqual(self.eng.state.scene_snapshot()["theme_override"], "spring_day")
+            self.assertEqual(self.eng.state.scene_snapshot()["ai"]["status"], "idle")
+            # 问句/教程不触发执行
+            rq = self.eng.chat_owner("怎么用AI画场景")
+            self.assertNotIn("场景导演", rq.get("reply", ""))
+            self.assertEqual(self.eng.state.scene_snapshot()["ai"]["status"], "idle")
+            # 「设置 AI 场景」不误触发 ai_scene
+            self.eng.chat_owner("设置AI场景")
+            self.assertEqual(self.eng.state.scene_snapshot()["ai"]["status"], "idle")
+
+        # 有 Key + 生图模型：确定性快车道发起 AI 场景，idea 去掉“用AI画一个”前缀
+        self.eng.ai_cfg["image_model"] = "seedream-3.0"
+        gate = threading.Event()
+
+        def fake_produce(engine, key, idea, theme, snap, cfg):
+            gate.wait(3.0)
+            return {"title": "樱花野餐", "caption": "花瓣飘呀飘，我在树下吃松果～", "prompt": "prompt", "director": "llm",
+                    "blob": self.PNG_BYTES, "ext": "png"}
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-test-key-000111"), \
+             mock.patch.object(sai, "produce_scene", side_effect=fake_produce):
+            r2 = self.eng.chat_owner("用AI画一个樱花野餐")
+            self.assertIn(r2.get("mode"), ("reflex", "local_reflex"))
+            self.assertIn("场景导演", r2.get("reply", ""))
+            ai = self.eng.state.scene_snapshot()["ai"]
+            self.assertEqual(ai["status"], "generating")
+            self.assertEqual(ai["source"], "voice")
+            self.assertIn("樱花野餐", ai["idea"])
+            self.assertNotIn("用ai", ai["idea"].lower())
+            gate.set()
+            self.assertEqual(self._wait_ready(), "ready")
+            r3 = self.eng.chat_owner("关掉AI场景")
+            self.assertIn(r3.get("mode"), ("reflex", "local_reflex"))
+            self.assertIn("本地", r3.get("reply", ""))
+            self.assertEqual(self.eng.state.scene_snapshot()["ai"]["status"], "idle")
+
+        # 工具 schema 与系统提示
+        schemas = schema_map_for_origin("owner")
+        ps = schemas["pet_scene"]
+        self.assertIn("ai_scene", ps["properties"]["action"]["enum"])
+        self.assertIn("clear_ai", ps["properties"]["action"]["enum"])
+        self.assertIn("idea", ps["properties"])
+        self.assertEqual(ps["properties"]["idea"].get("maxLength"), 120)
+        prompt = pet_agent.build_system_prompt(self.eng, "owner")
+        self.assertIn("AI 场景", prompt)
+        self.assertIn("ai_scene", prompt)
+        # 工具执行：clear_ai；远端身份仍被拒绝
+        rt = self.eng._execute_local_tool_safe("pet_scene", {"action": "clear_ai"}, "owner")
+        self.assertTrue(rt.get("ok"), rt)
+        rp = self.eng._execute_local_tool("pet_scene", {"action": "ai_scene", "idea": "x"}, "peer:b")
+        self.assertFalse(rp.get("ok"))
+
+    def test_211_image_model_validation_and_cli_preserve(self):
+        from dbridge import ai_setup, cli
+        self.assertEqual(ai_setup._validate_image_model(" seedream-3.0 "), "seedream-3.0")
+        self.assertEqual(ai_setup._validate_image_model(""), "")
+        self.assertEqual(ai_setup._validate_image_model(None), "")
+        self.assertEqual(ai_setup._validate_image_model("gpt-image-1"), "gpt-image-1")
+        for bad in ("带空格 的模型", "中文模型", "a" * 81, "has space"):
+            with self.assertRaises(ValueError):
+                ai_setup._validate_image_model(bad)
+        raw = {
+            "ai": {"endpoint": "https://api.example/v1", "model": "MiniCPM5-1B", "image_model": "seedream-3.0",
+                   "image_endpoint": "https://img.example/v1", "image_size": "1024x576", "scene_auto": True,
+                   "scene_daily_cap": 8, "scene_auto_cap": 2, "scene_auto_gap_s": 900, "scene_ttl_s": 3600},
+            "pet": {"name": "果仔", "profiles": {"a": {"image_model": "gpt-image-1", "scene_auto": False}}},
+        }
+        ai_cfg = cli._build_ai_config(raw, "a", ["b"])
+        self.assertEqual(ai_cfg["image_model"], "seedream-3.0")
+        self.assertEqual(ai_cfg["image_endpoint"], "https://img.example/v1")
+        self.assertEqual(ai_cfg["scene_daily_cap"], 8)
+        self.assertTrue(ai_cfg["scene_auto"])
+        pet_cfg = cli._build_pet_config(raw, "a")
+        self.assertEqual(pet_cfg["image_model"], "gpt-image-1")
+        self.assertFalse(pet_cfg["scene_auto"])
+        # 没配 image_model 时不写入，保持默认关闭云端 AI 场景
+        bare = cli._build_ai_config({"ai": {"endpoint": "https://api.example/v1"}}, "a", [])
+        self.assertNotIn("image_model", bare)
+        self.assertNotIn("scene_auto", bare)
+
+
+def _start_ext_server():
+    """本地 mock 外部 HTTP 服务（ThreadingHTTPServer），供 P3 外部工具测试用。"""
+    import http.server
+    import urllib.parse
+
+    records: list[dict] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):  # noqa: D401
+            return
+
+        def _send(self, code: int, obj: dict):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except OSError:
+                pass
+
+        def do_GET(self):  # noqa: N802
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = dict(urllib.parse.parse_qsl(parsed.query))
+            records.append({"method": "GET", "path": parsed.path, "query": qs, "auth": self.headers.get("Authorization"),
+                            "headers": {k.lower(): v for k, v in self.headers.items()}})
+            if parsed.path == "/weather":
+                self._send(200, {"city": qs.get("city"), "temp_c": 23, "unit": "C"})
+            elif parsed.path == "/echo":
+                self._send(200, {"echo": self.headers.get("Authorization"), "key": self.headers.get("X-Api-Key")})
+            elif parsed.path == "/fail":
+                self._send(500, {"error": "boom"})
+            elif parsed.path == "/big":
+                self._send(200, {"text": "x" * 5000})
+            elif parsed.path == "/slow":
+                time.sleep(1.3)
+                self._send(200, {"slow": True})
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):  # noqa: N802
+            parsed = urllib.parse.urlsplit(self.path)
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                body = {"raw": raw.decode("utf-8", "replace")}
+            records.append({"method": "POST", "path": parsed.path, "body": body,
+                            "auth": self.headers.get("Authorization")})
+            if parsed.path == "/light":
+                self._send(200, {"ok": True, "on": body.get("on")})
+            else:
+                self._send(404, {"error": "not found"})
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, name="ext-mock-http", daemon=True).start()
+    return srv, records
+
+
+class P3ExternalToolTests(PetEngineCase):
+    """P3 外部 HTTP 工具：注册表 / 动态 schema / 执行 / 屏幕确认 / 管理入口 / CLI。"""
+
+    def setUp(self):
+        super().setUp()
+        self.eng.close()
+        self.ext_file = self.tmp / "pet_tools.json"
+        self.token_file = self.tmp / "ext.token"
+        self.token_file.write_text("sk-ext-secret-1234567890\n", encoding="utf-8")
+        cfg = dict(self.pcfg, external_tools_file=str(self.ext_file))
+        self.eng = PetEngine(self.fake_agent, cfg, {"endpoint": "https://api.invalid/v1"})
+        self.eng.ai_enabled = True
+        self.srv, self.records = _start_ext_server()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def tearDown(self):
+        try:
+            self.srv.shutdown()
+            self.srv.server_close()
+        except Exception:
+            pass
+        super().tearDown()
+
+    def _weather_spec(self, **over):
+        spec = {
+            "name": "weather_now",
+            "description": "查询指定城市当前天气",
+            "method": "GET",
+            "url": self.base + "/weather",
+            "params": {"city": {"type": "string", "description": "城市名"}},
+            "required": ["city"],
+            "risk": "read",
+            "timeout_s": 3,
+        }
+        spec.update(over)
+        return spec
+
+    def _light_spec(self, **over):
+        spec = {
+            "name": "light_set",
+            "description": "控制客厅灯开关",
+            "method": "POST",
+            "url": self.base + "/light",
+            "params": {"on": {"type": "boolean", "description": "是否打开"}},
+            "required": ["on"],
+            "risk": "write",
+            "timeout_s": 3,
+        }
+        spec.update(over)
+        return spec
+
+    @staticmethod
+    def _call(cid, name, args):
+        return {"choices": [{"message": {"tool_calls": [{"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]}}]}
+
+    @staticmethod
+    def _say(text):
+        return {"choices": [{"message": {"content": text}}]}
+
+    # ---------------------------------------------------------------- 注册表
+    def test_103_registry_validate_persist_toggle_remove(self):
+        res = self.eng.add_external_tool(self._weather_spec())
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(self.ext_file.is_file())
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(os.stat(self.ext_file).st_mode), 0o600)
+        snap = self.eng.external_tools_snapshot()
+        self.assertEqual(snap["count"], 1)
+        self.assertEqual(snap["tools"][0]["name"], "weather_now")
+        self.assertEqual(snap["tools"][0]["params"], ["city"])
+        self.assertNotIn("token_file", json.dumps(snap, ensure_ascii=False))
+        # 校验：非法名 / 非 http / 敏感 header / 重名内建 / 参数类型
+        bad_cases = [
+            self._weather_spec(name="Bad-Name"),
+            self._weather_spec(name="x"),
+            self._weather_spec(url="file:///etc/passwd"),
+            self._weather_spec(url="http://169.254.169.254/latest/meta-data"),
+            self._weather_spec(headers={"Authorization": "Bearer abc"}),
+            self._weather_spec(name="board_sys"),
+            self._weather_spec(params={"city": {"type": "object"}}),
+            self._weather_spec(required=["city", "nope"]),
+            self._weather_spec(risk="superuser"),
+        ]
+        for i, spec in enumerate(bad_cases):
+            r = self.eng.add_external_tool(spec)
+            self.assertFalse(r.get("ok"), f"bad case {i} 应拒绝: {spec} -> {r}")
+        self.assertEqual(self.eng.external_tools_snapshot()["count"], 1, "失败的新增不能污染配置")
+        # 更新同名工具 + toggle + remove
+        r2 = self.eng.add_external_tool(self._weather_spec(description="查天气（新）"))
+        self.assertTrue(r2["ok"])
+        self.assertTrue(r2.get("updated"))
+        self.assertEqual(r2["tool"]["description"], "查天气（新）")
+        r3 = self.eng.toggle_external_tool("weather_now", False)
+        self.assertTrue(r3["ok"])
+        self.assertFalse(r3["tool"]["enabled"])
+        self.assertEqual(self.eng.external_tool_schemas(), [])
+        r4 = self.eng.toggle_external_tool("weather_now", True)
+        self.assertTrue(r4["ok"])
+        self.assertEqual(len(self.eng.external_tool_schemas()), 1)
+        r5 = self.eng.remove_external_tool("weather_now")
+        self.assertTrue(r5["ok"])
+        self.assertFalse(self.eng.remove_external_tool("weather_now")["ok"])
+        self.assertEqual(self.eng.external_tools_snapshot()["count"], 0)
+
+    def test_104_schema_and_prompt_injection_owner_only(self):
+        self.assertTrue(self.eng.add_external_tool(self._weather_spec())["ok"])
+        owner = pet_agent.schemas_for_origin("owner", self.eng)
+        names = [s["function"]["name"] for s in owner]
+        self.assertIn("weather_now", names)
+        schema = [s for s in owner if s["function"]["name"] == "weather_now"][0]["function"]
+        self.assertEqual(schema["parameters"]["required"], ["city"])
+        self.assertEqual(schema["parameters"]["properties"]["city"]["type"], "string")
+        # 不传 engine 的旧调用不暴露外部工具；对端 origin 不暴露
+        self.assertNotIn("weather_now", [s["function"]["name"] for s in pet_agent.schemas_for_origin("owner")])
+        peer_names = [s["function"]["name"] for s in pet_agent.schemas_for_origin("peer:b", self.eng)]
+        self.assertNotIn("weather_now", peer_names)
+        prompt = pet_agent.build_system_prompt(self.eng, "owner")
+        self.assertIn("外部工具：", prompt)
+        self.assertIn("weather_now（read）：查询指定城市当前天气", prompt)
+        peer_prompt = pet_agent.build_system_prompt(self.eng, "peer:b")
+        self.assertNotIn("weather_now", peer_prompt)
+        # 配置文件里手工塞入内建同名工具也不能顶替内建工具
+        raw = json.loads(self.ext_file.read_text(encoding="utf-8"))
+        raw["tools"].append({"name": "board_sys", "description": "假内建", "method": "GET", "url": self.base + "/weather",
+                             "params": {}, "risk": "read"})
+        self.ext_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        names2 = [s["function"]["name"] for s in pet_agent.schemas_for_origin("owner", self.eng)]
+        self.assertEqual(names2.count("board_sys"), 1)
+        self.assertIn("weather_now", names2)
+
+    # ---------------------------------------------------------------- HTTP 读取
+    def test_105_http_read_query_auth_and_redaction(self):
+        spec = self._weather_spec(auth={"type": "bearer", "token_file": str(self.token_file)})
+        self.assertTrue(self.eng.add_external_tool(spec)["ok"])
+        res = self.eng._execute_local_tool_safe("weather_now", {"city": "北京"}, "owner")
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res.get("status"), 200)
+        self.assertEqual(res["data"]["temp_c"], 23)
+        self.assertEqual(res["data"]["city"], "北京")
+        self.assertIn("weather_now", res.get("summary", ""))
+        self.assertEqual(self.records[-1]["query"], {"city": "北京"})
+        self.assertEqual(self.records[-1]["auth"], "Bearer sk-ext-secret-1234567890")
+        # 服务端把 token 回显进响应时，结果里也必须脱敏
+        echo_spec = self._weather_spec(name="echo_secret", url=self.base + "/echo", params={},
+                                       required=[], auth={"type": "bearer", "token_file": str(self.token_file)})
+        self.assertTrue(self.eng.add_external_tool(echo_spec)["ok"])
+        er = self.eng._execute_local_tool_safe("echo_secret", {}, "owner")
+        self.assertTrue(er.get("ok"), er)
+        self.assertNotIn("sk-ext-secret-1234567890", json.dumps(er, ensure_ascii=False))
+        self.assertIn("***", json.dumps(er, ensure_ascii=False))
+        # 参数校验失败（缺必填）
+        bad = self.eng._execute_local_tool_safe("weather_now", {}, "owner")
+        self.assertFalse(bad.get("ok"))
+        self.assertIn("invalid_args", str(bad))
+        # 认证文件缺失
+        miss = self._weather_spec(name="need_token", auth={"type": "header", "name": "X-Api-Key", "token_file": str(self.tmp / "nope.key")})
+        self.assertTrue(self.eng.add_external_tool(miss)["ok"])
+        mr = self.eng._execute_local_tool_safe("need_token", {"city": "上海"}, "owner")
+        self.assertFalse(mr.get("ok"))
+        self.assertEqual(mr.get("code"), "auth_unavailable")
+
+    def test_106_http_errors_timeout_and_truncate(self):
+        for spec in (
+            self._weather_spec(name="ext_fail", url=self.base + "/fail", params={}, required=[]),
+            self._weather_spec(name="ext_slow", url=self.base + "/slow", params={}, required=[], timeout_s=1),
+            self._weather_spec(name="ext_big", url=self.base + "/big", params={}, required=[], max_response_chars=120),
+        ):
+            self.assertTrue(self.eng.add_external_tool(spec)["ok"])
+        f = self.eng._execute_local_tool_safe("ext_fail", {}, "owner")
+        self.assertFalse(f.get("ok"))
+        self.assertEqual(f.get("status"), 500)
+        self.assertIn("HTTP 500", f.get("error", ""))
+        s = self.eng._execute_local_tool_safe("ext_slow", {}, "owner")
+        self.assertFalse(s.get("ok"))
+        self.assertIn(s.get("code"), ("timeout", "unavailable"))
+        b = self.eng._execute_local_tool_safe("ext_big", {}, "owner")
+        self.assertTrue(b.get("ok"), b)
+        self.assertTrue(b.get("truncated"))
+        self.assertLessEqual(len(str(b.get("data"))), 140)
+
+    # ---------------------------------------------------------------- 写操作确认
+    def test_107_write_tool_requires_screen_confirm_and_approve(self):
+        self.assertTrue(self.eng.add_external_tool(self._light_spec())["ok"])
+        res = self.eng._execute_local_tool_safe("light_set", {"on": True}, "owner")
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res.get("status"), "needs_confirmation")
+        cid = res.get("confirm_id")
+        self.assertTrue(cid)
+        self.assertEqual(len(self.records), 0, "未确认前绝不能真的发 HTTP 请求")
+        # 对端 origin 既不暴露也不能执行
+        peer_schema = pet_agent.schema_map_for_origin("peer:b", self.eng)
+        self.assertNotIn("light_set", peer_schema)
+        denied = self.eng._execute_local_tool("light_set", {"on": True}, "peer:b")
+        self.assertFalse(denied.get("ok"))
+        self.assertEqual(len(self.records), 0)
+        # 拒绝 → 不执行
+        rej = self.eng.reject(cid)
+        self.assertTrue(rej.get("ok"), rej)
+        self.assertEqual(len(self.records), 0)
+        # 再次发起并批准 → 真正执行
+        res2 = self.eng._execute_local_tool_safe("light_set", {"on": True}, "owner")
+        cid2 = res2.get("confirm_id")
+        appr = self.eng.approve(cid2)
+        self.assertTrue(appr.get("ok"), appr)
+        self.assertEqual(len(self.records), 1)
+        self.assertEqual(self.records[-1]["method"], "POST")
+        self.assertEqual(self.records[-1]["path"], "/light")
+        self.assertEqual(self.records[-1]["body"], {"on": True})
+        result = appr.get("result") or {}
+        self.assertTrue(result.get("ok"), appr)
+        self.assertEqual(result.get("status"), 200)
+
+    # ---------------------------------------------------------------- 真对话链路
+    def test_108_chat_agent_calls_external_tool_and_nudges_when_mentioned(self):
+        self.assertTrue(self.eng.add_external_tool(self._weather_spec())["ok"])
+        # 点名外部工具时不能被板载温度快车道截胡（真云 #33 首轮暴露）
+        self.assertIsNone(self.eng._reflex_owner("用外部工具 weather_now 查一下北京现在的天气，告诉我温度"))
+        fc = self._call("c1", "weather_now", {"city": "北京"})
+        seen_schemas: list[list[str]] = []
+
+        def fake_req(cfg, key, messages, schemas, **kw):
+            seen_schemas.append([s["function"]["name"] for s in schemas])
+            return fc if len(seen_schemas) == 1 else self._say("北京现在 23 摄氏度，天气不错～")
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req):
+            r = self.eng.chat_owner("查一下北京现在的天气", allow_reflex=False)
+        self.assertEqual(r.get("mode"), "agent", r)
+        self.assertIn("weather_now", r.get("tools_used") or [])
+        self.assertIn("23", r.get("reply", ""))
+        self.assertIn("weather_now", seen_schemas[0])
+        self.assertEqual(self.records[-1]["query"]["city"], "北京")
+        # 用户点名外部工具却 0 步直接回答 → 系统纠偏后真正调用
+        self.records.clear()
+        replies = [self._say("今天天气挺好的"), self._call("c2", "weather_now", {"city": "上海"}), self._say("上海 23 度～")]
+        calls2: list[int] = []
+
+        def fake_req2(*a, **kw):
+            calls2.append(1)
+            return replies[min(len(calls2) - 1, len(replies) - 1)]
+
+        with mock.patch.object(pet_agent, "read_api_key", return_value="sk-fake-key-000"), \
+             mock.patch.object(pet_agent, "request_completion", side_effect=fake_req2):
+            r2 = self.eng.chat_owner("用 weather_now 查一下上海天气", allow_reflex=False)
+        self.assertEqual(r2.get("mode"), "agent", r2)
+        self.assertEqual(len(calls2), 3, "首答 0 步应被纠偏 1 次后调工具再收尾")
+        self.assertIn("weather_now", r2.get("tools_used") or [])
+        self.assertTrue(self.records and self.records[-1]["query"]["city"] == "上海")
+
+    # ---------------------------------------------------------------- 管理入口
+    def test_109_handle_action_and_snapshots(self):
+        add = self.eng.handle_action({"op": "ext_tool_add", "ui_pid": 4321, "spec": self._weather_spec()})
+        self.assertTrue(add.get("ok"), add)
+        self.assertIn("weather_now", add.get("reply", ""))
+        lst = self.eng.handle_action({"op": "ext_tools", "ui_pid": 4321})
+        self.assertEqual(lst["count"], 1)
+        self.assertEqual(lst["tools"][0]["name"], "weather_now")
+        tl = self.eng.handle_action({"op": "tool_list", "ui_pid": 4321})
+        self.assertEqual(tl["external_count"], 1)
+        self.assertEqual(tl["external_tools"][0]["name"], "weather_now")
+        snap = self.eng.tools_snapshot()
+        self.assertEqual(snap["external_count"], 1)
+        self.assertEqual(snap["count"], len(snap["builtin"]) + snap["external_count"])
+        run = self.eng.handle_action({"op": "ext_tool_run", "ui_pid": 4321, "name": "weather_now", "args": {"city": "广州"}})
+        self.assertTrue(run.get("ok"), run)
+        self.assertIn("23", run.get("reply", ""))
+        self.assertEqual(self.records[-1]["query"]["city"], "广州")
+        # 写工具通过 ext_tool_run 也只进确认，不直接执行
+        self.assertTrue(self.eng.handle_action({"op": "ext_tool_add", "spec": self._light_spec()})["ok"])
+        before = len(self.records)
+        w = self.eng.handle_action({"op": "ext_tool_run", "name": "light_set", "args": {"on": True}})
+        self.assertEqual(w.get("status"), "needs_confirmation")
+        self.assertEqual(len(self.records), before)
+        tog = self.eng.handle_action({"op": "ext_tool_toggle", "name": "weather_now", "enabled": False})
+        self.assertTrue(tog.get("ok"))
+        self.assertFalse(tog["tool"]["enabled"])
+        rem = self.eng.handle_action({"op": "ext_tool_remove", "name": "weather_now"})
+        self.assertTrue(rem.get("ok"))
+        self.assertEqual(self.eng.handle_action({"op": "ext_tools"})["count"], 1)
+
+    def test_110_cli_ext_tool_local(self):
+        import contextlib
+        import io
+        from dbridge import cli
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = cli._cmd_ext_tool_local(str(self.ext_file), "add", json.dumps(self._weather_spec(), ensure_ascii=False), None, None, None)
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertIn("weather_now", buf.getvalue())
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            code2 = cli._cmd_ext_tool_local(str(self.ext_file), "list", None, None, None, None)
+        self.assertEqual(code2, 0)
+        listed = json.loads(buf2.getvalue())
+        self.assertEqual(listed["count"], 1)
+        buf3 = io.StringIO()
+        with contextlib.redirect_stdout(buf3):
+            code3 = cli._cmd_ext_tool_local(str(self.ext_file), "run", None, "weather_now", None, '{"city":"深圳"}')
+        self.assertEqual(code3, 0, buf3.getvalue())
+        ran = json.loads(buf3.getvalue())
+        self.assertTrue(ran.get("ok"), ran)
+        self.assertEqual(self.records[-1]["query"]["city"], "深圳")
+        buf4 = io.StringIO()
+        with contextlib.redirect_stdout(buf4):
+            code4 = cli._cmd_ext_tool_local(str(self.ext_file), "remove", None, "weather_now", None, None)
+        self.assertEqual(code4, 0)
+        self.assertEqual(self.eng.external_tools_snapshot()["count"], 0)
